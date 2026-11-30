@@ -1,6 +1,21 @@
 {
-    "url": "https://fofa.info",
-    "key": "your-fofa-key-here",
+    "default_account": "official",
+    "accounts": [
+        {
+            "id": "official",
+            "enabled": true,
+            "alias": "",
+            "url": "https://fofa.info",
+            "key": "your-fofa-key-here"
+        },
+        {
+            "id": "relay",
+            "enabled": false,
+            "alias": "",
+            "url": "https://relay.example",
+            "key": "your-fofa-key-here"
+        }
+    ],
     "web_auth": {
         "enabled": false,
         "secret": ""
