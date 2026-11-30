@@ -2312,7 +2312,7 @@ class FofaClient:
                 request_size = min(10000, max(remaining, min_tail_size))
 
                 if before_time:
-                    range_query = f'{query} && before="{before_time}"'
+                    range_query = f'({query}) && before="{before_time}"'
                 else:
                     range_query = query
 
@@ -2396,9 +2396,21 @@ class FofaClient:
                     try:
                         dt = datetime.strptime(batch_min_time, "%Y-%m-%d %H:%M:%S")
                         dt -= timedelta(seconds=1)
-                        before_time = dt.strftime("%Y-%m-%d %H:%M:%S")
+                        next_before_time = dt.strftime("%Y-%m-%d %H:%M:%S")
                     except (ValueError, TypeError):
                         break
+                    # 中转站忽略 before 或返回重复窗口时，必须停止，避免无限扣费。
+                    if before_time and next_before_time >= before_time:
+                        interrupted = True
+                        trigger_cb(
+                            EVENT_ERROR_PARTIAL,
+                            error="时间游标未推进，已停止重复查询",
+                            fetched=len(all_results),
+                            target_count=target_count,
+                            total_estimated=total_estimated,
+                        )
+                        break
+                    before_time = next_before_time
                 else:
                     break
 
@@ -2465,18 +2477,24 @@ def build_url(r: FofaResult) -> str:
     return f"{protocol}://{r.host}"
 
 
-def unique_path(path: Path) -> Path:
-    """如果文件存在，自动重命名"""
-    if not path.exists():
-        return path
+def unique_path(path: Path, *, reserve: bool = False) -> Path:
+    """如果文件存在，自动重命名。reserve=True 时独占创建文件。"""
     stem = path.stem
     suffix = path.suffix
     parent = path.parent
+    candidate = path
     n = 1
     while True:
-        new_path = parent / f"{stem}_{n}{suffix}"
-        if not new_path.exists():
-            return new_path
+        if reserve:
+            try:
+                candidate.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass
+            else:
+                return candidate
+        elif not candidate.exists():
+            return candidate
+        candidate = parent / f"{stem}_{n}{suffix}"
         n += 1
 
 
@@ -3139,13 +3157,30 @@ def _finish_export_task(task_id: str, status: str, **fields) -> None:
     集中处理终态迁移，保证 finished_at 与 status 同步写入，
     TTL 清理据此起算。
     """
+    discarded_files = {}
     with _export_lock:
         task = _export_tasks.get(task_id)
         if task:
-            task.status = status
+            # 写文件期间也可能收到取消；与终态发布一起裁决，关闭最后一段竞态。
+            if status == "done":
+                if task.discard or (
+                    task.cancelled and not fields.get("fetched", task.fetched)
+                ):
+                    status = "error"
+                    discarded_files = fields.get("output_files", {})
+                    fields.update(error="已取消", partial=False, output_files={})
+                elif task.cancelled:
+                    fields["partial"] = True
             task.finished_at = time.time()
             for name, value in fields.items():
                 setattr(task, name, value)
+            # 轮询看到终态时，结果字段已就绪。
+            task.status = status
+    for filepath in discarded_files.values():
+        try:
+            Path(filepath).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _start_export_thread(task_id: str, target: Callable, args: tuple) -> None:
@@ -3353,11 +3388,20 @@ def _write_web_exports(prefix: str, results: list, fields: str) -> dict:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     exporter = Exporter(results, fields=fields)
     output_files = {}
-    for fmt in ("csv", "json", "txt"):
-        path = unique_path(output_dir / f"{prefix}_{timestamp}.{fmt}")
-        getattr(exporter, f"export_{fmt}")(path)
-        _restrict_export_file(path)
-        output_files[fmt] = str(path)
+    try:
+        for fmt in ("csv", "json", "txt"):
+            path = unique_path(output_dir / f"{prefix}_{timestamp}.{fmt}", reserve=True)
+            # 独占创建后记录路径，失败时也能清理当前只写了一部分的文件。
+            output_files[fmt] = str(path)
+            getattr(exporter, f"export_{fmt}")(path)
+            _restrict_export_file(path)
+    except BaseException:
+        for filepath in output_files.values():
+            try:
+                Path(filepath).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
     return output_files
 
 
@@ -3924,9 +3968,12 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             return {}
         body = self.rfile.read(length)
         try:
-            return json.loads(body.decode("utf-8"))
+            data = json.loads(body.decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             raise FofaAPIError(f"Invalid request body: {e}")
+        if not isinstance(data, dict):
+            raise FofaAPIError("Invalid request body: expected a JSON object")
+        return data
 
     def _web_auth_enforced(self) -> bool:
         """当前是否要求访问鉴权（每次调用重读配置，随 config.json 热更新）。"""
@@ -4440,64 +4487,80 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             total_queries = len(queries)
             failed_count = 0
             total_quota_used = 0
+            partial = False
+            cancelled = False
             cancel_check = _make_task_cancel_check(task_id)
 
-            for batch_idx, query in enumerate(queries):
-                base_count = len(all_results)
-                with _export_lock:
-                    task = _export_tasks.get(task_id)
-                    if task and task.cancelled:
-                        raise KeyboardInterrupt()
-                    if task:
-                        task.current_target = batch_idx + 1
-                        task.total_targets = total_queries
-                        task.current_fetched = 0
-                        task.current_total_estimated = 0
-                        task.current_target_count = max_size if 0 < max_size <= 10000 else 0
-                        task.message = f"正在查询目标 {batch_idx + 1}/{total_queries}"
+            try:
+                for batch_idx, query in enumerate(queries):
+                    base_count = len(all_results)
+                    with _export_lock:
+                        task = _export_tasks.get(task_id)
+                        if task and task.cancelled:
+                            raise KeyboardInterrupt()
+                        if task:
+                            task.current_target = batch_idx + 1
+                            task.total_targets = total_queries
+                            task.current_fetched = 0
+                            task.current_total_estimated = 0
+                            task.current_target_count = max_size if 0 < max_size <= 10000 else 0
+                            task.message = f"正在查询目标 {batch_idx + 1}/{total_queries}"
 
-                stats = None
-                try:
-                    # 与 CLI 批量一致：上限不超过单次查询上限时不做时间游标，
-                    # 否则每个目标都会先探测再额外等待限流。
-                    if 0 < max_size <= 10000:
-                        stats = client.search(
-                            query,
-                            size=max_size,
-                            fields=fields,
-                            cancel_check=cancel_check,
-                        )
-                    else:
-                        stats = client.search_all_efficient(
-                            query,
-                            max_size=max_size,
-                            fields=fields,
-                            fill_percent=fill_percent,
-                            progress_callback=_create_web_batch_progress_callback(
-                                task_id, batch_idx, total_queries, base_count,
-                                total_quota_used,
-                            ),
-                            cancel_check=cancel_check,
-                        )
-                    all_results.extend(stats.results)
-                    total_quota_used += stats.total_quota_used
-                except FofaAPIError:
-                    failed_count += 1
+                    stats = None
+                    try:
+                        # 与 CLI 批量一致：上限不超过单次查询上限时不做时间游标，
+                        # 否则每个目标都会先探测再额外等待限流。
+                        if 0 < max_size <= 10000:
+                            stats = client.search(
+                                query,
+                                size=max_size,
+                                fields=fields,
+                                cancel_check=cancel_check,
+                            )
+                        else:
+                            stats = client.search_all_efficient(
+                                query,
+                                max_size=max_size,
+                                fields=fields,
+                                fill_percent=fill_percent,
+                                progress_callback=_create_web_batch_progress_callback(
+                                    task_id, batch_idx, total_queries, base_count,
+                                    total_quota_used,
+                                ),
+                                cancel_check=cancel_check,
+                            )
+                        all_results.extend(stats.results)
+                        total_quota_used += stats.total_quota_used
+                        partial = partial or stats.partial
+                    except FofaAPIError:
+                        failed_count += 1
 
-                progress = (batch_idx + 1) / total_queries
-                with _export_lock:
-                    task = _export_tasks.get(task_id)
-                    if task:
-                        task.progress = progress
-                        task.fetched = len(all_results)
-                        task.current_fetched = len(stats.results) if stats else 0
-                        task.message = f"正在查询目标 {batch_idx + 1}/{total_queries}"
-                        task.failed_count = failed_count
-                        task.total_quota_used = total_quota_used
+                    progress = (batch_idx + 1) / total_queries
+                    with _export_lock:
+                        task = _export_tasks.get(task_id)
+                        if task:
+                            task.progress = progress
+                            task.fetched = len(all_results)
+                            task.current_fetched = len(stats.results) if stats else 0
+                            task.message = f"正在查询目标 {batch_idx + 1}/{total_queries}"
+                            task.failed_count = failed_count
+                            task.total_quota_used = total_quota_used
 
-                if batch_idx < total_queries - 1:
-                    # 目标间隔同样可被取消中断，补齐批量模式的取消响应
-                    _sleep_interruptible(2, cancel_check)
+                    if batch_idx < total_queries - 1:
+                        # 目标间隔同样可被取消中断，补齐批量模式的取消响应
+                        _sleep_interruptible(2, cancel_check)
+            except KeyboardInterrupt:
+                cancelled = True
+
+            # 最后一次请求返回后也检查取消；保存结果与正常完成共用写入路径，
+            # 写文件失败时仍由外层 except 收尾，不留下 running 任务。
+            with _export_lock:
+                task = _export_tasks.get(task_id)
+                cancelled = cancelled or bool(task and task.cancelled)
+                discard = bool(task and task.discard)
+            if discard or (cancelled and not all_results):
+                _finish_export_task(task_id, "error", error="已取消")
+                return
 
             # 一个结果都没有且每个目标都是 API 错误时记失败，不把空文件当成完成。
             # 成功但 0 条不计入 failed_count：只要不是全部 API 错误，就写出导出，
@@ -4518,31 +4581,14 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                 task_id,
                 "done",
                 progress=1.0,
-                partial=failed_count > 0,
+                partial=cancelled or partial or failed_count > 0,
                 fetched=len(all_results),
                 output_files=output_files,
                 failed_count=failed_count,
                 total_quota_used=total_quota_used,
             )
         except KeyboardInterrupt:
-            with _export_lock:
-                task = _export_tasks.get(task_id)
-                discard = bool(task and task.discard)
-            if discard:
-                _finish_export_task(task_id, "error", error="已取消")
-                return
-            if all_results:
-                output_files = _write_web_exports("fofa_batch", all_results, fields)
-                _finish_export_task(
-                    task_id,
-                    "done",
-                    progress=1.0,
-                    partial=True,
-                    fetched=len(all_results),
-                    output_files=output_files,
-                )
-            else:
-                _finish_export_task(task_id, "error", error="已取消")
+            _finish_export_task(task_id, "error", error="已取消")
         except Exception as e:
             _finish_export_task(task_id, "error", error=self._safe_error(e))
 

@@ -11,7 +11,7 @@ Guidance for agents working in this repository.
 ## Commands
 
 ```bash
-# Syntax check + unit tests (stdlib unittest, 277 tests, no network calls)
+# Syntax check + unit tests (stdlib unittest, 286 tests, no network calls)
 python -m py_compile fofatoto.py
 python -m unittest test_fofatoto -v
 
@@ -61,7 +61,9 @@ Everything lives in `fofatoto.py` (~4501 lines) plus `test_fofatoto.py`. No pack
 | `main()` | 4498 | argparse; first switches non-TTY stdout to line buffering (docker logs / 重定向下横幅与启动信息即时落盘); web mode when `--web` or no query + no batch file + no `-c`/`--check` + no `--icon`; CLI calls `announce_update(blocking=True)` after the banner unless `--no-update-check` |
 | `build_parser`, `handle_single_mode`, `handle_batch_mode`, `handle_icon_mode`, `normalize_batch_targets`, `load_batch_targets`, `run_batch_search`, `export_results` | — | CLI path: parse args, run single / batch / icon mode, load the batch file, run the batch, write the export. `normalize_batch_targets` (4581) trims lines and drops blanks and `#` comments for both the CLI file and Web `/api/batch` |
 
-**Time-cursor strategy (`search_all_efficient`):** probe with `size=1` → loop querying `before` in windows of at most 10000 rows (1000-row tail floor when the target is above 10000); the next cursor is `min(lastupdatetime) - 1s` → dedup by host → stop when a page is short of the requested size, the fill/max target is met, or the batch has no parseable `lastupdatetime`. When the probed total is greater than 0, the target after the fill/max math is at least 1 (`int(1 * 0.8)` no longer skips the fetch).
+**Time-cursor strategy (`search_all_efficient`):** probe with `size=1` → loop querying `before` in windows of at most 10000 rows (1000-row tail floor when the target is above 10000); wrap the original query in parentheses before appending `&& before=...` so every `||` branch is constrained. The next cursor is `min(lastupdatetime) - 1s` → dedup by host → stop when a page is short of the requested size, the fill/max target is met, or the batch has no parseable `lastupdatetime`. A cursor that does not move strictly earlier stops the export with `partial=True` and an `EVENT_ERROR_PARTIAL` event. When the probed total is greater than 0, the target after the fill/max math is at least 1 (`int(1 * 0.8)` no longer skips the fetch).
+
+**Web export completion:** `_finish_export_task` checks cancellation under the same lock as the terminal transition. Cancelled tasks that keep results become partial. Discarded exports and cancelled exports with no results become errors and their generated files are deleted. `_write_web_exports` reserves each output path before writing and cleans up its own files on failure. Batch cancellation and normal completion share the same write path inside the exception handler's scope, and batch `partial` includes every completed child query's `SearchStats.partial`. `_read_body` accepts only JSON objects (including for login).
 
 ## Editing the Web UI
 
