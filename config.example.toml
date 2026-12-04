@@ -1,0 +1,24 @@
+# 可选。省略时，Web 新标签页和 CLI 使用第一个可用账号。
+# 顶层设置写在第一个 [[accounts]] 之前。
+default_account = "账号1"
+
+[[accounts]]
+name = "账号1"
+url = "https://fofa.info"
+key = "your-fofa-key-here"
+
+[[accounts]]
+name = "团队中转"
+url = "https://relay.example"
+key = "your-fofa-key-here"
+
+# 暂时不用的账号，连同 [[accounts]] 一起注释。
+# [[accounts]]
+# name = "备用中转"
+# url = "https://backup.example"
+# key = "your-fofa-key-here"
+
+# 可选。开启 Web 登录时取消下面三行的注释，并设置自己的访问密钥。
+# [web_auth]
+# enabled = true
+# secret = "请换成自己的访问密钥"

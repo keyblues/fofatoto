@@ -81,7 +81,7 @@ Account quota units remain distinct: `_local_quota_used` counts returned rows fo
 
 - By default, `config.json` (gitignored) lives next to the script/exe. `--config FILE` selects another file for CLI or Web UI; relative paths use the working directory, and Web hot-reload follows the selected file. In Nuitka onefile mode, the default directory comes from `NUITKA_ONEFILE_DIRECTORY` (NOT `NUITKA_ONEFILE_PARENT`, which is a PID, not a path — v1.2.1 had this bug).
 - `config.example.json` is the tracked template (whitelisted in `.gitignore` via `!config.example.json`).
-- **Never commit real API keys.** A real key leaked into git history previously — always verify `config.json` is not staged before committing.
+- **Never commit real API keys.** A real key leaked into Git history previously. Before committing, check the index for `config.toml`, `config.json`, and their local backups.
 - Web UI hot-reloads config: editing `config.json` takes effect on next request, no server restart needed (`ConfigManager.get_client()`). This includes `web_auth` — flipping `enabled`, rotating `secret` (revokes all issued cookies instantly), or fixing an empty `secret` all take effect on the next request.
 
 ## Version sync
