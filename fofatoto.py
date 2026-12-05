@@ -43,7 +43,7 @@ from urllib.parse import parse_qs, quote, unquote_to_bytes, urljoin, urlparse
 
 # ============ Banner ============
 
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.11.0"
 GITHUB_URL = "https://github.com/keyblues/fofatoto"
 _API_KEY_PLACEHOLDER = "your-fofa-key-here"
 DEFAULT_CONFIG_TOML = f"""# 可选。填写某个账号的 name，省略时使用第一个可用账号。
