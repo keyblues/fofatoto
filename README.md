@@ -163,7 +163,7 @@ CLI 和 Web 默认优先读取脚本或可执行文件旁的 `config.toml`，其
 
 ```bash
 ./fofatoto -w --config ./accounts.toml
-./fofatoto -c --config ./legacy.json
+./fofatoto --check --config ./legacy.json
 ```
 
 仓库会忽略示例中的私有 `accounts.toml`、默认配置及其 `.bak` 备份。使用其他自定义文件名时，可以将真实配置放在仓库目录之外。
@@ -415,10 +415,11 @@ TXT 模式根据查询字段自动决定输出内容：
 
 ### 账户状态检测
 
-`-c` / `--check` 快速检测账户：仅显示 Banner 与账户状态（VIP 等级、剩余查询、过期时间等）后退出，不执行查询：
+`--check` 显示账号状态，包括 VIP 等级、剩余额度和过期时间。单独执行 `-c` 也可检查账号。发布包以 `-c` 开头且后面还有参数时，Nuitka 会提前退出。与其他选项组合时，请用 `--check`，或将 `-c` 放在命令末尾。
 
 ```bash
 ./fofatoto -c
+./fofatoto --check --config ./accounts.toml
 ```
 
 ### 更新检查
