@@ -512,6 +512,7 @@ var fieldCategories=__FIELD_CATEGORIES_JSON__;
 var selectedFields=__DEFAULT_FIELDS_JSON__;
 var currentMode="instant",currentResults=[],currentTotal=0,currentColumns=[],currentView=[],rowHeight=0,OVERSCAN=10,previewRendered=false,exportTaskId=null,exportPollTimer=null,sortColumn=null,sortAsc=true,historyActiveIndex=-1,historyVisibleItems=[],vsLastWindow=null;
 var instantSearchRequestId=0;
+var pendingPreview=null;
 var ACCOUNT_CONFIG_INTERVAL=5000,ACCOUNT_REFRESH_INTERVAL=180000;
 var accountRefreshTimer=null,lastAccountRefresh=0,accountInfoRepoll=null,accountInfoRequestId=0;
 var selectedAccountId="",selectedAccountScope="",accountConfig=null;
@@ -738,10 +739,15 @@ function missingAccountMessage(d){
   if(!d.account_missing)return "请先配置可用账号";
   return d.accounts.length?"所选账号不可用，请重新选择":"所选账号不可用，请配置账号后重新选择";
 }
-function syncAccountConfig(d,id,selection){
-  if(!d||!Number.isSafeInteger(d.config_revision)||selection!==accountSelectionRevision||id!==selectedAccountId)return;
-  // 配置按服务端版本发布，搜索编号只控制结果和消息。
-  if(accountConfig&&d.config_revision<=accountConfig.config_revision)return;
+function currentConfigInstance(){return accountConfig&&accountConfig.config_instance}
+function syncAccountConfig(d,id,selection,requestInstance){
+  if(!d||!Number.isSafeInteger(d.config_revision)||selection!==accountSelectionRevision||id!==selectedAccountId)return false;
+  if(accountConfig){
+    var current=currentConfigInstance();
+    // 版本只在同一服务实例内有序。跨越实例切换的在途响应交给新请求确认。
+    if(d.config_instance!==current&&requestInstance!==current)return false;
+    if(d.config_instance===current&&d.config_revision<=accountConfig.config_revision)return true;
+  }
   var scope=d.cache_scope,changed=scope!==selectedAccountScope;
   if(changed){
     clearResults();resetAccountProfile();
@@ -763,6 +769,7 @@ function syncAccountConfig(d,id,selection){
     loadAccountInfo();
   }
   updateLayout();
+  return true;
 }
 function chooseAccount(id,accounts){
   if(id===selectedAccountId&&selectedAccountScope)return;
@@ -770,6 +777,7 @@ function chooseAccount(id,accounts){
   selectedAccountScope="";
   accountSelectionRevision++;
   accountConfig=null;
+  pendingPreview=null;
   instantSearchRequestId++;
   clearResults();clearMessage();resetAccountProfile();
   renderAccountPicker(id,accounts);
@@ -800,13 +808,13 @@ async function reloadAccountConfig(silent,force=false){
 }
 async function loadAccountInfo(){
   if(!selectedAccountId||!selectedAccountScope)return;
-  var id=selectedAccountId,selection=accountSelectionRevision;
+  var id=selectedAccountId,selection=accountSelectionRevision,instance=currentConfigInstance();
   var requestId=++accountInfoRequestId,info=document.getElementById("accountStatus");
   var quota=document.getElementById("accountDetailQuota"),error=document.getElementById("accountDetailError");
   clearTimeout(accountInfoRepoll);accountInfoRepoll=null;lastAccountRefresh=Date.now();
   try{
     var data=await(await fetch(accountUrl("/api/info",id))).json();
-    if(data.success)syncAccountConfig(data.data,id,selection);
+    if(data.success&&!syncAccountConfig(data.data,id,selection,instance))return;
     if(requestId!==accountInfoRequestId)return;
     if(!data.success)throw new Error(formatApiError(data,"账户信息不可用"));
     var d=data.data;
@@ -846,20 +854,50 @@ function iconModalError(msg){var el=document.getElementById("iconModalError");el
 function submitIconExtract(){var inp=document.getElementById("iconTargetInput"),target=inp.value.trim();if(!target){iconModalError("请输入网站地址");return}var btn=document.getElementById("iconExtractBtn"),oldText=btn.textContent;btn.disabled=true;btn.textContent="提取中...";fetch("/api/icon",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:target})}).then(function(r){return r.json()}).then(function(data){if(!data.success){iconModalError(formatApiError(data,"icon 提取失败"));return}var hash=(data.data||{}).icon_hash;if(!hash){iconModalError("服务器返回数据缺少 icon_hash，请重试");return}var q='icon_hash="'+hash+'"';var qin=document.getElementById("queryInput");qin.value=q;autoResizeQueryInput();closeIconModal();qin.focus()}).catch(function(e){iconModalError("网络错误: "+e.message)}).finally(function(){btn.disabled=false;btn.textContent=oldText})}
 function applyInstantResults(data){clearMessage();currentResults=data.data.results||[];currentColumns=data.data.columns||[];currentTotal=(data.data&&data.data.total)||0;var box=getScrollBox();if(box)box.scrollTop=0;renderResults(data.data)}
 async function readAccountConfig(id,force=false){
-  var selection=accountSelectionRevision;
-  var result=await(await fetch(accountUrl(force?"/api/config?reload=1":"/api/config",id))).json();
-  if(result.success)syncAccountConfig(result.data,id,selection);
-  else if(selection===accountSelectionRevision&&id===selectedAccountId)
-    throw new Error(formatApiError(result,"无法读取配置"));
+  var selection=accountSelectionRevision,pending=pendingPreview;
+  var url=accountUrl(force?"/api/config?reload=1":"/api/config",id);
+  for(var attempt=0;attempt<2;attempt++){
+    var instance=currentConfigInstance();
+    var result=await(await fetch(url)).json();
+    if(selection!==accountSelectionRevision||id!==selectedAccountId)return;
+    if(!result.success)throw new Error(formatApiError(result,"无法读取配置"));
+    if(syncAccountConfig(result.data,id,selection,instance)){
+      // 只有在收到查询结果后发起的配置请求才能确认这份结果。
+      if(pending&&pending===pendingPreview)finishPendingPreview(pending);
+      return;
+    }
+  }
+  throw new Error("配置已变化，请重新读取账号配置");
+}
+function finishPendingPreview(pending){
+  pendingPreview=null;
+  var d=pending.result.data;
+  if(!accountConfig.configured){showMessage("error",missingAccountMessage(accountConfig));return}
+  if(d.account_id!==selectedAccountId||d.cache_scope!==selectedAccountScope){
+    showMessage("error","账号配置已更新，请重新查询");return;
+  }
+  loadAccountInfo();
+  var requestId=instantSearchRequestId;
+  var saved=writePreviewCache(pending.key,d,pending.generation);
+  applyInstantResults(pending.result);setPreviewCacheSource("实时查询");
+  saved.then(function(status){
+    if(requestId===instantSearchRequestId&&previewRendered&&selectedAccountScope===d.cache_scope){
+      setPreviewCacheSource(status==="stored"?"实时查询 · 已缓存":status==="too_large"?"实时查询 · 结果超过 5 MiB，未缓存":status==="unavailable"?"实时查询 · 浏览器缓存不可用":"实时查询");
+    }
+  });
 }
 async function doInstantSearch(query,forceRefresh){
   var requestId=++instantSearchRequestId,generation=previewCacheGeneration;
   var id=selectedAccountId,selection=accountSelectionRevision;
   var params={query:query,size:parseInt(document.getElementById("instantSize").value)||100,fields:getSelectedFields(),full:document.getElementById("instantFull").checked};
+  var pending=pendingPreview;
+  if(pending&&(forceRefresh||pending.result.data.account_id!==id||pending.key!==previewCacheKey(pending.result.data.cache_scope,params))){
+    pending=pendingPreview=null;
+  }
   clearResults();showMessage("info","查询中...");
   try{
     await readAccountConfig(id);
-    if(requestId!==instantSearchRequestId)return;
+    if(requestId!==instantSearchRequestId||pending)return;
     if(!accountConfig.configured){showMessage("error",missingAccountMessage(accountConfig));return}
     var scope=selectedAccountScope;
     if(previewCacheEnabled){
@@ -881,31 +919,29 @@ async function doInstantSearch(query,forceRefresh){
       }
     }
     if(requestId!==instantSearchRequestId)return;
+    var instance=currentConfigInstance();
     var data=await(await fetch(accountUrl("/api/search",id),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)})).json();
-    if(!data.success)syncAccountConfig(data.data,id,selection);
+    if(!data.success)syncAccountConfig(data.data,id,selection,instance);
     if(requestId!==instantSearchRequestId){
       if(data.success&&data.data.account_id===selectedAccountId&&data.data.cache_scope===selectedAccountScope)loadAccountInfo();
       return;
     }
+    if(data.success){
+      pending={result:data,key:previewCacheKey(data.data.cache_scope,params),generation:generation};
+      pendingPreview=pending;
+    }
     await readAccountConfig(id);
-    if(requestId!==instantSearchRequestId)return;
+    if(requestId!==instantSearchRequestId||pending)return;
     if(!accountConfig.configured){showMessage("error",missingAccountMessage(accountConfig));return}
-    var responseScope=data.success?data.data.cache_scope:scope;
-    if(selectedAccountScope!==responseScope||(data.success&&data.data.account_id!==id)){
-      showMessage("error","账号配置已更新，请重新查询");return;
+    if(selectedAccountScope!==scope){showMessage("error","账号配置已更新，请重新查询");return}
+    showMessage("error",formatApiError(data,"搜索失败"));
+  }catch(e){
+    if(requestId!==instantSearchRequestId)return;
+    if(!pending)showMessage("error","请求失败: "+e.message);
+    else if(pending===pendingPreview){
+      showMessage("error","已收到查询结果，等待重新核对账号配置："+e.message);
     }
-    if(!data.success){
-      showMessage("error",formatApiError(data,"搜索失败"));return;
-    }
-    loadAccountInfo();
-    var saved=writePreviewCache(previewCacheKey(responseScope,params),data.data,generation);
-    applyInstantResults(data);setPreviewCacheSource("实时查询");
-    saved.then(function(status){
-      if(requestId===instantSearchRequestId&&previewRendered&&selectedAccountScope===responseScope){
-        setPreviewCacheSource(status==="stored"?"实时查询 · 已缓存":status==="too_large"?"实时查询 · 结果超过 5 MiB，未缓存":status==="unavailable"?"实时查询 · 浏览器缓存不可用":"实时查询");
-      }
-    });
-  }catch(e){if(requestId===instantSearchRequestId)showMessage("error","请求失败: "+e.message)}
+  }
 }
 function doDeepExport(query){var fill=parseFloat(document.getElementById("exportFill").value),maxSize=parseInt(document.getElementById("exportMaxSize").value)||0,fields=getSelectedFields(),full=document.getElementById("exportFull").checked;if(isNaN(fill))fill=0.8;if(fill<=0||fill>1){showMessage("error","覆盖率必须在 0 到 1 之间");return}if(maxSize<0){showMessage("error","上限不能小于 0");return}if(exportPollTimer){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}exportTaskId=null;clearMessage();showExportPanelStart(query,fill,maxSize,full);setSearchBusy(true,"导出中...");fetch(accountUrl("/api/export"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:query,fill_percent:fill,max_size:maxSize,fields:fields,full:full})}).then(function(r){return r.json()}).then(function(data){handleExportSubmission(data,"导出失败")}).catch(function(e){setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})}
 function doBatchSearch(baseQuery){var ph=document.getElementById("batchPlaceholder").value||"{}",targets=document.getElementById("batchTargets").value.trim(),fill=parseFloat(document.getElementById("batchFill").value)||0.8,maxSize=parseInt(document.getElementById("batchMaxSize").value)||0,fields=getSelectedFields();if(!targets){showMessage("error","请输入批量目标");return}if(baseQuery.indexOf(ph)===-1){showMessage("error","基础查询必须包含占位符: "+ph);return}if(maxSize<0){showMessage("error","每目标上限不能小于 0");return}if(exportPollTimer){showMessage("error","已有任务正在运行，请先取消或等待完成");return}var targetLines=targets.replace(/\r/g,"").split("\n").map(function(l){return l.trim()}).filter(function(l){return l&&l.charAt(0)!=="#"});if(!targetLines.length){showMessage("error","请输入批量目标");return}exportTaskId=null;clearMessage();showBatchPanelStart(baseQuery,targetLines.length,ph,fill,maxSize);setSearchBusy(true,"批量查询中...");fetch(accountUrl("/api/batch"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({base_query:baseQuery,targets:targetLines,placeholder:ph,fill_percent:fill,max_size:maxSize,fields:fields})}).then(function(r){return r.json()}).then(function(data){handleExportSubmission(data,"批量导出失败")}).catch(function(e){setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})}
@@ -1154,6 +1190,7 @@ class _ConfigSnapshot:
     web_auth_enabled: bool
     web_auth_secret: str = field(repr=False)
     web_auth_error: str
+    instance_id: str
     revision: int
 
     def web_auth_settings(self) -> tuple[bool, str, str]:
@@ -1188,6 +1225,7 @@ class _ConfigSnapshot:
             "config_path": str(self.config_file),
             "config_format": self.config_format,
             "config_template": self.config_template,
+            "config_instance": self.instance_id,
             "config_revision": self.revision,
             "web_auth_enabled": self.web_auth_enabled,
             "cache_scope": _preview_cache_scope(account.url, account.key) if account else "",
@@ -1212,6 +1250,7 @@ class ConfigManager:
         # None 表示尚未成功读取；文件身份也参与比较，识别原子替换。
         self._cache_key: Optional[tuple] = None
         self._load_lock = threading.Lock()
+        self._instance_id = uuid.uuid4().hex
         self._snapshot_revision = 0
 
     @property
@@ -1248,7 +1287,7 @@ class ConfigManager:
         """在同一次加锁读取中绑定账号、诊断和鉴权。"""
         with self._load_lock:
             self._reload(force)
-            # 微秒可由 JavaScript 精确表示。单调时钟也允许浏览器跨进程重启比较。
+            # 同一实例内按加锁读取顺序编号；微秒可由 JavaScript 精确表示。
             self._snapshot_revision = max(self._snapshot_revision + 1, time.monotonic_ns() // 1000)
             auth_error = self._web_auth_error
             if self._cache_key is None:
@@ -1263,6 +1302,7 @@ class ConfigManager:
                 self.web_auth_enabled,
                 self.web_auth_secret,
                 auth_error,
+                self._instance_id,
                 self._snapshot_revision,
             )
 
@@ -1352,6 +1392,8 @@ class ConfigManager:
             return "web_auth.enabled 需要填写布尔值 true 或 false"
         if self.web_auth_enabled and "enabled" not in web_auth:
             return "关闭 Web 登录请显式设置 web_auth.enabled = false"
+        if self.web_auth_enabled and enabled and "secret" not in web_auth:
+            return "已开启 Web 登录，缺少 web_auth.secret"
         secret = web_auth.get("secret", "")
         if not isinstance(secret, str):
             return "web_auth.secret 需要填写文本"
