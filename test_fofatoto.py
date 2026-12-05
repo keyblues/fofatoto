@@ -16,13 +16,16 @@ import os
 import re
 import socket
 import ssl
+import stat
 import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -351,6 +354,16 @@ class RedactTest(unittest.TestCase):
             "http://x?key=***&size=1",
         )
 
+    def test_partial_and_nested_url_encoding_redact_only_the_matching_secret(self):
+        key = "Token ñ/+"
+        mixed = "%54oken+%c3%B1%2f%2B"
+        nested = urllib.parse.quote(urllib.parse.quote_plus(key), safe="")
+        unrelated = "token+%C3%b1%2F%2B"
+        self.assertEqual(
+            fofatoto._redact_sensitive(f"{unrelated} [{mixed}] [{nested}]", key),
+            f"{unrelated} [***] [***]",
+        )
+
 
 class FofaResultTest(unittest.TestCase):
     def test_to_dict_drops_empty_known_fields(self):
@@ -422,7 +435,7 @@ class SearchRetryTest(unittest.TestCase):
         def fake_urlopen(url, timeout=None):
             return FakeResponse({"error": True, "errmsg": "[-700] 无效key"})
 
-        client = fofatoto.FofaClient("https://fofa.info", "k")
+        client = fofatoto.FofaClient("https://fofa.info", "test-search-key")
         with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
             with self.assertRaises(fofatoto.FofaAPIError) as ctx:
                 client.search("q", fields="ip")
@@ -437,6 +450,52 @@ class SearchRetryTest(unittest.TestCase):
             with self.assertRaises(fofatoto.FofaAPIError) as ctx:
                 client.search("q", fields="ip", max_retries=1)
         self.assertNotIn("SECRETKEY", str(ctx.exception))
+
+    def test_network_and_api_retry_details_redact_raw_and_encoded_key(self):
+        key = "test-secret +/=123"
+        quoted = urllib.parse.quote(key, safe="")
+        query_encoded = urllib.parse.quote_plus(key)
+        mixed = quoted.replace("%2B", "%2b").replace("%3D", "%3d")
+        client = fofatoto.FofaClient("https://fofa.info", key)
+        retry = mock.Mock()
+        detail = f"temporary error with {key} / {quoted} / {query_encoded} / {mixed}"
+        responses = [OSError(detail), FakeResponse({"error": True, "errmsg": detail})]
+        with (
+            mock.patch.object(urllib.request, "urlopen", side_effect=responses),
+            mock.patch.object(fofatoto, "_sleep_interruptible"),
+            self.assertRaises(fofatoto.FofaAPIError) as error,
+        ):
+            client.search("q", max_retries=2, retry_callback=retry)
+        retry.assert_called_once()
+        for reported in (str(error.exception), str(retry.call_args.args[2])):
+            self.assertIn("temporary error", reported)
+            for value in (key, quoted, query_encoded, mixed):
+                self.assertNotIn(value, reported)
+
+    def test_cli_account_and_search_errors_redact_upstream_keys(self):
+        key = "cli-test-key+/=é"
+        encoded = urllib.parse.quote(key, safe="")
+        lowercase = re.sub(r"%[0-9A-F]{2}", lambda match: match[0].lower(), encoded)
+        partial = encoded.replace("cli", "%63l%69", 1).replace("%2B", "%2b")
+        nested = urllib.parse.quote(encoded, safe="")
+        spellings = (key, encoded, lowercase, partial, nested)
+        client = fofatoto.FofaClient("https://fofa.info", key)
+        response = FakeResponse({"error": True, "errmsg": "invalid credential " + " / ".join(spellings)})
+        args = fofatoto.build_parser().parse_args(["q", "-l", "1"])
+        with (
+            mock.patch.object(urllib.request, "urlopen", return_value=response),
+            mock.patch.object(sys, "stdout", io.StringIO()) as stdout,
+            mock.patch.object(sys, "stderr", io.StringIO()) as stderr,
+        ):
+            fofatoto.print_account_status(client)
+            with self.assertRaises(SystemExit) as error:
+                fofatoto.handle_single_mode(client, args)
+            self.assertEqual(error.exception.code, 1)
+            fofatoto.run_batch_search(client, ["q"], args)
+        self.assertEqual(stderr.getvalue().count("invalid credential"), 2)
+        self.assertIn("invalid credential", stdout.getvalue())
+        for value in spellings:
+            self.assertNotIn(value, stdout.getvalue() + stderr.getvalue())
 
 
 class SearchAllEfficientCursorTest(unittest.TestCase):
@@ -543,7 +602,7 @@ class SearchAllEfficientCursorTest(unittest.TestCase):
                         progress_callback=events.append,
                     )
                 self.assertEqual(len(calls), 3)
-                self.assertEqual(len(stats.results), 2)
+                self.assertEqual([r.host for r in stats.results], ["a.example", "b.example"])
                 self.assertTrue(stats.partial)
                 self.assertEqual(stats.total_quota_used, 11)
                 self.assertIn(
@@ -708,7 +767,6 @@ class BatchPerTargetLimitTest(unittest.TestCase):
         if deep_side_effect is not None:
             client.search_all_efficient.side_effect = deep_side_effect
         handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
-        handler._safe_error = mock.Mock(side_effect=str)
         with fofatoto._export_lock:
             fofatoto._export_tasks[task_id] = fofatoto.ExportTask(
                 task_id=task_id, kind="batch"
@@ -716,12 +774,12 @@ class BatchPerTargetLimitTest(unittest.TestCase):
         self.addCleanup(lambda: fofatoto._export_tasks.pop(task_id, None))
         write_mock = mock.Mock(return_value={"csv": "x"}, side_effect=write_error)
         with (
-            mock.patch.object(handler, "_current_client", return_value=client),
             mock.patch.object(fofatoto, "_write_web_exports", write_mock),
             mock.patch.object(fofatoto, "_sleep_interruptible", side_effect=sleep_side_effect),
         ):
             handler._run_batch_task(
                 task_id,
+                client,
                 ["host=a.com", "host=b.com"],
                 "ip,port",
                 0.8,
@@ -944,8 +1002,6 @@ class ExportCancellationTest(unittest.TestCase):
                             total_quota_used=2,
                         )
                         handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
-                        handler._current_client = mock.Mock(return_value=client)
-                        handler._safe_error = mock.Mock(side_effect=str)
                         path = Path(tmp) / f"{task_id}.csv"
 
                         def write(*args):
@@ -959,9 +1015,9 @@ class ExportCancellationTest(unittest.TestCase):
 
                         with mock.patch.object(fofatoto, "_write_web_exports", write):
                             if kind == "export":
-                                handler._run_export_task(task_id, "q", "host", 1.0, 0, False)
+                                handler._run_export_task(task_id, client, "q", "host", 1.0, 0, False)
                             else:
-                                handler._run_batch_task(task_id, ["q"], "host", 1.0)
+                                handler._run_batch_task(task_id, client, ["q"], "host", 1.0)
                         self.assertEqual(task.total_quota_used, 2)
                         if discard or not has_results:
                             self.assertEqual(task.status, "error")
@@ -979,7 +1035,9 @@ class BatchTargetNormalizeTest(unittest.TestCase):
         handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
         sent = {}
         holder = {}
-        handler._require_client = mock.Mock(return_value=object())
+        handler._require_client = mock.Mock(
+            return_value=fofatoto.FofaClient("https://fofa.info", "batch-test-key")
+        )
         handler._read_body = mock.Mock(
             return_value={
                 "base_query": 'host="{}"',
@@ -1013,7 +1071,7 @@ class BatchTargetNormalizeTest(unittest.TestCase):
         )
         self.assertTrue(sent.get("success"))
         self.assertEqual(
-            holder["args"][1], ['host="a.com"', 'host="b.com"']
+            holder["args"][2], ['host="a.com"', 'host="b.com"']
         )
         task = fofatoto._export_tasks[sent["task_id"]]
         self.assertEqual(task.total_targets, 2)
@@ -1173,8 +1231,40 @@ class ConfigFileOptionTest(unittest.TestCase):
     def test_default_config_stays_next_to_application(self):
         with mock.patch.object(fofatoto, "_app_config_dir", return_value=self.folder):
             cm = fofatoto.ConfigManager()
-        self.assertEqual(cm.config_file, self.folder / "config.json")
+        self.assertEqual(cm.config_file, self.folder / "config.toml")
         self.assertEqual(cm.config_dir, self.folder)
+
+    def test_default_prefers_toml_and_keeps_the_initial_path_on_reload(self):
+        legacy = self.folder / "config.json"
+        legacy.write_text('{"url":"https://fofa.info","key":"legacy-test-key"}', encoding="utf-8")
+        with mock.patch.object(fofatoto, "_app_config_dir", return_value=self.folder):
+            using_legacy = fofatoto.ConfigManager()
+            self.assertEqual(using_legacy.get_client().key, "legacy-test-key")
+            toml = self.folder / "config.toml"
+            toml.write_text(fofatoto.DEFAULT_CONFIG_TOML.replace("your-fofa-key-here", "new-test-key"), encoding="utf-8")
+            using_toml = fofatoto.ConfigManager()
+        self.assertEqual(using_legacy.config_file, legacy)
+        self.assertEqual(using_legacy.get_client().key, "legacy-test-key")
+        self.assertEqual(using_toml.config_file, toml)
+        self.assertEqual(using_toml.get_client().key, "new-test-key")
+        self.assertEqual(fofatoto.ConfigManager(legacy).get_client().key, "legacy-test-key")
+
+    def test_broken_preferred_toml_has_no_fallback_to_legacy(self):
+        toml = self.folder / "config.toml"
+        toml.write_text('[[accounts]]\nkey = "broken-test-key" !', encoding="utf-8")
+        (self.folder / "config.json").write_text(
+            '{"url":"https://fofa.info","key":"legacy-test-key"}', encoding="utf-8"
+        )
+        with (
+            mock.patch.object(fofatoto, "_app_config_dir", return_value=self.folder),
+            mock.patch.object(sys, "stderr", io.StringIO()) as stderr,
+        ):
+            cm = fofatoto.ConfigManager()
+            self.assertIsNone(cm.get_client())
+            errors = cm.public_status()["config_issues"]
+        self.assertIn(str(toml), errors[0])
+        self.assertIn("第 2 行、第 25 列", errors[0])
+        self.assertNotIn("broken-test-key", stderr.getvalue() + errors[0])
 
     def test_profile_is_official_only_by_configured_host(self):
         path = self.folder / "account.json"
@@ -1208,6 +1298,76 @@ class ConfigFileOptionTest(unittest.TestCase):
         self.assertEqual(cm.get_client().key, "second-longer-test-key")
         self.assertEqual(cm.web_auth_secret, "new-secret-longer")
 
+    def test_legacy_config_uses_default_account_and_preserves_the_file(self):
+        path = self.folder / "legacy.json"
+        config = {
+            "url": "https://fofa.info/",
+            "key": "legacy-test-key",
+            "web_auth": {"enabled": True, "secret": "legacy-test-secret"},
+            "extra": {"setting": 1},
+        }
+        path.write_text(json.dumps(config), encoding="utf-8")
+        path.chmod(stat.S_IREAD)
+        self.addCleanup(path.chmod, stat.S_IREAD | stat.S_IWRITE)
+        original = path.read_bytes()
+        original_stat = path.stat()
+        cm = fofatoto.ConfigManager(path)
+        self.assertTrue(cm.ensure_exists())
+        self.assertEqual(cm.get_client().key, "legacy-test-key")
+        self.assertEqual(cm.web_auth_secret, "legacy-test-secret")
+        self.assertEqual(cm.public_status()["account_name"], "FOFA 官方")
+        self.assertTrue(cm.public_status()["account_use_profile_name"])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertTrue(os.path.samestat(original_stat, path.stat()))
+        self.assertEqual(path.stat().st_mtime_ns, original_stat.st_mtime_ns)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), stat.S_IMODE(original_stat.st_mode))
+        with mock.patch.object(Path, "read_text") as read_text:
+            cm.load()
+        read_text.assert_not_called()
+        self.assertEqual(list(self.folder.iterdir()), [path])
+
+    def test_read_only_flat_config_is_usable_without_attempting_a_write(self):
+        path = self.folder / "read-only.json"
+        original = '{"url":"https://fofa.info","key":"read-only-test-key"}'
+        path.write_text(original, encoding="utf-8")
+        cm = fofatoto.ConfigManager(path)
+        with (
+            mock.patch.object(fofatoto.os, "replace", side_effect=AssertionError("unexpected replace")) as replace,
+            mock.patch.object(Path, "write_text", side_effect=AssertionError("unexpected write")) as write,
+        ):
+            self.assertEqual(cm.get_client().key, "read-only-test-key")
+            self.assertTrue(cm.public_status()["configured"])
+        replace.assert_not_called()
+        write.assert_not_called()
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        self.assertEqual(list(self.folder.iterdir()), [path])
+
+    def test_legacy_json_with_custom_suffix_or_no_suffix(self):
+        for filename in ("credentials", "credentials.cfg"):
+            with self.subTest(filename=filename):
+                path = self.folder / filename
+                path.write_text(
+                    '{"url":"https://relay.example/prefix","key":"legacy-test-key"}', encoding="utf-8-sig"
+                )
+                cm = fofatoto.ConfigManager(path)
+                self.assertEqual(cm.get_client().key, "legacy-test-key")
+                self.assertEqual(cm.public_status()["account_name"], "relay.example")
+                self.assertEqual(cm.public_status()["config_format"], "JSON")
+
+    def test_draft_json_accounts_direct_users_to_toml(self):
+        path = self.folder / "draft.json"
+        entry = {"url": "https://fofa.info", "key": "draft-test-key"}
+        for accounts in ([{"id": "work", **entry}], {"work": entry}):
+            with self.subTest(accounts=type(accounts)):
+                original = json.dumps({"accounts": accounts})
+                path.write_text(original, encoding="utf-8")
+                cm = fofatoto.ConfigManager(path)
+                self.assertIsNone(cm.get_client())
+                issue = cm.public_status()["config_issues"][0]
+                self.assertIn("config.toml", issue)
+                self.assertNotIn(entry["key"], issue)
+                self.assertEqual(path.read_text(encoding="utf-8"), original)
+
     def test_relative_config_uses_current_working_directory(self):
         original_cwd = Path.cwd()
         try:
@@ -1217,13 +1377,149 @@ class ConfigFileOptionTest(unittest.TestCase):
             os.chdir(original_cwd)
         self.assertEqual(cm.config_file, self.folder / "accounts" / "official.json")
 
-    def test_missing_selected_config_creates_template_at_selected_path(self):
-        path = self.folder / "new-account.json"
-        cm = fofatoto.ConfigManager(path)
-        with mock.patch.object(sys, "stdout", io.StringIO()):
-            self.assertFalse(cm.ensure_exists())
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), fofatoto.DEFAULT_CONFIG)
-        self.assertFalse((self.folder / "config.json").exists())
+    def test_missing_selected_config_creates_the_matching_template(self):
+        for suffix, parser in ((".TOML", tomllib.loads), (".json", json.loads)):
+            with self.subTest(suffix=suffix), mock.patch.object(sys, "stdout", io.StringIO()):
+                path = self.folder / f"new-account{suffix}"
+                cm = fofatoto.ConfigManager(path)
+                self.assertFalse(cm.ensure_exists())
+                self.assertEqual(parser(path.read_text(encoding="utf-8")), parser(cm.config_template))
+                self.assertIsNone(cm.get_client())
+        self.assertFalse((self.folder / "config.toml").exists())
+
+    def test_first_run_toml_only_needs_the_key(self):
+        with (
+            mock.patch.object(fofatoto, "_app_config_dir", return_value=self.folder),
+            mock.patch.object(sys, "argv", ["fofatoto.py", "-c"]),
+            mock.patch.object(fofatoto, "announce_update"),
+            mock.patch.object(sys, "stdout", io.StringIO()) as stdout,
+            mock.patch.object(sys, "stderr", io.StringIO()) as stderr,
+            mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse({"username": "alice"})) as upstream,
+        ):
+            with self.assertRaises(SystemExit) as error:
+                fofatoto.main()
+            self.assertEqual(error.exception.code, 1)
+            path = self.folder / "config.toml"
+            template = path.read_text(encoding="utf-8")
+            self.assertEqual(tomllib.loads(template), {
+                "accounts": [{"url": "https://fofa.info", "key": "your-fofa-key-here"}],
+                "web_auth": {"enabled": False, "secret": ""},
+            })
+            self.assertIn('# name = "个人账号"', template)
+            self.assertIn('# default_account = "个人账号"', template)
+            self.assertIn(str(path), stdout.getvalue())
+            self.assertIn(template, stderr.getvalue())
+            upstream.assert_not_called()
+            path.write_text(template.replace("your-fofa-key-here", "first-run-test-key"), encoding="utf-8")
+            fofatoto.main()
+        upstream.assert_called_once()
+        self.assertIn("FOFA 账号: FOFA 官方", stdout.getvalue())
+
+    def test_unnamed_single_account_uses_a_service_label(self):
+        path = self.folder / "accounts.toml"
+        for url, name in (
+            ("https://en.fofa.info", "FOFA 官方"),
+            ("https://relay.example:8080/fofa", "relay.example"),
+        ):
+            with self.subTest(url=url):
+                path.write_text(f'[[accounts]]\nurl = "{url}"\nkey = "unnamed-test-key"\n', encoding="utf-8")
+                cm = fofatoto.ConfigManager(path)
+                self.assertEqual(cm.get_client().account_name, name)
+                status = cm.public_status()
+                self.assertEqual(status["service_url"], url)
+                self.assertTrue(status["account_use_profile_name"])
+
+    def test_example_toml_has_multiple_accounts_and_optional_auth(self):
+        text = Path(__file__).with_name("config.example.toml").read_text(encoding="utf-8")
+        config = tomllib.loads(text)
+        names = [account["name"].strip() for account in config["accounts"]]
+        self.assertEqual(len(names), 2)
+        self.assertEqual(len(set(names)), 2)
+        self.assertTrue(all(names))
+        self.assertIn(config["default_account"].strip(), names)
+        self.assertTrue(all(set(account) == {"name", "url", "key"} for account in config["accounts"]))
+        self.assertNotIn("web_auth", config)
+        self.assertIn("# [web_auth]\n# enabled = true", text)
+
+    def test_legacy_example_still_uses_the_released_schema(self):
+        text = Path(__file__).with_name("config.example.json").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(text), json.loads(fofatoto.LEGACY_CONFIG_JSON))
+
+    def test_account_config_issues_locate_fields_and_keep_the_valid_default(self):
+        path = self.folder / "accounts.toml"
+        valid = 'url = "https://relay.example/api"\nkey = "private-test-key"\n'
+        path.write_text(
+            'default_account = "重名"\n'
+            '[[accounts]]\nname = "坏地址"\nurl = "relay.example"\nkey = "key-one"\n'
+            '[[accounts]]\nname = "坏端口"\nurl = "https://relay.example:70000"\nkey = "key-two"\n'
+            '[[accounts]]\nname = "占位"\nurl = "https://fofa.info"\nkey = "your-api-key"\n'
+            '[[accounts]]\nname = "停用"\nenabled = false\n' + valid +
+            '[[accounts]]\nname = 42\n' + valid +
+            '[[accounts]]\nname = "重名"\n' + valid +
+            '[[accounts]]\nname = " 重名 "\n' + valid +
+            '[[accounts]]\nname = " 团队 "\n' + valid +
+            '[web_auth]\nenabled = true\nsecret = "private-web-test-secret"\n',
+            encoding="utf-8-sig",
+        )
+        manager = fofatoto.ConfigManager(path)
+        status = manager.public_status()
+        self.assertEqual(status["account_name"], "团队")
+        self.assertEqual([entry["name"] for entry in status["accounts"]], ["团队"])
+        self.assertEqual(manager.get_client(" 团队 ").base_url, "https://relay.example/api")
+        self.assertIsNone(manager.get_client("重名"))
+        self.assertIsNone(manager.get_client("停用"))
+        self.assertTrue(status["web_auth_enabled"])
+        issues = status["config_issues"]
+        for field, issue in zip(("accounts[0].url", "accounts[1].url", "accounts[2].key",
+                                 "accounts[3].enabled", "accounts[4].name", "accounts[5].name",
+                                 "accounts[6].name",
+                                 "default_account"), issues, strict=True):
+            self.assertTrue(issue.startswith(field), issue)
+        self.assertIn("注释整个 [[accounts]] 段", issues[3])
+        self.assertIn("已使用「团队」", issues[-1])
+        self.assertNotIn("private-test-key", json.dumps(status))
+        self.assertNotIn("private-web-test-secret", json.dumps(status))
+
+    def test_json_diagnostics_keep_last_working_account_and_clear_after_edit(self):
+        path = self.folder / "accounts.json"
+        valid = json.dumps({"url": "https://example.test", "key": "sample-key"})
+        path.write_text(valid, encoding="utf-8")
+        manager = fofatoto.ConfigManager(path)
+        self.assertEqual(manager.public_status()["config_issues"], [])
+        path.write_text('{\n"accounts": [}', encoding="utf-8")
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            status = manager.public_status()
+        self.assertEqual(status["account_name"], "example.test")
+        self.assertIn("第 2 行", status["config_issues"][0])
+        self.assertIn("列", status["config_issues"][0])
+        self.assertIn("沿用上一次成功读取的配置", status["config_issues"][0])
+        path.write_text(valid.replace("example.test", "second.test"), encoding="utf-8")
+        self.assertEqual(manager.public_status()["account_name"], "second.test")
+        self.assertEqual(manager.config_issues, [])
+
+    def test_toml_unclosed_value_reports_eof_and_keeps_last_snapshot(self):
+        path = self.folder / "accounts.toml"
+        valid = (
+            '[[accounts]]\nname = "个人账号"\n'
+            'url = "https://fofa.info"\nkey = "loaded-test-key"\n'
+        )
+        path.write_text(valid, encoding="utf-8")
+        manager = fofatoto.ConfigManager(path)
+        self.assertEqual(manager.get_client().key, "loaded-test-key")
+        path.write_text(valid + '[web_auth]\nsecret = "unclosed-test-secret', encoding="utf-8")
+        with mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
+            status = manager.public_status()
+            self.assertEqual(manager.get_client().key, "loaded-test-key")
+        issue = status["config_issues"][0]
+        self.assertIn("第 6 行、第 31 列", issue)
+        self.assertIn(str(path), issue)
+        self.assertIn("沿用上一次成功读取的配置", issue)
+        self.assertNotIn("unclosed-test-secret", issue + stderr.getvalue())
+        self.assertEqual(stderr.getvalue().count("[警告]"), 1)
+        path.write_text(valid.replace("个人账号", "日常工作"), encoding="utf-8")
+        self.assertIsNone(manager.get_client("个人账号"))
+        self.assertEqual(manager.public_status()["account_name"], "日常工作")
+        self.assertEqual(manager.config_issues, [])
 
     def test_main_uses_selected_config_in_web_check_and_query_modes(self):
         path = self.folder / "official.json"
@@ -1245,7 +1541,7 @@ class ConfigFileOptionTest(unittest.TestCase):
                 if mode == ["-w"]:
                     manager = server.call_args.args[0]
                     self.assertEqual(manager.config_file, path.resolve())
-                    self.assertEqual(manager.key, "selected-test-key")
+                    self.assertEqual(manager.get_client().key, "selected-test-key")
                     server.return_value.start.assert_called_once()
                     account.assert_not_called()
                 else:
@@ -1255,13 +1551,17 @@ class ConfigFileOptionTest(unittest.TestCase):
 
 
 class PreviewCacheContractTest(unittest.TestCase):
+    WORK = '[[accounts]]\nname = "工作号"\nurl = "https://fofa.info"\nkey = "test-official-key"\n'
+    RELAY = '[[accounts]]\nname = "团队 + 中转"\nurl = "https://relay.example/path"\nkey = "test-relay-key"\n'
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.path = Path(self._tmp.name) / "config.json"
-        self.path.write_text(json.dumps({
-            "url": "https://fofa.info", "key": "cache-test-key",
-        }), encoding="utf-8")
+        self.path = Path(self._tmp.name) / "config.toml"
+        self.path.write_text(
+            fofatoto.DEFAULT_CONFIG_TOML.replace("your-fofa-key-here", "cache-test-key"),
+            encoding="utf-8",
+        )
         self.manager = fofatoto.ConfigManager(self.path)
 
     def _handler(self):
@@ -1269,6 +1569,258 @@ class PreviewCacheContractTest(unittest.TestCase):
         handler.config_manager = self.manager
         handler._send_json = mock.Mock()
         return handler
+
+    def _write_accounts(self):
+        config = 'default_account = "工作号"\n' + self.RELAY + self.WORK
+        self.path.write_text(config, encoding="utf-8")
+        return config
+
+    def test_config_revisions_identify_the_server_after_its_clock_restarts(self):
+        self._write_accounts()
+        with mock.patch.object(fofatoto.time, "monotonic_ns", return_value=10_000_000):
+            first = self.manager.public_status()
+            next_read = self.manager.public_status("团队 + 中转")
+        self.assertTrue(first["config_instance"])
+        self.assertEqual(first["config_instance"], next_read["config_instance"])
+        self.assertGreater(next_read["config_revision"], first["config_revision"])
+
+        with mock.patch.object(fofatoto.time, "monotonic_ns", return_value=1_000):
+            restarted = fofatoto.ConfigManager(self.path).public_status()
+        self.assertNotEqual(restarted["config_instance"], first["config_instance"])
+        self.assertLess(restarted["config_revision"], first["config_revision"])
+
+    def test_account_list_and_cache_scope_follow_the_requested_account(self):
+        self._write_accounts()
+        default = self.manager.public_status()
+        self.assertEqual(default["account_name"], "工作号")
+        self.assertEqual(self.manager.get_client().key, "test-official-key")
+        handler = self._handler()
+        handler.path = "/api/config?account=" + urllib.parse.quote("团队 + 中转")
+        handler._web_auth_check = mock.Mock(return_value=False)
+        handler.do_GET()
+        selected = handler._send_json.call_args.args[0]["data"]
+        self.assertEqual(selected["account_name"], "团队 + 中转")
+        self.assertFalse(selected["account_use_profile_name"])
+        self.assertEqual([entry["name"] for entry in selected["accounts"]], ["团队 + 中转", "工作号"])
+        self.assertEqual(selected["service_url"], "https://relay.example/path")
+        self.assertFalse(selected["official"])
+        self.assertNotEqual(selected["cache_scope"], default["cache_scope"])
+        self.assertNotIn("test-relay-key", json.dumps(selected))
+        self.assertNotIn("test-official-key", json.dumps(selected))
+
+    def test_commented_account_is_rejected_by_all_query_routes(self):
+        config = self._write_accounts()
+        self.assertIsNotNone(self.manager.get_client("团队 + 中转"))
+        commented = "".join("# " + line for line in self.RELAY.splitlines(keepends=True))
+        self.path.write_text(config.replace(self.RELAY, commented), encoding="utf-8")
+        handler = self._handler()
+        handler._web_auth_check = mock.Mock(return_value=False)
+        handler._read_body = mock.Mock()
+        for route in ("search", "export", "batch"):
+            with self.subTest(route=route):
+                handler.path = f"/api/{route}?account=" + urllib.parse.quote("团队 + 中转")
+                handler.do_POST()
+                data = handler._send_json.call_args.args[0]
+                self.assertFalse(data["success"])
+                self.assertTrue(data["data"]["account_missing"])
+                self.assertEqual([entry["name"] for entry in data["data"]["accounts"]], ["工作号"])
+        handler._read_body.assert_not_called()
+        self.assertEqual(self.manager.get_client().key, "test-official-key")
+
+    def test_commenting_out_all_accounts_drops_the_last_working_credentials(self):
+        config = self._write_accounts()
+        self.assertEqual(self.manager.get_client().key, "test-official-key")
+        self.path.write_text(config.replace(self.WORK, ""), encoding="utf-8")
+        self.assertEqual(self.manager.get_client().key, "test-relay-key")
+        self.assertIsNone(self.manager.get_client("工作号"))
+        self.path.write_text(
+            "".join("# " + line for line in config.splitlines(keepends=True)), encoding="utf-8"
+        )
+        self.assertIsNone(self.manager.get_client())
+        self.assertFalse(self.manager.is_valid())
+        status = self.manager.public_status("工作号")
+        self.assertTrue(status["account_missing"])
+        self.assertFalse(status["configured"])
+        self.assertEqual(status["accounts"], [])
+        self.assertEqual(status["cache_scope"], "")
+
+    def test_reorder_preserves_explicit_selection_and_rename_invalidates_it(self):
+        self.path.write_text(self.WORK + self.RELAY, encoding="utf-8")
+        original = self.manager.public_status()
+        self.assertEqual(original["account_name"], "工作号")
+        self.path.write_text(self.RELAY + self.WORK, encoding="utf-8")
+        self.assertEqual(self.manager.public_status()["account_name"], "团队 + 中转")
+        self.assertEqual(self.manager.public_status("工作号")["cache_scope"], original["cache_scope"])
+        self.path.write_text(self.RELAY + self.WORK.replace("工作号", "日常工作"), encoding="utf-8")
+        self.assertTrue(self.manager.public_status("工作号")["account_missing"])
+        self.assertEqual(self.manager.public_status("日常工作")["cache_scope"], original["cache_scope"])
+
+    def test_blank_explicit_account_does_not_consume_default_quota(self):
+        self._write_accounts()
+        handler = self._handler()
+        handler._read_body = mock.Mock()
+        for parameter in ("account", "account_id"):
+            with self.subTest(parameter=parameter):
+                handler.path = f"/api/search?{parameter}="
+                handler._handle_search()
+                response = handler._send_json.call_args.args[0]
+                self.assertFalse(response["success"])
+                self.assertTrue(response["data"]["account_missing"])
+        handler._read_body.assert_not_called()
+
+    def test_multiple_unnamed_accounts_follow_credentials_on_reload(self):
+        first = '[[accounts]]\nurl = "https://fofa.info"\nkey = "first-unnamed-test-key"\n'
+        second = '[[accounts]]\nname = "  "\nurl = "https://fofa.info"\nkey = "second-unnamed-test-key"\n'
+        self.path.write_text(first + second + self.WORK, encoding="utf-8")
+        status = self.manager.public_status()
+        first_option, second_option, named_option = status["accounts"]
+        first_id, second_id = first_option["id"], second_option["id"]
+        self.assertEqual(status["account_id"], first_id)
+        self.assertEqual(status["config_issues"], [])
+        self.assertEqual(first_option["name"], second_option["name"])
+        self.assertTrue(first_option["use_profile_name"])
+        self.assertTrue(second_option["use_profile_name"])
+        self.assertFalse(named_option["use_profile_name"])
+        self.assertEqual(len({first_id, second_id, named_option["id"]}), 3)
+        self.assertNotIn("unnamed-test-key", json.dumps(status))
+
+        self.path.write_text(second + self.WORK + first, encoding="utf-8")
+        self.assertEqual(self.manager.public_status()["account_id"], second_id)
+        self.assertEqual(self.manager.get_client(account_id=first_id).key, "first-unnamed-test-key")
+        handler = self._handler()
+        handler.path = "/api/search?account_id=" + urllib.parse.quote(second_id)
+        self.assertEqual(handler._require_client(None).key, "second-unnamed-test-key")
+
+        self.path.write_text(second.replace("second-unnamed", "rotated-unnamed") + first, encoding="utf-8")
+        handler._read_body = mock.Mock()
+        handler._handle_search()
+        response = handler._send_json.call_args.args[0]
+        self.assertFalse(response["success"])
+        self.assertTrue(response["data"]["account_missing"])
+        handler._read_body.assert_not_called()
+
+    def test_duplicate_credentials_allow_named_and_unnamed_options(self):
+        unnamed = self.WORK.replace('name = "工作号"\n', "")
+        self.path.write_text(unnamed + self.WORK + unnamed, encoding="utf-8")
+        status = self.manager.public_status()
+        self.assertEqual(status["config_issues"], [])
+        ids = [entry["id"] for entry in status["accounts"]]
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual(self.manager.get_client("工作号").account_id, ids[1])
+        self.assertEqual(
+            {self.manager.public_status(account_id=account_id)["cache_scope"] for account_id in ids},
+            {status["cache_scope"]},
+        )
+
+    def test_unnamed_accounts_use_standard_and_dedicated_profile_interfaces(self):
+        fofatoto._reset_account_info_state()
+        self.addCleanup(fofatoto._reset_account_info_state)
+        cases = [
+            ("fofa.info", {"username": "alice"}, "/api/v1/info/my", "FOFA 官方", "alice", True),
+            ("fofa.info", {"username": "  "}, "/api/v1/info/my", "FOFA 官方", "  ", True),
+            ("fofa.info", {"username": None}, "/api/v1/info/my", "FOFA 官方", None, True),
+            ("fofa.info", {"error": True}, "/api/v1/info/my", "FOFA 官方", None, False),
+            ("relay.example", {}, "/api/v1/info/my", "relay.example", None, True),
+            ("fafaapi.info", {"valid": True, "todayRemaining": 0}, "/fofaapi/v1/validate-key", "fafaapi.info", None, True),
+            ("fafaapi.info", {"valid": True, "username": "relay-user"}, "/fofaapi/v1/validate-key", "fafaapi.info", "relay-user", True),
+        ]
+        for extension in (".toml", ".json"):
+            for index, (host, payload, endpoint, label, username, server_ok) in enumerate(cases):
+                with self.subTest(extension=extension, host=host, payload=payload):
+                    path = self.path.with_suffix(extension)
+                    url, key = f"https://{host}", f"profile-test-key-{extension}-{index}"
+                    template = f'[[accounts]]\nurl = "{url}"\nkey = "{key}"\n'
+                    if extension == ".json":
+                        template = json.dumps({"url": url, "key": key})
+                    path.write_text(template, encoding="utf-8")
+                    self.manager = fofatoto.ConfigManager(path)
+                    status = self.manager.public_status()
+                    handler = self._handler()
+                    handler.path = "/api/info?account_id=" + urllib.parse.quote(status["account_id"])
+                    with mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse(payload)) as upstream:
+                        handler._handle_info()
+                    upstream.assert_called_once()
+                    self.assertEqual(urllib.parse.urlparse(upstream.call_args.args[0]).path, endpoint)
+                    info = handler._send_json.call_args.args[0]["data"]
+                    self.assertEqual(info["account_id"], status["account_id"])
+                    self.assertTrue(info["configured"])
+                    self.assertTrue(info["account_use_profile_name"])
+                    self.assertEqual(info["account_name"], label)
+                    self.assertEqual(info.get("username"), username)
+                    self.assertEqual(info["server_ok"], server_ok)
+                    if "todayRemaining" in payload:
+                        self.assertEqual(info["today_remaining"], 0)
+
+    def test_standard_account_info_preserves_identity_and_quota_for_relays(self):
+        self._write_accounts()
+        fofatoto._reset_account_info_state()
+        self.addCleanup(fofatoto._reset_account_info_state)
+        handler = self._handler()
+        handler._web_auth_check = mock.Mock(return_value=False)
+
+        responses = [
+            FakeResponse({"username": "alice", "remain_api_query": 9, "api_key": "test-official-key"}),
+            FakeResponse({
+                "username": "alice", "avatar": "https://relay.example/avatar.png",
+                "nickname": "备用昵称", "isvip": True, "vip_level": 2,
+                "remain_api_query": 0, "remain_api_data": 1200, "api_key": "test-relay-key",
+                "source": "platform", "relay": True,
+            }),
+        ]
+        with mock.patch.object(urllib.request, "urlopen", side_effect=responses):
+            handler.path = "/api/info?account=" + urllib.parse.quote("工作号")
+            handler.do_GET()
+            official = handler._send_json.call_args.args[0]["data"]
+            handler.path = "/api/info?account=" + urllib.parse.quote("团队 + 中转")
+            handler.do_GET()
+            relay = handler._send_json.call_args.args[0]["data"]
+        self.assertEqual(official["account_name"], "工作号")
+        self.assertEqual(relay["account_name"], "团队 + 中转")
+        self.assertEqual(official["username"], "alice")
+        self.assertEqual(relay["username"], "alice")
+        self.assertEqual(relay["avatar"], "https://relay.example/avatar.png")
+        self.assertEqual(relay["nickname"], "备用昵称")
+        self.assertEqual(relay["remain_api_query"], 0)
+        self.assertEqual(relay["remain_api_data"], 1200)
+        self.assertNotIn("relay", relay)
+        self.assertNotIn("test-official-key", json.dumps(official))
+        self.assertNotIn("test-relay-key", json.dumps(relay))
+
+    def test_export_and_batch_bind_client_before_config_hot_reload(self):
+        fofatoto._reset_account_info_state()
+        self.addCleanup(fofatoto._reset_account_info_state)
+        for route, body in (
+            ("export", {"query": "q"}),
+            ("batch", {"base_query": "q={}", "targets": ["sample"]}),
+        ):
+            with self.subTest(route=route):
+                config = self._write_accounts()
+                handler = self._handler()
+                handler.path = f"/api/{route}?account=" + urllib.parse.quote("团队 + 中转")
+                handler._web_auth_check = mock.Mock(return_value=False)
+                handler._read_body = mock.Mock(return_value=body)
+                with mock.patch.object(fofatoto, "_start_export_thread") as start:
+                    handler.do_POST()
+                task_id, _, args = start.call_args.args
+                try:
+                    edited = config.replace("test-relay-key", "rotated-test-relay-key").replace("团队 + 中转", "改名中转")
+                    self.path.write_text(edited, encoding="utf-8")
+                    current = self.manager.get_client("改名中转")
+                    self.assertEqual(current.key, "rotated-test-relay-key")
+                    bound_client = args[1]
+                    self.assertEqual(bound_client.key, "test-relay-key")
+                    self.assertEqual(bound_client.account_name, "团队 + 中转")
+                    handler.path = f"/api/progress?task_id={task_id}"
+                    handler.do_GET()
+                    self.assertEqual(handler._send_json.call_args.args[0]["data"]["account_name"], "团队 + 中转")
+                    scope = fofatoto._preview_cache_scope(bound_client.base_url, bound_client.key)
+                    other_scope = self.manager.public_status("工作号")["cache_scope"]
+                    self.assertNotEqual(scope, other_scope)
+                    fofatoto._note_quota_used(3, bound_client)
+                    self.assertGreaterEqual(fofatoto._account_info_states[scope].rows, 3)
+                    self.assertNotIn(other_scope, fofatoto._account_info_states)
+                finally:
+                    fofatoto._export_tasks.pop(task_id, None)
 
     def test_cache_scope_tracks_account_without_exposing_key(self):
         first = self.manager.public_status()
@@ -1278,14 +1830,15 @@ class PreviewCacheContractTest(unittest.TestCase):
         self.assertEqual(
             first["cache_scope"], fofatoto._preview_cache_scope("https://fofa.info/", "cache-test-key")
         )
-        self.path.write_text(json.dumps({
-            "url": "https://fofa.info", "key": "different-cache-test-key",
-        }), encoding="utf-8")
+        self.path.write_text(
+            self.path.read_text(encoding="utf-8").replace("cache-test-key", "different-cache-test-key"),
+            encoding="utf-8",
+        )
         self.assertNotEqual(first["cache_scope"], self.manager.public_status()["cache_scope"])
         self.assertNotEqual(first["cache_scope"], fofatoto._preview_cache_scope("https://relay.example", "cache-test-key"))
 
     def test_unconfigured_account_has_no_cache_scope(self):
-        self.path.write_text(json.dumps(fofatoto.DEFAULT_CONFIG), encoding="utf-8")
+        self.path.write_text(fofatoto.DEFAULT_CONFIG_TOML, encoding="utf-8")
         self.assertEqual(self.manager.public_status()["cache_scope"], "")
 
     def test_config_route_does_not_fetch_account_or_create_client(self):
@@ -1293,11 +1846,11 @@ class PreviewCacheContractTest(unittest.TestCase):
         handler.path = "/api/config"
         handler._web_auth_check = mock.Mock(return_value=False)
         with (
-            mock.patch.object(self.manager, "get_client") as get_client,
+            mock.patch.object(fofatoto._ConfiguredAccount, "make_client") as make_client,
             mock.patch.object(fofatoto.FofaClient, "get_usage") as get_usage,
         ):
             handler.do_GET()
-        get_client.assert_not_called()
+        make_client.assert_not_called()
         get_usage.assert_not_called()
         payload = handler._send_json.call_args.args[0]
         self.assertTrue(payload["success"])
@@ -1305,10 +1858,10 @@ class PreviewCacheContractTest(unittest.TestCase):
         self.assertIn(("Cache-Control", "no-store"), handler._send_json.call_args.kwargs["extra_headers"])
 
     def test_config_route_remains_behind_auth_gate(self):
-        self.path.write_text(json.dumps({
-            "url": "https://fofa.info", "key": "cache-test-key",
-            "web_auth": {"enabled": True, "secret": "web-secret"},
-        }), encoding="utf-8")
+        self.path.write_text(
+            self.WORK + '\n[web_auth]\nenabled = true\nsecret = "web-secret"\n',
+            encoding="utf-8",
+        )
         handler = self._handler()
         handler.path = "/api/config"
         handler.headers = {}
@@ -1316,9 +1869,77 @@ class PreviewCacheContractTest(unittest.TestCase):
         self.assertEqual(handler._send_json.call_args.args[1], 401)
         self.assertNotIn("cache_scope", json.dumps(handler._send_json.call_args.args[0]))
 
+    def test_unauthenticated_manual_reload_does_not_force_a_disk_read(self):
+        self.path.write_text(
+            self.WORK + '\n[web_auth]\nenabled = true\nsecret = "web-test-secret"\n',
+            encoding="utf-8",
+        )
+        self.assertTrue(self.manager.web_auth_settings()[0])
+        handler = self._handler()
+        handler.path = "/api/config?reload=1"
+        handler.headers = {}
+        with mock.patch.object(Path, "read_text", autospec=True) as read_text:
+            handler.do_GET()
+        read_text.assert_not_called()
+        data, status = handler._send_json.call_args.args
+        self.assertEqual(status, 401)
+        self.assertNotIn("data", data)
+
+    def test_manual_reload_rechecks_permission_using_the_reloaded_secret(self):
+        original = self.WORK + '\n[web_auth]\nenabled = true\nsecret = "web-old-secret"\n'
+        self.path.write_text(original, encoding="utf-8")
+        previous = self.manager.public_status("工作号")
+        metadata = self.path.stat()
+        changed = original.replace("test-official-key", "test-rotation-key").replace("web-old-", "web-new-")
+        self.path.write_text(changed, encoding="utf-8")
+        os.utime(self.path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        self.assertEqual(self.manager.get_client("工作号").key, "test-official-key")
+
+        handler = self._handler()
+        handler.path = "/api/config?reload=1&account=" + urllib.parse.quote("工作号")
+        cookie_name = fofatoto.WEB_AUTH_COOKIE_NAME
+        handler.headers = {"Cookie": f"{cookie_name}={fofatoto.generate_web_auth_token('web-old-secret')}"}
+        handler.do_GET()
+        self.assertEqual(handler._send_json.call_args.args[1], 401)
+
+        handler.headers = {"Cookie": f"{cookie_name}={fofatoto.generate_web_auth_token('web-new-secret')}"}
+        handler.do_GET()
+        status = handler._send_json.call_args.args[0]["data"]
+        self.assertEqual(status["account_id"], previous["account_id"])
+        self.assertNotEqual(status["cache_scope"], previous["cache_scope"])
+        self.assertGreater(status["config_revision"], previous["config_revision"])
+        self.assertEqual(self.manager.get_client("工作号").key, "test-rotation-key")
+
+    def test_atomic_replacement_with_same_metadata_is_reloaded(self):
+        self.path.write_text(self.WORK, encoding="utf-8")
+        self.assertEqual(self.manager.get_client().key, "test-official-key")
+        metadata = self.path.stat()
+        replacement = self.path.with_suffix(".new")
+        replacement.write_text(
+            self.WORK.replace("test-official-key", "test-rotation-key"), encoding="utf-8"
+        )
+        os.utime(replacement, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        replacement.replace(self.path)
+        self.assertEqual(self.manager.get_client().key, "test-rotation-key")
+
+    def test_forced_parse_error_is_preserved_and_retried_on_normal_reads(self):
+        self.path.write_text(self.WORK, encoding="utf-8")
+        original = self.manager.public_status()
+        metadata = self.path.stat()
+        broken = self.WORK.replace('key = "', "key =  ", 1)
+        self.path.write_text(broken, encoding="utf-8")
+        os.utime(self.path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.manager.load(force=True)
+            status = self.manager.public_status()
+        self.assertIn("沿用上一次成功读取的配置", status["config_issues"][0])
+        self.assertEqual(status["cache_scope"], original["cache_scope"])
+
     def test_search_response_identifies_its_actual_query_account(self):
         handler = self._handler()
-        client = fofatoto.FofaClient("https://relay.example", "query-key")
+        client = fofatoto.FofaClient(
+            "https://relay.example", "query-key", account_name="工作号", account_id="name:工作号"
+        )
         client.search = mock.Mock(return_value=fofatoto.SearchStats(
             total=1, results=[make_result(host="a.example")],
         ))
@@ -1327,6 +1948,8 @@ class PreviewCacheContractTest(unittest.TestCase):
         handler._handle_search()
         payload = handler._send_json.call_args.args[0]
         self.assertTrue(payload["success"])
+        self.assertEqual(payload["data"]["account_name"], "工作号")
+        self.assertEqual(payload["data"]["account_id"], "name:工作号")
         scope = payload["data"]["cache_scope"]
         self.assertEqual(scope, fofatoto._preview_cache_scope(client.base_url, client.key))
         self.assertNotEqual(scope, self.manager.public_status()["cache_scope"])
@@ -1348,18 +1971,17 @@ class PreviewCacheContractTest(unittest.TestCase):
 
 class PlaceholderKeyTest(unittest.TestCase):
     def test_example_and_default_keys_are_not_configured(self):
-        cm = fofatoto.ConfigManager()
-        cm.url = "https://fofa.info"
-        for key in (
-            "your-fofa-key-here",
-            "your-api-key",
-            "your_fofa_api_key_here",
-            "",
-        ):
-            cm.key = key
-            self.assertFalse(cm.is_valid(), key)
-        cm.key = "real-key"
-        self.assertTrue(cm.is_valid())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            cm = fofatoto.ConfigManager(path)
+            for key in ("your-fofa-key-here", "your-api-key", "your_fofa_api_key_here", "", "   "):
+                with self.subTest(key=key):
+                    path.write_text(fofatoto.DEFAULT_CONFIG_TOML.replace("your-fofa-key-here", key), encoding="utf-8")
+                    self.assertIsNone(cm.get_client())
+            path.write_text(
+                fofatoto.DEFAULT_CONFIG_TOML.replace("your-fofa-key-here", "valid-test-key"), encoding="utf-8"
+            )
+            self.assertEqual(cm.get_client().key, "valid-test-key")
 
 
 class RequestBodyLimitTest(unittest.TestCase):
@@ -1437,6 +2059,44 @@ class WebExportPrivacyTest(unittest.TestCase):
             self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
             for path in files.values():
                 self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
+
+    def test_same_second_exports_own_separate_files_and_keep_their_rows(self):
+        hosts = ("first.example", "second.example")
+        ready_to_write = threading.Barrier(2)
+        original_csv = fofatoto.Exporter.export_csv
+
+        def write_csv(exporter, path):
+            ready_to_write.wait(timeout=3)
+            return original_csv(exporter, path)
+
+        def export(host):
+            return fofatoto._write_web_exports("fofa_export", [make_result(host=host)], "host")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(fofatoto, "_web_export_dir", return_value=Path(tmp)),
+            mock.patch.object(fofatoto, "datetime") as clock,
+            mock.patch.object(fofatoto.Exporter, "export_csv", write_csv),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            clock.now.return_value.strftime.return_value = "20261204_120000"
+            exports = list(pool.map(export, hosts))
+            self.assertEqual(len({file for files in exports for file in files.values()}), 6)
+            for host, files in zip(hosts, exports):
+                for file in files.values():
+                    self.assertIn(host, Path(file).read_text(encoding="utf-8-sig"))
+
+    def test_failed_export_removes_only_its_reserved_files(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(fofatoto, "_web_export_dir", return_value=Path(tmp)),
+            mock.patch.object(fofatoto.Exporter, "export_json", side_effect=OSError("disk unavailable")),
+        ):
+            previous = Path(tmp) / "previous.csv"
+            previous.touch()
+            with self.assertRaises(OSError):
+                fofatoto._write_web_exports("fofa_export", [], "host")
+            self.assertEqual(list(Path(tmp).iterdir()), [previous])
 
     def _cleanup(self, files):
         for path in files.values():
@@ -2870,10 +3530,11 @@ class UpdateCheckTest(unittest.TestCase):
         handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
         sent = {}
         handler._send_json = lambda data, status=200: sent.update(json=data, status=status)
-        # do_GET 入口有访问鉴权门卫：需提供 config_manager（配置缺失 → 鉴权关闭）
-        with tempfile.TemporaryDirectory() as td:
-            handler.config_manager = fofatoto.ConfigManager()
-            handler.config_manager.config_file = Path(td) / "config.json"
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "config.json"
+        path.write_text('{"url":"https://fofa.info","key":"update-test-key"}', encoding="utf-8")
+        handler.config_manager = fofatoto.ConfigManager(path)
         payload = {
             "current": fofatoto.APP_VERSION,
             "latest": "9.0.0",
@@ -2965,8 +3626,9 @@ class WebAccessLogTest(unittest.TestCase):
         self.assertIn("/api/export/download?format=csv", download)
         self.assertGreater(download.index("200"), search.index("200"))
 
-    def test_quiet_progress_polls_and_browser_probes(self):
+    def test_quiet_config_and_progress_polls_and_browser_probes(self):
         cases = [
+            ("GET", "/api/config?account=work", 200),
             ("GET", "/api/progress?task_id=abc", 200),
             ("GET", "/favicon.ico", 404),
             ("GET", "/robots.txt", 404),
@@ -3249,7 +3911,7 @@ class WebAuthTokenTest(unittest.TestCase):
 
 
 class WebAuthConfigTest(unittest.TestCase):
-    """config.json 的 web_auth 解析：缺失回退关闭、非法类型回退、公开状态。"""
+    """config.json 的 web_auth 解析：可省略、类型校验、公开状态。"""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -3279,26 +3941,27 @@ class WebAuthConfigTest(unittest.TestCase):
         self.assertTrue(cm.web_auth_enabled)
         self.assertEqual(cm.web_auth_secret, "tok")
 
-    def test_non_dict_web_auth_falls_back_to_disabled(self):
+    def test_non_dict_web_auth_reports_an_error(self):
         for bad in (True, "yes", ["x"], 1):
             with self.subTest(bad=bad):
                 cm = self._load({"web_auth": bad})
-                self.assertFalse(cm.web_auth_enabled)
-                self.assertEqual(cm.web_auth_secret, "")
+                self.assertIn("web_auth", cm.web_auth_settings()[2])
 
-    def test_non_str_secret_emptied_but_flag_kept(self):
+    def test_non_str_secret_reports_an_error(self):
         cm = self._load({"web_auth": {"enabled": True, "secret": 12345}})
-        self.assertTrue(cm.web_auth_enabled)
         self.assertEqual(cm.web_auth_secret, "")
+        self.assertIn("web_auth.secret", cm.web_auth_settings()[2])
 
     def test_enabled_defaults_to_false_when_absent(self):
         cm = self._load({"web_auth": {"secret": "tok"}})
         self.assertFalse(cm.web_auth_enabled)
 
-    def test_default_config_ships_web_auth_disabled(self):
-        self.assertEqual(
-            fofatoto.DEFAULT_CONFIG.get("web_auth"), {"enabled": False, "secret": ""}
-        )
+    def test_default_toml_keeps_web_auth_disabled(self):
+        path = self.file.with_suffix(".toml")
+        path.write_text(fofatoto.DEFAULT_CONFIG_TOML, encoding="utf-8")
+        cm = fofatoto.ConfigManager(path).load()
+        self.assertFalse(cm.web_auth_enabled)
+        self.assertEqual(cm.web_auth_secret, "")
 
     def test_public_status_reports_flag_and_hides_secret(self):
         cm = self._load(
@@ -3322,8 +3985,14 @@ class WebAuthConfigTest(unittest.TestCase):
         self.assertEqual(cm.web_auth_secret, "tok")
 
     def test_config_saved_during_read_reloads_on_next_request(self):
-        old = {"web_auth": {"enabled": True, "secret": "old-secret"}}
-        new = {"web_auth": {"enabled": True, "secret": "new-secret-longer"}}
+        old = {
+            "url": "https://fofa.info", "key": "old-key",
+            "web_auth": {"enabled": True, "secret": "old-secret"},
+        }
+        new = {
+            "url": "https://fofa.info", "key": "new-key-longer",
+            "web_auth": {"enabled": True, "secret": "new-secret-longer"},
+        }
         self.file.write_text(json.dumps(old), encoding="utf-8")
         cm = fofatoto.ConfigManager()
         cm.config_file = self.file
@@ -3338,9 +4007,12 @@ class WebAuthConfigTest(unittest.TestCase):
         with mock.patch.object(Path, "read_text", save_after_read):
             cm.load()
         self.assertEqual(cm.web_auth_secret, "old-secret")
+        self.assertEqual(json.loads(self.file.read_text(encoding="utf-8")), new)
 
         cm.load()
         self.assertEqual(cm.web_auth_secret, "new-secret-longer")
+        self.assertEqual(cm.get_client().key, "new-key-longer")
+        self.assertEqual(json.loads(self.file.read_text(encoding="utf-8")), new)
         self.assertFalse(fofatoto.verify_web_auth_token(old_token, cm.web_auth_secret))
         new_token = fofatoto.generate_web_auth_token("new-secret-longer")
         self.assertTrue(fofatoto.verify_web_auth_token(new_token, cm.web_auth_secret))
@@ -3358,8 +4030,8 @@ class WebAuthConfigTest(unittest.TestCase):
         self.assertEqual(cm.web_auth_secret, "fixed-secret")
 
     def test_concurrent_reloads_keep_values_and_cache_key_together(self):
-        old = {"key": "old-key", "web_auth": {"enabled": True, "secret": "old-secret"}}
-        new = {"key": "new-key-longer", "web_auth": {"enabled": True, "secret": "new-secret-longer"}}
+        old = {"url": "https://fofa.info", "key": "old-key", "web_auth": {"enabled": True, "secret": "old-secret"}}
+        new = {"url": "https://fofa.info", "key": "new-key-longer", "web_auth": {"enabled": True, "secret": "new-secret-longer"}}
         self.file.write_text(json.dumps(old), encoding="utf-8")
         cm = fofatoto.ConfigManager(self.file)
         old_read = threading.Event()
@@ -3392,11 +4064,12 @@ class WebAuthConfigTest(unittest.TestCase):
             return content
 
         def load_auth(data):
-            original_auth(data)
+            issue = original_auth(data)
             if threading.current_thread().name == "new-config-reader":
                 new_progress.set()
                 if not allow_new.wait(3):
                     raise RuntimeError("new reader was not released")
+            return issue
 
         def load():
             try:
@@ -3428,7 +4101,7 @@ class WebAuthConfigTest(unittest.TestCase):
         self.assertEqual(errors, [])
         for _ in range(3):
             cm.load()
-            self.assertEqual(cm.key, new["key"])
+            self.assertEqual(cm.get_client().key, new["key"])
             self.assertEqual(cm.web_auth_secret, new["web_auth"]["secret"])
         old_token = fofatoto.generate_web_auth_token("old-secret")
         self.assertFalse(fofatoto.verify_web_auth_token(old_token, cm.web_auth_secret))
@@ -3512,6 +4185,105 @@ class WebAuthGateTest(unittest.TestCase):
         self._write_config(True, "")
         handler = self._handler(cookie="fofatoto_auth=whatever")
         self.assertTrue(handler._web_auth_check("/"))
+
+    def test_toml_empty_or_invalid_auth_keeps_the_active_policy(self):
+        path = self.cm.config_file.with_suffix(".toml")
+        self.cm = fofatoto.ConfigManager(path)
+        accounts = '[[accounts]]\nurl = "https://fofa.info"\nkey = "auth-test-key"\n'
+        auth = '[web_auth]\nenabled = true\nsecret = "toml-test-secret"\n'
+        path.write_text(accounts + auth, encoding="utf-8")
+        handler = self._handler()
+        self.assertTrue(handler._web_auth_check("/api/config"))
+        token = fofatoto.generate_web_auth_token("toml-test-secret")
+        authed = self._handler(cookie=f"{fofatoto.WEB_AUTH_COOKIE_NAME}={token}")
+
+        edits = (
+            "",
+            accounts,
+            'web_auth = false\n' + accounts,
+            accounts + auth.replace("enabled = true", 'enabled = "false"'),
+            accounts + auth.replace('secret = "toml-test-secret"', "secret = 123"),
+            accounts + '[web_auth]\nenabled = true\n',
+        )
+        for index, config in enumerate(edits):
+            with self.subTest(edit=index):
+                path.write_text(config, encoding="utf-8")
+                self.assertTrue(handler._web_auth_check("/api/config"))
+                self.assertEqual(handler._send_json.call_args.args[1], 401)
+                self.assertFalse(authed._web_auth_check("/api/config"))
+                status = self.cm.public_status()
+                self.assertTrue(status["web_auth_enabled"])
+                self.assertEqual(status["configured"], bool(config))
+                self.assertTrue(status["config_issues"])
+                self.assertNotIn("toml-test-secret", json.dumps(status))
+
+        self.assertIn("web_auth.secret", self.cm.config_issues[0])
+        path.write_text(accounts + '[web_auth]\nenabled = true\nsecret = ""\n', encoding="utf-8")
+        self.assertTrue(authed._web_auth_check("/api/config"))
+        self.assertEqual(self.cm.web_auth_settings()[:2], (True, ""))
+        path.write_text(accounts + "[web_auth]\nenabled = false\n", encoding="utf-8")
+        self.assertFalse(handler._web_auth_check("/api/config"))
+
+    def test_legacy_json_retains_an_existing_secret_when_omitted(self):
+        self._write_config(True, "working-secret")
+        self.cm.load()
+        config = json.loads(self.cm.config_file.read_text(encoding="utf-8"))
+        del config["web_auth"]["secret"]
+        self.cm.config_file.write_text(json.dumps(config), encoding="utf-8")
+        self.assertEqual(self.cm.web_auth_settings()[:2], (True, "working-secret"))
+        self.assertIn("web_auth.secret", self.cm.config_issues[0])
+        fresh = fofatoto.ConfigManager(self.cm.config_file)
+        self.assertEqual(fresh.web_auth_settings()[:2], (True, ""))
+
+    def test_malformed_web_auth_at_startup_blocks_access(self):
+        self.cm.config_file.write_text(
+            '{"url":"https://fofa.info","key":"auth-test-key","web_auth":"invalid"}',
+            encoding="utf-8",
+        )
+        handler = self._handler()
+        self.assertTrue(handler._web_auth_check("/api/config"))
+        data, status = handler._send_json.call_args.args
+        self.assertEqual(status, 503)
+        self.assertIn("web_auth", data["error"])
+        self.assertNotIn("auth-test-key", data["error"])
+
+    def test_first_toml_parse_failure_blocks_access_until_the_file_is_fixed(self):
+        path = self.cm.config_file.with_suffix(".toml")
+        self.cm = fofatoto.ConfigManager(path)
+        good = (
+            '[[accounts]]\nname = "个人账号"\n'
+            'url = "https://fofa.info"\nkey = "auth-test-key"\n'
+            '[web_auth]\nenabled = true\nsecret = "private-web-test-secret"\n'
+        )
+        path.write_text(good + 'secret = "should-not-leak"\n', encoding="utf-8")
+        handler = self._handler()
+        handler._read_body = mock.Mock()
+        with mock.patch.object(sys, "stderr", io.StringIO()) as stderr:
+            self.assertTrue(handler._web_auth_check("/"))
+            self.assertTrue(handler._web_auth_check("/api/search"))
+            handler._handle_login()
+        page, code = handler._send_html.call_args.args
+        self.assertEqual(code, 503)
+        self.assertIn(str(path), page)
+        self.assertIn("第 8 行", page)
+        for call in handler._send_json.call_args_list:
+            self.assertEqual(call.args[1], 503)
+        response_text = page + repr(handler._send_json.call_args_list) + stderr.getvalue()
+        for secret in ("auth-test-key", "private-web-test-secret", "should-not-leak"):
+            self.assertNotIn(secret, response_text)
+        handler._read_body.assert_not_called()
+
+        path.write_text(good, encoding="utf-8")
+        self.assertTrue(handler._web_auth_check("/api/search"))
+        self.assertEqual(handler._send_json.call_args.args[1], 401)
+        token = fofatoto.generate_web_auth_token("private-web-test-secret")
+        authed = self._handler(cookie=f"{fofatoto.WEB_AUTH_COOKIE_NAME}={token}")
+        self.assertFalse(authed._web_auth_check("/api/search"))
+        path.write_text(good + 'secret = "should-not-leak"\n', encoding="utf-8")
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertTrue(handler._web_auth_check("/api/search"))
+            self.assertFalse(authed._web_auth_check("/api/search"))
+            self.assertEqual(self.cm.get_client().key, "auth-test-key")
 
     def test_garbage_cookies_rejected(self):
         self._write_config(True, "sec")
@@ -3609,6 +4381,47 @@ class WebAuthHandlerRouteTest(unittest.TestCase):
         handler._handle_icon.assert_called_once()
         handler._send_json.assert_not_called()
         handler._send_html.assert_not_called()
+
+    def test_search_uses_the_config_that_authorized_its_request(self):
+        path = self.cm.config_file
+        old = {
+            "url": "https://fofa.info", "key": "before-test-key",
+            "web_auth": {"enabled": True, "secret": "before-test-secret"},
+        }
+        new = {
+            "url": "https://fofa.info", "key": "after-rotated-test-key",
+            "web_auth": {"enabled": True, "secret": "after-rotated-test-secret"},
+        }
+        path.write_text(json.dumps(old), encoding="utf-8")
+        cookie_name = fofatoto.WEB_AUTH_COOKIE_NAME
+        cookie = f"{cookie_name}={fofatoto.generate_web_auth_token(old['web_auth']['secret'])}"
+        handler = self._handler("/api/search", cookie)
+        handler._read_body = mock.Mock(return_value={"query": "q", "fields": "host"})
+        check_auth = handler._web_auth_check
+
+        def rotate_after_auth(path_to_check):
+            denied = check_auth(path_to_check)
+            path.write_text(json.dumps(new), encoding="utf-8")
+            self.assertEqual(self.cm.get_client().key, new["key"])
+            return denied
+
+        payload = FakeResponse({"error": False, "size": 1, "results": [["example.test"]]})
+        with mock.patch.object(urllib.request, "urlopen", return_value=payload) as upstream:
+            with mock.patch.object(handler, "_web_auth_check", side_effect=rotate_after_auth):
+                handler.do_POST()
+            self.assertTrue(handler._send_json.call_args.args[0]["success"])
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(upstream.call_args.args[0]).query)
+            self.assertEqual(params["key"], [old["key"]])
+
+            handler.do_POST()
+            self._assert_unauthorized(handler)
+            upstream.assert_called_once()
+            new_token = fofatoto.generate_web_auth_token(new["web_auth"]["secret"])
+            handler.headers = {"Cookie": f"{cookie_name}={new_token}"}
+            handler.do_POST()
+            self.assertTrue(handler._send_json.call_args.args[0]["success"])
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(upstream.call_args.args[0]).query)
+            self.assertEqual(params["key"], [new["key"]])
 
 
 class WebAuthLoginLogoutTest(unittest.TestCase):
@@ -4035,18 +4848,24 @@ class AccountInfoCacheTest(unittest.TestCase):
 
     def _handler(self, client):
         handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
-        handler.config_manager = fofatoto.ConfigManager()
-        handler.config_manager.config_file = Path(self._tmp.name) / "config.json"
-        handler._current_client = mock.Mock(return_value=client)
+        account = mock.Mock()
+        account.make_client.return_value = client
+        handler.config_manager = mock.Mock()
+        handler.config_manager.account_status.side_effect = lambda *args, **kwargs: (account, {})
         handler._send_json = mock.Mock()
         return handler
 
     def _served(self, handler) -> dict:
         return handler._send_json.call_args[0][0]["data"]
 
-    def _age_state(self, seconds: float) -> None:
+    @staticmethod
+    def _state(client):
+        scope = fofatoto._preview_cache_scope(client.base_url, client.key)
+        return fofatoto._account_info_states[scope]
+
+    def _age_state(self, client, seconds: float) -> None:
         with fofatoto._account_info_lock:
-            fofatoto._account_info_state["fetched_at"] -= seconds
+            self._state(client).fetched_at -= seconds
 
     @staticmethod
     def _wait_for(condition, timeout=3.0) -> bool:
@@ -4066,76 +4885,101 @@ class AccountInfoCacheTest(unittest.TestCase):
         self.assertEqual(d["remain_api_query"], 100)
         self.assertEqual(len(calls), 1)
 
-    def test_old_refresh_cannot_overwrite_newer_account_cache(self):
+    def test_platform_info_preserves_daily_remaining_including_zero(self):
+        client, _ = self._client(
+            [{"source": "platform", "dailyRemaining": 0, "remain_api_query": 7}],
+            url="https://relay.example",
+        )
+        handler = self._handler(client)
+        handler._handle_info()
+        data = self._served(handler)
+        self.assertEqual(data["dailyRemaining"], 0)
+        self.assertEqual(data["remain_api_query"], 7)
+
+    def test_non_object_relay_response_uses_failure_backoff(self):
+        client = fofatoto.FofaClient("https://relay.example", "sample-key", "https://relay.example/account")
+        handler = self._handler(client)
+        with (
+            mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse(None)) as upstream,
+            mock.patch.object(fofatoto.time, "time", return_value=1000),
+        ):
+            handler._handle_info()
+            self.assertFalse(self._served(handler)["server_ok"])
+            self.assertIn("JSON 对象", self._served(handler)["error"])
+            handler._handle_info()
+        self.assertEqual(upstream.call_count, 1)
+        self.assertTrue(self._state(client).error)
+
+    def test_relay_unknown_total_remains_unknown_after_a_query(self):
+        client, _ = self._client([dict(self.USAGE, relay=True, remain_api_query=-1)])
+        handler = self._handler(client)
+        handler._handle_info()
+        fofatoto._note_quota_used(3, client)
+        handler._handle_info()
+        self.assertEqual(self._served(handler)["remain_api_query"], -1)
+
+    def test_delayed_refresh_updates_only_its_account(self):
         for failure in (False, True):
-            for switch_back in (False, True):
-                with self.subTest(failure=failure, switch_back=switch_back):
-                    fofatoto._reset_account_info_state()
-                    old, _ = self._client([self.USAGE], key="old-key")
-                    new, calls = self._client(
-                        [dict(self.USAGE, remain_api_query=200)], key="new-key"
-                    )
-                    handler = self._handler(old)
-                    handler._handle_info()
-                    entered = threading.Event()
-                    release = threading.Event()
+            with self.subTest(failure=failure):
+                fofatoto._reset_account_info_state()
+                old, calls_old = self._client([self.USAGE], key="old-key")
+                new, calls_new = self._client(
+                    [dict(self.USAGE, remain_api_query=200)], key="new-key"
+                )
+                handler_old, handler_new = self._handler(old), self._handler(new)
+                handler_old._handle_info()
+                entered, release = threading.Event(), threading.Event()
 
-                    def delayed_usage():
-                        entered.set()
-                        if not release.wait(3):
-                            raise RuntimeError("refresh was not released")
-                        if failure:
-                            raise fofatoto.FofaAPIError("old account refresh failed")
-                        return dict(self.USAGE, remain_api_query=80)
+                def delayed_usage():
+                    entered.set()
+                    if not release.wait(3):
+                        raise RuntimeError("refresh was not released")
+                    if failure:
+                        raise fofatoto.FofaAPIError("old account refresh failed")
+                    return dict(self.USAGE, remain_api_query=80)
 
-                    old.get_usage.side_effect = delayed_usage
-                    self._age_state(fofatoto._ACCOUNT_INFO_TTL + 1)
-                    handler._handle_info()
-                    try:
-                        self.assertTrue(entered.wait(3))
-                        handler._current_client.return_value = new
-                        handler._handle_info()
-                        current = new
-                        if switch_back:
-                            current, _ = self._client(
-                                [dict(self.USAGE, remain_api_query=300)], key="old-key"
-                            )
-                            handler._current_client.return_value = current
-                            handler._handle_info()
-                        expected = dict(fofatoto._account_info_state)
-                    finally:
-                        release.set()
-                        self.assertTrue(self._wait_for(lambda: not fofatoto._account_info_inflight))
-                    self.assertEqual(fofatoto._account_info_state, expected)
-                    current.get_usage.reset_mock()
-                    handler._handle_info()
-                    self.assertEqual(self._served(handler)["remain_api_query"], 300 if switch_back else 200)
-                    self.assertTrue(self._served(handler)["server_ok"])
-                    current.get_usage.assert_not_called()
-                    self.assertEqual(len(calls), 1)
+                old.get_usage.side_effect = delayed_usage
+                self._age_state(old, fofatoto._ACCOUNT_INFO_TTL + 1)
+                handler_old._handle_info()
+                try:
+                    self.assertTrue(entered.wait(3))
+                    handler_new._handle_info()
+                    handler_old._handle_info()
+                    self.assertEqual(self._served(handler_old)["remain_api_query"], 100)
+                    self.assertTrue(self._served(handler_old)["pending_refresh"])
+                    self.assertEqual(old.get_usage.call_count, 2)
+                finally:
+                    release.set()
+                    self.assertTrue(self._wait_for(lambda: not self._state(old).inflight))
 
-    def test_refresh_delayed_before_thread_start_cannot_replace_new_account(self):
-        old, _ = self._client([self.USAGE], key="old-key")
+                handler_old._handle_info()
+                self.assertEqual(self._served(handler_old)["remain_api_query"], 100 if failure else 80)
+                handler_new._handle_info()
+                self.assertEqual(self._served(handler_new)["remain_api_query"], 200)
+                self.assertEqual(len(calls_old), 1)
+                self.assertEqual(len(calls_new), 1)
+
+    def test_refresh_arguments_keep_the_original_account_before_thread_start(self):
+        old, _ = self._client([self.USAGE, dict(self.USAGE, remain_api_query=80)], key="old-key")
         new, _ = self._client([dict(self.USAGE, remain_api_query=200)], key="new-key")
-        handler = self._handler(old)
-        handler._handle_info()
-        self._age_state(fofatoto._ACCOUNT_INFO_TTL + 1)
+        handler_old, handler_new = self._handler(old), self._handler(new)
+        handler_old._handle_info()
+        self._age_state(old, fofatoto._ACCOUNT_INFO_TTL + 1)
         with mock.patch.object(fofatoto.threading, "Thread") as thread:
-            handler._handle_info()
-            worker = thread.call_args.kwargs["target"]
-            handler._current_client.return_value = new
-            handler._handle_info()
-            expected = dict(fofatoto._account_info_state)
-            worker()
-        self.assertEqual(fofatoto._account_info_state, expected)
-        handler._handle_info()
-        self.assertEqual(self._served(handler)["remain_api_query"], 200)
+            handler_old._handle_info()
+            worker = thread.call_args.kwargs
+            handler_new._handle_info()
+            worker["target"](*worker["args"])
+        handler_old._handle_info()
+        handler_new._handle_info()
+        self.assertEqual(self._served(handler_old)["remain_api_query"], 80)
+        self.assertEqual(self._served(handler_new)["remain_api_query"], 200)
 
-    def test_late_initial_fetch_cannot_replace_newer_account(self):
+    def test_concurrent_first_requests_share_one_fetch_per_account(self):
         old, _ = self._client([self.USAGE], key="old-key")
         new, _ = self._client([dict(self.USAGE, remain_api_query=200)], key="new-key")
-        entered = threading.Event()
-        release = threading.Event()
+        first, second, unrelated = self._handler(old), self._handler(old), self._handler(new)
+        entered, release = threading.Event(), threading.Event()
 
         def delayed_usage():
             entered.set()
@@ -4144,43 +4988,22 @@ class AccountInfoCacheTest(unittest.TestCase):
             return dict(self.USAGE)
 
         old.get_usage.side_effect = delayed_usage
-        worker = threading.Thread(target=fofatoto._fetch_account_info, args=(old,))
+        worker = threading.Thread(target=first._handle_info)
         worker.start()
         try:
             self.assertTrue(entered.wait(3))
-            fofatoto._fetch_account_info(new)
-            expected = dict(fofatoto._account_info_state)
+            second._handle_info()
+            self.assertIsNone(self._served(second)["server_ok"])
+            self.assertTrue(self._served(second)["pending_refresh"])
+            unrelated._handle_info()
+            self.assertEqual(self._served(unrelated)["remain_api_query"], 200)
         finally:
             release.set()
             worker.join(3)
         self.assertFalse(worker.is_alive())
-        self.assertEqual(fofatoto._account_info_state, expected)
-
-    def test_old_refresh_cannot_interrupt_account_switch_in_progress(self):
-        old, _ = self._client([self.USAGE], key="old-key")
-        new, _ = self._client([self.USAGE], key="new-key")
-        fofatoto._fetch_account_info(old)
-        entered = threading.Event()
-        release = threading.Event()
-
-        def delayed_usage():
-            entered.set()
-            if not release.wait(3):
-                raise RuntimeError("account switch was not released")
-            return dict(self.USAGE, remain_api_query=200)
-
-        new.get_usage.side_effect = delayed_usage
-        worker = threading.Thread(target=fofatoto._fetch_account_info, args=(new,))
-        worker.start()
-        try:
-            self.assertTrue(entered.wait(3))
-            self.assertFalse(fofatoto._start_account_info_refresh(old))
-        finally:
-            release.set()
-            worker.join(3)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(fofatoto._account_info_state["client"], (new.base_url, new.key))
-        self.assertEqual(fofatoto._account_info_state["data"]["remain_api_query"], 200)
+        second._handle_info()
+        self.assertEqual(self._served(second)["remain_api_query"], 100)
+        old.get_usage.assert_called_once()
 
     def test_cache_hit_no_refetch_and_local_decrement(self):
         client, calls = self._client([dict(self.USAGE, relay=True)])
@@ -4255,7 +5078,9 @@ class AccountInfoCacheTest(unittest.TestCase):
         fofatoto._note_quota_used(20, client)
         handler._handle_info()
         self.assertEqual(self._served(handler)["today_remaining"], 99)
-        fofatoto._fetch_account_info(client)
+        self._age_state(client, fofatoto._ACCOUNT_INFO_TTL + 1)
+        handler._handle_info()
+        self.assertTrue(self._wait_for(lambda: not self._state(client).inflight))
         handler._handle_info()
         self.assertEqual(self._served(handler)["today_remaining"], 97)
         fofatoto._note_quota_used(2, client)
@@ -4343,14 +5168,14 @@ class AccountInfoCacheTest(unittest.TestCase):
         client, calls = self._client(["限流了", self.USAGE])
         handler = self._handler(client)
         handler._handle_info()  # 失败入缓存
-        self._age_state(fofatoto._ACCOUNT_INFO_FAIL_TTL + 1)
+        self._age_state(client, fofatoto._ACCOUNT_INFO_FAIL_TTL + 1)
         handler._handle_info()  # 退避结束且闲时 → 后台重试，先如实回失败
         d = self._served(handler)
         self.assertFalse(d["server_ok"])
         self.assertTrue(d["pending_refresh"])
         self.assertTrue(
             self._wait_for(
-                lambda: len(calls) == 2 and not fofatoto._account_info_inflight
+                lambda: len(calls) == 2 and not self._state(client).inflight
             )
         )
         handler._handle_info()  # 后台已写入成功缓存
@@ -4365,7 +5190,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         handler = self._handler(client)
         handler._handle_info()
         fofatoto._note_quota_used(10, client)
-        self._age_state(fofatoto._ACCOUNT_INFO_TTL + 1)
+        self._age_state(client, fofatoto._ACCOUNT_INFO_TTL + 1)
         handler._handle_info()  # 过期且闲时 → 立即回旧值（本地扣减）+ 后台刷新
         d = self._served(handler)
         self.assertEqual(d["remain_api_query"], 90)
@@ -4373,7 +5198,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         self.assertTrue(d["pending_refresh"])
         self.assertTrue(
             self._wait_for(
-                lambda: len(calls) == 2 and not fofatoto._account_info_inflight
+                lambda: len(calls) == 2 and not self._state(client).inflight
             )
         )
         handler._handle_info()  # 新缓存（55）；刷新时本地计数已重置，不再扣减
@@ -4385,7 +5210,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         client, calls = self._client([self.USAGE])
         handler = self._handler(client)
         handler._handle_info()
-        self._age_state(fofatoto._ACCOUNT_INFO_TTL + 1)
+        self._age_state(client, fofatoto._ACCOUNT_INFO_TTL + 1)
         task = fofatoto.ExportTask(task_id="t-info-busy", status="running")
         with fofatoto._export_lock:
             fofatoto._export_tasks["t-info-busy"] = task
@@ -4397,7 +5222,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         time.sleep(0.2)
         self.assertEqual(len(calls), 1)
 
-    def test_account_switch_refetches_synchronously(self):
+    def test_first_request_for_other_credentials_fetches_synchronously(self):
         client1, calls1 = self._client([self.USAGE])
         handler1 = self._handler(client1)
         handler1._handle_info()
@@ -4407,7 +5232,7 @@ class AccountInfoCacheTest(unittest.TestCase):
             key="k2",
         )
         handler2 = self._handler(client2)
-        handler2._handle_info()  # url/key 变化 → 缓存立即失效，同步重取
+        handler2._handle_info()
         d = self._served(handler2)
         self.assertEqual(d["remain_api_query"], 7)
         self.assertEqual(len(calls2), 1)
@@ -4448,12 +5273,12 @@ class AccountInfoCacheTest(unittest.TestCase):
         handler = self._handler(client)
         handler._handle_info()
         fofatoto._note_quota_used(10, client)
-        self._age_state(fofatoto._ACCOUNT_INFO_TTL + 1)
+        self._age_state(client, fofatoto._ACCOUNT_INFO_TTL + 1)
         handler._handle_info()
         self.assertTrue(self._served(handler)["pending_refresh"])
         self.assertTrue(
             self._wait_for(
-                lambda: len(calls) == 2 and not fofatoto._account_info_inflight
+                lambda: len(calls) == 2 and not self._state(client).inflight
             )
         )
 
@@ -4511,6 +5336,7 @@ class AccountInfoCacheTest(unittest.TestCase):
                         thread.join(3)
                         self.assertFalse(thread.is_alive())
                         self.assertFalse(errors)
+                        self.assertEqual(self._state(old_client).rows, 2)
 
                         handler._handle_info()
                         d = self._served(handler)
@@ -4527,11 +5353,8 @@ class AccountInfoCacheTest(unittest.TestCase):
                         release.set()
                         thread.join(3)
 
-    def test_switching_back_refetches_balance_and_counts_current_account(self):
-        client_a, calls_a = self._client([
-            dict(self.USAGE, relay=True),
-            dict(self.USAGE, relay=True, remain_api_query=70),
-        ])
+    def test_switching_back_reuses_balance_and_counts_current_account(self):
+        client_a, calls_a = self._client([dict(self.USAGE, relay=True)])
         client_b, _ = self._client([dict(self.USAGE, relay=True, remain_api_query=200)], key="key-b")
         handler_a, handler_b = self._handler(client_a), self._handler(client_b)
         handler_a._handle_info()
@@ -4544,8 +5367,8 @@ class AccountInfoCacheTest(unittest.TestCase):
         fofatoto._note_quota_used(2, client_a)
         handler_a._handle_info()
         self.assertEqual(self._served(handler_a)["remain_api_query"], 68)
-        self.assertEqual(self._served(handler_a)["local_used"], 2)
-        self.assertEqual(len(calls_a), 2)
+        self.assertEqual(self._served(handler_a)["local_used"], 32)
+        self.assertEqual(len(calls_a), 1)
 
     def test_search_counts_quota_locally(self):
         payload = {
@@ -4559,7 +5382,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         ):
             client.search("q", size=2, fields="host,ip")
         with fofatoto._account_info_lock:
-            used = fofatoto._local_quota_used
+            used = self._state(client).rows
         self.assertEqual(used, 2)
 
 

@@ -11,6 +11,7 @@ import csv
 import errno
 import hashlib
 import hmac
+import html
 import http.client
 import http.cookies
 import http.server
@@ -26,26 +27,49 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.request
 import uuid
 import webbrowser
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable, Optional
+from types import MappingProxyType
+from typing import Callable, Mapping, Optional
 from urllib.parse import parse_qs, quote, unquote_to_bytes, urljoin, urlparse
 
 # ============ Banner ============
 
 APP_VERSION = "1.10.0"
 GITHUB_URL = "https://github.com/keyblues/fofatoto"
-DEFAULT_CONFIG = {
-    "url": "https://fofa.info",
-    "key": "your-fofa-key-here",
-    "web_auth": {"enabled": False, "secret": ""},
-}
+_API_KEY_PLACEHOLDER = "your-fofa-key-here"
+DEFAULT_CONFIG_TOML = f"""# 可选。填写某个账号的 name，省略时使用第一个可用账号。
+# default_account = "个人账号"
+
+# 支持多账号切换，添加账号时复制整个 [[accounts]] 段。
+[[accounts]]
+# name = "个人账号"
+# 使用中转服务时填写完整的 HTTP 或 HTTPS 地址。
+url = "https://fofa.info"
+key = "{_API_KEY_PLACEHOLDER}"
+
+# Web 登录默认关闭。开启时将 enabled 设为 true，并填写自己的访问密钥。
+[web_auth]
+enabled = false
+secret = ""
+"""
+LEGACY_CONFIG_JSON = json.dumps(
+    {
+        "url": "https://fofa.info",
+        "key": _API_KEY_PLACEHOLDER,
+        "web_auth": {"enabled": False, "secret": ""},
+    },
+    ensure_ascii=False,
+    indent=4,
+) + "\n"
 DEFAULT_WEB_PORT = 17380
 DEFAULT_FIELD_LIST = [
     "host",
@@ -139,13 +163,31 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 .update-badge:hover{color:#fff;border-color:#fbd38d}
 .header .account{display:flex;gap:12px;align-items:center;justify-content:flex-end;flex-wrap:wrap;font-size:12px;color:#a0aec0;min-width:0;text-align:right}
 .header .account strong{color:#e2e8f0}
-.account-user{display:inline-flex;align-items:center;gap:7px;min-width:0}
+.account-picker{position:relative;min-width:0}
+.account-picker summary{display:flex;align-items:center;gap:7px;cursor:pointer;list-style:none}
+.account-picker summary::-webkit-details-marker{display:none}
+.account-picker summary:hover .account-name,.account-picker summary:focus-visible .account-name{color:#fff;text-decoration:underline;text-underline-offset:3px}
 .account-avatar{display:inline-flex;align-items:center;justify-content:center;position:relative;overflow:hidden;width:28px;height:28px;border-radius:50%;background:rgba(148,163,184,.2);color:#cbd5e1;flex-shrink:0}
 .account-avatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .account-name{max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:#e2e8f0}
+.account-chevron{width:6px;height:6px;margin:-3px 2px 0 0;border:solid currentColor;border-width:0 1px 1px 0;transform:rotate(45deg);flex-shrink:0}
+.account-picker[open] .account-chevron{transform:rotate(225deg);margin-top:3px}
+.account-popup{position:absolute;top:calc(100% + 8px);right:0;z-index:100;width:320px;max-width:calc(100vw - 28px);max-height:min(420px,75dvh);overflow:auto;text-align:left;color:var(--text);background:var(--card-bg);border:1px solid var(--border);border-radius:4px;box-shadow:0 8px 24px rgba(15,36,64,.18);padding:8px}
+.account-options{display:grid;gap:3px}
+.account-option{display:flex;justify-content:space-between;gap:8px;padding:7px 9px;width:100%;text-align:left;font:inherit;color:var(--text);background:none;border:0;border-radius:3px;cursor:pointer;overflow-wrap:anywhere}
+.account-option:hover,.account-option:focus-visible{background:#f1f5f9}
+.account-option[aria-current=true]{font-weight:600;color:var(--accent);background:#eff6ff}
+.account-option[aria-current=true]::after{content:"✓";flex-shrink:0}
+.account-detail{border-top:1px solid var(--border);margin-top:6px;padding:8px 9px;line-height:1.6;overflow-wrap:anywhere}
+.header .account-detail strong{color:var(--text)}
+.account-detail #accountDetailError{color:var(--danger)}
+.account-popup .mini-btn{margin:4px 0 0}
+.account-status{display:flex;align-items:center;justify-content:inherit;flex-wrap:wrap;gap:inherit;min-width:0;line-height:1.6}
 .vip-badge{padding:2px 8px;border-radius:2px;font-size:11px;font-weight:600}
 .vip-badge.active{background:var(--success);color:#fff}
 .vip-badge.inactive{background:var(--danger);color:#fff}
+.vip-badge.relay{background:rgba(148,163,184,.2);color:#e2e8f0}
+.account-detail .vip-badge.relay{background:#f1f5f9;color:#475569}
 .container{width:100%;max-width:1400px;height:calc(100dvh - var(--header-height,52px));margin:0 auto;padding:16px 24px;overflow-y:auto;overscroll-behavior:contain}
 .mode-tabs{display:flex;overflow-x:auto;overflow-y:hidden;border-bottom:2px solid var(--border);margin-bottom:16px;background:var(--card-bg);border-radius:2px 2px 0 0;scrollbar-width:thin}
 .mode-tab{flex:0 0 auto;padding:10px 20px;font-size:13px;font-weight:600;color:var(--text-secondary);cursor:pointer;border:none;background:none;border-bottom:2px solid transparent;margin-bottom:-2px;transition:all 0.15s ease}
@@ -289,6 +331,9 @@ td.mono{font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;font-size:11
 .config-alert{display:none;background:#fff7ed;border:1px solid #fed7aa;border-left:3px solid var(--warning);border-radius:2px;padding:12px 14px;margin-bottom:16px;font-size:12px;color:#7c2d12}
 .config-alert.show{display:block}
 .config-alert strong{display:block;color:#9a3412;font-size:13px;margin-bottom:6px}
+.config-alert ul{margin:6px 0;padding-left:20px}
+.config-alert details{margin:8px 0}
+.config-alert summary{cursor:pointer}
 .config-alert code{display:block;background:#ffedd5;border:1px solid #fed7aa;color:#7c2d12;padding:6px 8px;margin-top:8px;overflow:auto;font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;font-size:11px}
 .config-alert pre{background:#fffaf0;border:1px solid #fed7aa;margin-top:8px;padding:8px;overflow:auto;font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;font-size:11px;line-height:1.5;white-space:pre-wrap}
 .empty-state{text-align:center;padding:40px 20px;color:var(--text-secondary);font-size:13px}
@@ -296,9 +341,10 @@ td.mono{font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;font-size:11
 .header{align-items:flex-start;flex-direction:column;padding:10px 14px;gap:6px}
 .header .brand{width:100%;justify-content:space-between}
 .header .account{justify-content:flex-start;text-align:left;gap:6px 10px}
+.account-popup{left:0;right:auto}
 .container{padding:12px}
 .mode-tabs{margin-bottom:12px}
-.mode-tab{flex:1 0 auto;text-align:center;padding:9px 12px}
+.mode-tab{flex:1 1 0;min-width:0;text-align:center;padding:9px 12px}
 .card{padding:12px;margin-bottom:12px}
 .search-row{flex-direction:column}
 .search-row .btn{width:100%}
@@ -318,7 +364,7 @@ td{max-width:240px}
 }
 @media (max-width: 420px){
 .container{padding:8px}
-.mode-tab{font-size:12px;padding:8px 10px}
+.mode-tab{font-size:12px;padding:8px 6px}
 .chip{max-width:100%}
 .chip-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .options-row label{width:100%}
@@ -341,7 +387,29 @@ td{max-width:240px}
 <body>
 <div class="header">
 <div class="brand"><a class="logo" href="__GITHUB_URL__" target="_blank" rel="noopener">FOFATOTO</a><span class="version-badge">v__APP_VERSION__</span><a class="update-badge" id="updateBadge" target="_blank" rel="noopener"></a></div>
-<div class="account" id="accountInfo">加载中...</div>
+<div class="account" id="accountInfo">
+<details class="account-picker" id="accountPicker" hidden>
+<summary>
+<span class="account-avatar" aria-hidden="true">
+<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><circle cx="12" cy="7" r="4"/><path d="M4 22v-2a8 8 0 0 1 16 0v2z"/></svg>
+<img id="accountAvatar" alt="" referrerpolicy="no-referrer" hidden onerror="this.hidden=true">
+</span>
+<span class="account-name" id="accountName"></span>
+<span class="account-chevron" aria-hidden="true"></span>
+</summary>
+<div class="account-popup">
+<div class="account-options" id="accountOptions" aria-label="切换 FOFA 账号"></div>
+<div class="account-detail" id="accountDetail" hidden>
+<div>接口用户名：<strong id="accountUsername">—</strong></div>
+<div>服务地址：<span id="accountServiceUrl"></span></div>
+<div id="accountDetailQuota"></div>
+<div id="accountDetailError" hidden></div>
+</div>
+<button type="button" class="mini-btn" onclick="reloadAccountConfig(false,true)">重新读取账号配置</button>
+</div>
+</details>
+<span class="account-status" id="accountStatus" aria-live="polite">加载中...</span>
+</div>
 </div>
 <div class="container">
 <div class="mode-tabs">
@@ -350,10 +418,12 @@ td{max-width:240px}
 <button class="mode-tab" data-mode="batch">批量模式</button>
 </div>
 <div class="config-alert" id="configAlert">
-<strong id="configAlertTitle">未配置 FOFA API Key</strong>
+<strong id="configAlertTitle">没有可用的 FOFA 账号</strong>
 <div id="configAlertText"></div>
+<ul id="configIssues" hidden></ul>
 <code id="configPath"></code>
-<pre id="configTemplate"></pre>
+<details><summary id="configExampleTitle">查看配置示例</summary><pre id="configTemplate"></pre></details>
+<button type="button" class="mini-btn" onclick="reloadAccountConfig(false,true)">重新读取配置</button>
 </div>
 <div class="card">
 <div class="search-row">
@@ -376,7 +446,9 @@ td{max-width:240px}
 <label>数量:<select id="instantSize"><option value="10">10</option><option value="20">20</option><option value="50">50</option><option value="100" selected>100</option><option value="200">200</option><option value="500">500</option><option value="1000">1000</option><option value="2000">2000</option><option value="5000">5000</option><option value="10000">10000</option></select></label>
 <span class="exc-chips" id="exclusionChips"></span>
 <button class="mini-btn" onclick="openIconModal()">Icon 提取</button>
-<div class="settings-wrap"><button class="mini-btn" onclick="toggleSettings(event)">设置</button><div class="settings-popup" id="settingsPopup"><label><input type="checkbox" id="fitToWindow" checked onchange="toggleFitToWindow(this)"> 适应窗口宽度</label><label><input type="checkbox" id="instantFull"> 全部数据</label><label><input type="checkbox" id="instantAutoQuery"> 选取查询后自动搜索</label><label><input type="checkbox" id="showHistory" checked onchange="toggleShowHistory(this)"> 显示历史记录</label><div class="cache-settings"><label><input type="checkbox" id="previewCacheEnabled" checked onchange="togglePreviewCache(this)"> 缓存预览结果</label><div class="cache-summary" id="previewCacheSummary">正在读取缓存...</div><div class="cache-summary" id="previewCacheStats">缓存命中 0 次，命中率 0%</div><div class="cache-hint">24 小时过期；单条最多 5 MiB，总计最多 50 MiB。深度、批量导出不缓存。</div><button type="button" class="mini-btn" onclick="clearPreviewCache()">清空查询缓存</button></div><button type="button" class="mini-btn" id="logoutBtn" style="display:none;margin-top:6px" onclick="logoutWebAuth()">退出登录</button></div></div>
+<div class="settings-wrap"><button class="mini-btn" onclick="toggleSettings(event)">设置</button><div class="settings-popup" id="settingsPopup"><label><input type="checkbox" id="fitToWindow" checked onchange="toggleFitToWindow(this)"> 适应窗口宽度</label><label><input type="checkbox" id="instantFull"> 全部数据</label><label><input type="checkbox" id="instantAutoQuery"> 选取查询后自动搜索</label><label><input type="checkbox" id="showHistory" checked onchange="toggleShowHistory(this)"> 显示历史记录</label><div class="cache-settings"><label><input type="checkbox" id="previewCacheEnabled" checked onchange="togglePreviewCache(this)"> 缓存预览结果</label><div class="cache-summary" id="previewCacheSummary">正在读取缓存...</div><div class="cache-summary" id="previewCacheStats">缓存命中 0 次，命中率 0%</div><div class="cache-hint">24 小时过期；单条最多 5 MiB，总计最多 50 MiB。深度、批量导出不缓存。</div><button type="button" class="mini-btn" onclick="clearPreviewCache()">清空查询缓存</button></div>
+<button type="button" class="mini-btn" onclick="reloadAccountConfig(false,true)">重新读取账号配置</button>
+<button type="button" class="mini-btn" id="logoutBtn" style="display:none;margin-top:6px" onclick="logoutWebAuth()">退出登录</button></div></div>
 <span class="cache-status"><span class="cache-note" id="previewCacheSource"></span><button class="mini-btn" id="refreshPreviewBtn" style="display:none" onclick="executeSearch(true)" title="跳过缓存，重新向 FOFA 查询，会使用查询额度">重新查询</button></span>
 </div>
 <div class="options-row" id="exportOptions" style="display:none">
@@ -440,7 +512,12 @@ var fieldCategories=__FIELD_CATEGORIES_JSON__;
 var selectedFields=__DEFAULT_FIELDS_JSON__;
 var currentMode="instant",currentResults=[],currentTotal=0,currentColumns=[],currentView=[],rowHeight=0,OVERSCAN=10,previewRendered=false,exportTaskId=null,exportPollTimer=null,sortColumn=null,sortAsc=true,historyActiveIndex=-1,historyVisibleItems=[],vsLastWindow=null;
 var instantSearchRequestId=0;
-var ACCOUNT_REFRESH_INTERVAL=180000,accountRefreshTimer=null,lastAccountRefresh=0,accountInfoRepoll=null;
+var pendingPreview=null;
+var ACCOUNT_CONFIG_INTERVAL=5000,ACCOUNT_REFRESH_INTERVAL=180000;
+var accountRefreshTimer=null,lastAccountRefresh=0,accountInfoRepoll=null,accountInfoRequestId=0;
+var selectedAccountId="",selectedAccountScope="",accountConfig=null;
+var accountProfileNames=new Map();
+var accountSelectionRevision=0;
 var PREVIEW_CACHE_TTL=24*60*60*1000,PREVIEW_CACHE_MAX_BYTES=50*1024*1024,PREVIEW_CACHE_ENTRY_BYTES=5*1024*1024,PREVIEW_CACHE_MAX_ENTRIES=50;
 var previewCacheDbPromise=null,previewCacheEnabled=true,previewCacheGeneration=0;
 var previewCacheStats={hits:0,lookups:0};
@@ -549,7 +626,7 @@ function toggleField(f){var i=selectedFields.indexOf(f);if(i>-1)selectedFields.s
 function removeField(f){var i=selectedFields.indexOf(f);if(i>-1){selectedFields.splice(i,1);renderChips();renderFieldPanel()}}
 function filterFields(){var q=document.getElementById("fpSearch").value.trim().toLowerCase();var total=0;document.querySelectorAll("#fpBody .fp-category").forEach(function(cat){var v=0;cat.querySelectorAll(".fp-field").forEach(function(b){var m=!q||b.dataset.field.indexOf(q)>-1;b.classList.toggle("hidden",!m);if(m){v++;total++}});cat.style.display=v>0?"":"none"});var old=document.getElementById("fpEmpty");if(total===0&&q){if(!old){var el=document.createElement("div");el.id="fpEmpty";el.className="fp-empty";el.textContent="无匹配字段";document.getElementById("fpBody").appendChild(el)}}else if(old)old.remove()}
 function getSelectedFields(){return selectedFields.join(",")}
-document.addEventListener("DOMContentLoaded",function(){checkUpdate();initFieldSelector();initPreviewCache();loadAccountInfo(false).finally(function(){lastAccountRefresh=Date.now()});setupModeTabs();setupSearchShortcut();setupQueryDropTarget();var sh=document.getElementById("showHistory");if(sh)sh.checked=getShowHistory();updateLayout();startAccountRefresh();document.addEventListener("visibilitychange",onVisibilityChange);window.addEventListener("resize",function(){autoResizeQueryInput();updateLayout();renderVirtual()})});
+document.addEventListener("DOMContentLoaded",function(){checkUpdate();initFieldSelector();initPreviewCache();setupAccountPicker();setupModeTabs();setupSearchShortcut();setupQueryDropTarget();var sh=document.getElementById("showHistory");if(sh)sh.checked=getShowHistory();updateLayout();startAccountRefresh();document.addEventListener("visibilitychange",onVisibilityChange);window.addEventListener("resize",function(){autoResizeQueryInput();updateLayout();renderVirtual()})});
 function setupModeTabs(){document.querySelectorAll(".mode-tab").forEach(function(t){t.addEventListener("click",function(){switchMode(this.dataset.mode)})})}
 function modeButtonText(){return currentMode==="instant"?"搜索":(currentMode==="export"?"导出":"批量查询")}
 function refreshModeButton(){var btn=document.getElementById("searchBtn");btn.textContent=modeButtonText();btn.className="btn btn-primary"}
@@ -559,36 +636,282 @@ function autoResizeQueryInput(){var el=document.getElementById("queryInput");if(
 function setupSearchShortcut(){var input=document.getElementById("queryInput");input.addEventListener("focus",function(){renderHistorySuggestions(true);autoResizeQueryInput()});input.addEventListener("input",function(){renderHistorySuggestions(false);autoResizeQueryInput()});input.addEventListener("blur",function(){input.style.height="calc(1.5em + 18px)";var dd=document.getElementById("historyDropdown");if(dd)dd.style.top="";updateLayout()});input.addEventListener("keydown",function(e){var dd=document.getElementById("historyDropdown"),open=dd&&dd.classList.contains("show");if(e.key==="ArrowDown"){e.preventDefault();if(!open)renderHistorySuggestions(true);moveHistorySelection(1)}else if(e.key==="ArrowUp"){e.preventDefault();if(!open)renderHistorySuggestions(true);moveHistorySelection(-1)}else if(e.key==="Escape"){closeHistorySuggestions()}else if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();if(open&&historyActiveIndex>-1&&pickActiveHistory()){return}closeHistorySuggestions();executeSearch()}})}
 function dropFieldToQuery(fieldName){var input=document.getElementById("queryInput"),base=input.value.replace(/\s+$/,""),frag=fieldName+'=""',pos;if(!base){input.value=frag;pos=frag.length-1}else if(/(&&|\|\|)\s*$/.test(base)){input.value=base+" "+frag;pos=input.value.length-1}else{input.value=base+" || "+frag;pos=input.value.length-1}input.focus();closeHistorySuggestions();input.setSelectionRange(pos,pos);autoResizeQueryInput()}
 function setupQueryDropTarget(){var input=document.getElementById("queryInput");input.addEventListener("dragover",function(e){if(dragField===null)return;e.preventDefault();e.dataTransfer.dropEffect="move";input.classList.add("drop-target")});input.addEventListener("dragleave",function(){if(dragField===null)return;input.classList.remove("drop-target")});input.addEventListener("drop",function(e){if(dragField===null)return;e.preventDefault();e.stopPropagation();input.classList.remove("drop-target");var f=dragField;dragField=null;clearChipDropClasses();dropFieldToQuery(f)})}
-function showConfigNotice(d){var box=document.getElementById("configAlert");document.getElementById("configAlertTitle").textContent="未配置有效的 FOFA API Key";document.getElementById("configAlertText").textContent="请编辑下方配置文件，保存后刷新本页面。";document.getElementById("configPath").textContent=d.config_path||"";document.getElementById("configTemplate").textContent=d.config_template||"";box.classList.add("show")}
+function showConfigNotice(d){
+  var issues=d.config_issues||[],list=document.getElementById("configIssues");
+  document.getElementById("configAlertTitle").textContent=(d.accounts||[]).length?"请检查账号配置":"没有可用的 FOFA 账号";
+  document.getElementById("configAlertText").textContent=issues.length?"修改下方文件，保存后点击「重新读取配置」。":"请参照示例填写账号和 API Key，保存后点击「重新读取配置」。";
+  list.replaceChildren(...issues.map(function(message){var item=document.createElement("li");item.textContent=message;return item}));
+  list.hidden=!issues.length;
+  document.getElementById("configPath").textContent=d.config_path||"";
+  document.getElementById("configExampleTitle").textContent="查看 "+d.config_format+" 配置示例";
+  document.getElementById("configTemplate").textContent=d.config_template||"";
+  document.getElementById("configAlert").classList.add("show");
+}
 function hideConfigNotice(){document.getElementById("configAlert").classList.remove("show")}
-function formatApiError(data,fallback){var msg=(data&&data.error)||fallback||"请求失败";if(data&&data.data&&data.data.configured===false&&data.data.config_path){msg+="。配置文件: "+data.data.config_path}return msg}
-function accountValueText(value){var text=value==null?"":String(value).trim();return text===""||text==="-1"?"—":text}
-function accountIdentityHtml(d){if(!d.official)return "";var name=String(d.username||"").trim()||String(d.nickname||"").trim()||"未命名用户",avatar=String(d.avatar||"").trim();return '<span class="account-user"><span class="account-avatar" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><circle cx="12" cy="7" r="4"/><path d="M4 22v-2a8 8 0 0 1 16 0v2z"/></svg>'+(avatar?'<img src="'+escAttr(avatar)+'" alt="" referrerpolicy="no-referrer" onerror="this.remove()">':"")+'</span><span class="account-name" title="'+escAttr(name)+'">'+escHtml(name)+'</span></span>'}
-function accountQuotaHtml(d){return [["remain_api_query","剩余查询次数"],["remain_api_data","剩余查询数量"]].map(function(item){return item[1]+": <strong>"+escHtml(accountValueText(d[item[0]]))+"</strong>"}).join(" | ")}
-function loadAccountInfo(silent){return fetch("/api/info").then(function(r){return r.json()}).then(function(data){var d=data.data||{};if(!d.pending_refresh){clearTimeout(accountInfoRepoll);accountInfoRepoll=null}else if(accountInfoRepoll===null){accountInfoRepoll=setTimeout(function(){accountInfoRepoll=null;loadAccountInfo(true)},2000)}toggleLogoutItem(!!d.web_auth_enabled);if(d.configured===false){showConfigNotice(d);document.getElementById("accountInfo").innerHTML='<span class="vip-badge inactive">未配置</span> 等待 API Key';return}hideConfigNotice();if(data.success){if(d.relay){var vClass=d.isvip?"active":"inactive",vText=d.isvip?"有效":"无效";var h=accountIdentityHtml(d)+'<span class="vip-badge inactive">中转站</span> <span class="vip-badge '+vClass+'">'+vText+'</span> '+"剩余查询: <strong>"+escHtml(accountValueText(d.remain_api_query))+"</strong>";if(d.today_remaining!==null&&d.today_remaining!==undefined)h+=" | 今日剩余: <strong>"+escHtml(accountValueText(d.today_remaining))+"</strong>";h+=" | 过期: "+escHtml(accountValueText(d.expiration));document.getElementById("accountInfo").innerHTML=h}else{var vipClass=d.isvip?"active":"inactive",vipText=d.isvip==null||d.isvip===""?"":(d.isvip?"VIP "+(d.vip_level||""):"未激活"),serverText=d.server_ok?"正常":"异常",serverClass=d.server_ok?"ok":"fail";document.getElementById("accountInfo").innerHTML=accountIdentityHtml(d)+(vipText?'<span class="vip-badge '+vipClass+'">'+escHtml(vipText)+'</span> ':"")+'服务器: <span class="server-status '+serverClass+'">'+serverText+'</span> | '+accountQuotaHtml(d)+' | 过期: '+escHtml(accountValueText(d.expiration));if(d.server_ok===false&&d.error&&!silent)showMessage("error",d.error)}}else{if(!silent){document.getElementById("accountInfo").innerHTML='<span class="vip-badge inactive">异常</span> 账户信息不可用';showMessage("error",formatApiError(data,"账户信息不可用"))}}}).catch(function(e){if(!silent){document.getElementById("accountInfo").innerHTML='<span class="vip-badge inactive">异常</span> 本地服务不可用';showMessage("error","网络错误: "+e.message)}}).finally(function(){updateLayout()})}
-function startAccountRefresh(){if(accountRefreshTimer)return;accountRefreshTimer=setInterval(function(){loadAccountInfo(true);lastAccountRefresh=Date.now()},ACCOUNT_REFRESH_INTERVAL)}
+function formatApiError(data,fallback){var msg=(data&&data.error)||fallback||"请求失败";if(data&&data.data&&data.data.configured===false&&data.data.config_path){msg+="。配置文件（"+data.data.config_format+"）"+data.data.config_path}return msg}
+function accountValueText(value){var text=value==null?"":String(value).trim();return text===""||text==="-1"||text.toUpperCase()==="N/A"?"—":text}
+function renderAccountPicker(id,accounts){
+  var picker=document.getElementById("accountPicker"),label=document.getElementById("accountName");
+  var labels=accounts.map(function(account){return accountProfileNames.get(account.id)||account.name});
+  var counts=new Map(),displayName="";
+  var usedLabels=new Set(labels);
+  labels.forEach(function(text){counts.set(text,(counts.get(text)||0)+1)});
+  picker.hidden=!accounts.length;
+  document.getElementById("accountDetail").hidden=!id;
+  var list=document.getElementById("accountOptions"),options=Array.from(list.children);
+  if(options.length!==accounts.length||options.some(function(button,i){return button.dataset.accountId!==accounts[i].id})){
+    options=accounts.map(function(account){
+      var button=document.createElement("button");
+      button.type="button";button.className="account-option";
+      button.dataset.accountId=account.id;
+      button.addEventListener("click",function(){chooseAccount(account.id,accounts)});
+      return button;
+    });
+    list.replaceChildren(...options);
+  }
+  options.forEach(function(button,i){
+    var text=labels[i];
+    if(accounts[i].use_profile_name&&counts.get(text)>1){
+      var base=text,number=i+1;
+      do{
+        text=base+"（"+number+"）";
+        number++;
+      }while(usedLabels.has(text));
+      usedLabels.add(text);
+    }
+    if(button.textContent!==text)button.textContent=text;
+    if(button.dataset.accountId===id){
+      displayName=text;
+      button.setAttribute("aria-current","true");
+    }else button.removeAttribute("aria-current");
+  });
+  label.textContent=displayName||"选择账号";
+  label.title=displayName;
+}
+function renderAccountProfile(d){
+  var username=typeof d.username==="string"?accountValueText(d.username):"—";
+  if(username==="-")username="—";
+  if(d.account_use_profile_name&&d.server_ok===true){
+    if(username==="—")accountProfileNames.delete(d.account_id);
+    else accountProfileNames.set(d.account_id,username);
+  }
+  document.getElementById("accountUsername").textContent=username;
+  var avatar=document.getElementById("accountAvatar"),url=String(d.avatar||"").trim();
+  if(url&&avatar.getAttribute("src")!==url){
+    avatar.hidden=false;
+    avatar.src=url;
+  }else if(!url){
+    avatar.hidden=true;
+    avatar.removeAttribute("src");
+  }
+}
+function accountQuotaHtml(d){
+  var fields=[["remain_api_query","剩余查询次数"],["remain_api_data","剩余查询数量"]];
+  return fields.map(function(item){return item[1]+": <strong>"+escHtml(accountValueText(d[item[0]]))+"</strong>"}).join(" | ");
+}
+function accountStatusHtml(d){
+  var relayBadge=d.official?"":'<span class="vip-badge relay">中转站</span> ';
+  var expiration=" | 过期: "+escHtml(accountValueText(d.expiration));
+  if(d.relay){
+    var valid=d.isvip?"有效":"无效",badge=d.isvip?"active":"inactive";
+    var total=' 剩余查询: <strong>'+escHtml(accountValueText(d.remain_api_query))+'</strong>';
+    var today=d.today_remaining==null?"":' | 今日剩余: <strong>'+escHtml(accountValueText(d.today_remaining))+'</strong>';
+    return relayBadge+'<span class="vip-badge '+badge+'">'+valid+'</span>'+total+today+expiration;
+  }
+  var vipClass=d.isvip?"active":"inactive",vipText=d.isvip==null||d.isvip===""?"":(d.isvip?"VIP "+(d.vip_level||""):"未激活");
+  var vipBadge=d.official&&vipText?'<span class="vip-badge '+vipClass+'">'+escHtml(vipText)+'</span> ':"";
+  var serverText=d.server_ok?"正常":"异常",serverClass=d.server_ok?"ok":"fail";
+  return relayBadge+vipBadge+'服务器: <span class="server-status '+serverClass+'">'+serverText+'</span> | '+accountQuotaHtml(d)+expiration;
+}
+function accountUrl(path,id=selectedAccountId){return id?path+(path.includes("?")?"&":"?")+"account_id="+encodeURIComponent(id):path}
+function rememberAccount(id){
+  selectedAccountId=id;
+  try{sessionStorage.setItem("fofatoto_web_account_id",id)}catch(e){}
+}
+function resetAccountProfile(){
+  accountInfoRequestId++;lastAccountRefresh=0;
+  clearTimeout(accountInfoRepoll);accountInfoRepoll=null;
+  document.getElementById("accountDetailQuota").textContent="";
+  document.getElementById("accountDetailError").hidden=true;
+  renderAccountProfile({});
+}
+function missingAccountMessage(d){
+  if(!d.account_missing)return "请先配置可用账号";
+  return d.accounts.length?"所选账号不可用，请重新选择":"所选账号不可用，请配置账号后重新选择";
+}
+function currentConfigInstance(){return accountConfig&&accountConfig.config_instance}
+function syncAccountConfig(d,id,selection,requestInstance){
+  if(!d||!Number.isSafeInteger(d.config_revision)||selection!==accountSelectionRevision||id!==selectedAccountId)return false;
+  if(accountConfig){
+    var current=currentConfigInstance();
+    // 版本只在同一服务实例内有序。跨越实例切换的在途响应交给新请求确认。
+    if(d.config_instance!==current&&requestInstance!==current)return false;
+    if(d.config_instance===current&&d.config_revision<=accountConfig.config_revision)return true;
+  }
+  var scope=d.cache_scope,changed=scope!==selectedAccountScope;
+  if(changed){
+    clearResults();resetAccountProfile();
+    if(document.getElementById("queryLoading").hidden)clearMessage();
+    selectedAccountScope=scope;
+  }
+  accountConfig=d;
+  if(!selectedAccountId&&d.account_id)rememberAccount(d.account_id);
+  renderAccountPicker(d.account_id,d.accounts);
+  document.getElementById("accountServiceUrl").textContent=d.service_url;
+  var missing=d.account_missing&&d.accounts.length;
+  if((d.config_issues||[]).length||(d.configured===false&&!missing))showConfigNotice(d);else hideConfigNotice();
+  toggleLogoutItem(!!d.web_auth_enabled);
+  var info=document.getElementById("accountStatus");
+  if(d.configured===false){
+    info.textContent=d.account_missing?missingAccountMessage(d):"没有可用账号";
+  }else if(Date.now()-lastAccountRefresh>=ACCOUNT_REFRESH_INTERVAL){
+    if(!lastAccountRefresh)info.textContent="加载账号信息...";
+    loadAccountInfo();
+  }
+  updateLayout();
+  return true;
+}
+function chooseAccount(id,accounts){
+  if(id===selectedAccountId&&selectedAccountScope)return;
+  rememberAccount(id);
+  selectedAccountScope="";
+  accountSelectionRevision++;
+  accountConfig=null;
+  pendingPreview=null;
+  instantSearchRequestId++;
+  clearResults();clearMessage();resetAccountProfile();
+  renderAccountPicker(id,accounts);
+  document.getElementById("accountServiceUrl").textContent="";
+  document.getElementById("accountStatus").textContent="加载账号信息...";
+  var picker=document.getElementById("accountPicker");
+  picker.open=false;
+  picker.querySelector("summary").focus();
+  reloadAccountConfig();
+}
+function setupAccountPicker(){
+  var picker=document.getElementById("accountPicker");
+  try{
+    var previousName=sessionStorage.getItem("fofatoto_web_account_name");
+    selectedAccountId=sessionStorage.getItem("fofatoto_web_account_id")||(previousName?"name:"+previousName:"");
+  }catch(e){}
+  picker.addEventListener("toggle",function(){if(picker.open)reloadAccountConfig(true)});
+  picker.addEventListener("keydown",function(e){
+    if(e.key==="Escape"&&picker.open){picker.open=false;picker.querySelector("summary").focus()}
+  });
+  reloadAccountConfig();
+}
+async function reloadAccountConfig(silent,force=false){
+  var id=selectedAccountId,selection=accountSelectionRevision;
+  try{
+    await readAccountConfig(id,force);
+  }catch(e){if(!silent&&selection===accountSelectionRevision&&id===selectedAccountId)showMessage("error",e.message)}
+}
+async function loadAccountInfo(){
+  if(!selectedAccountId||!selectedAccountScope)return;
+  var id=selectedAccountId,selection=accountSelectionRevision,instance=currentConfigInstance();
+  var requestId=++accountInfoRequestId,info=document.getElementById("accountStatus");
+  var quota=document.getElementById("accountDetailQuota"),error=document.getElementById("accountDetailError");
+  clearTimeout(accountInfoRepoll);accountInfoRepoll=null;lastAccountRefresh=Date.now();
+  try{
+    var data=await(await fetch(accountUrl("/api/info",id))).json();
+    if(data.success&&!syncAccountConfig(data.data,id,selection,instance))return;
+    if(requestId!==accountInfoRequestId)return;
+    if(!data.success)throw new Error(formatApiError(data,"账户信息不可用"));
+    var d=data.data;
+    if(d.cache_scope!==selectedAccountScope||d.account_id!==selectedAccountId)return;
+    if(d.pending_refresh)accountInfoRepoll=setTimeout(loadAccountInfo,2000);
+    renderAccountProfile(d);
+    renderAccountPicker(d.account_id,accountConfig.accounts);
+    quota.innerHTML=info.innerHTML=d.server_ok===null?"加载账号信息...":accountStatusHtml(d);
+    error.textContent=d.error||"";error.hidden=!d.error;
+  }catch(e){
+    if(requestId===accountInfoRequestId){
+      info.textContent="账户信息不可用";
+      error.textContent=e.message;error.hidden=false;
+    }
+  }finally{
+    if(requestId===accountInfoRequestId)updateLayout();
+  }
+}
+function startAccountRefresh(){if(accountRefreshTimer||document.hidden)return;accountRefreshTimer=setInterval(function(){reloadAccountConfig(true)},ACCOUNT_CONFIG_INTERVAL)}
 function stopAccountRefresh(){if(accountRefreshTimer){clearInterval(accountRefreshTimer);accountRefreshTimer=null}}
-function onVisibilityChange(){if(document.hidden){stopAccountRefresh()}else{var elapsed=Date.now()-lastAccountRefresh;if(elapsed>=ACCOUNT_REFRESH_INTERVAL){loadAccountInfo(true);lastAccountRefresh=Date.now()}startAccountRefresh()}}
-function executeSearch(forceRefresh){var q=document.getElementById("queryInput").value.trim();if(!q)return;closeHistorySuggestions();addToHistory(q);if(currentMode==="instant")doInstantSearch(q,!!forceRefresh);else if(currentMode==="export")doDeepExport(q);else doBatchSearch(q)}
+function onVisibilityChange(){if(document.hidden)stopAccountRefresh();else{reloadAccountConfig(true);startAccountRefresh()}}
+function executeSearch(forceRefresh){
+  var q=document.getElementById("queryInput").value.trim();
+  if(!q||document.getElementById("searchBtn").disabled)return;
+  if(!selectedAccountId||(!selectedAccountScope&&currentMode!=="instant")){
+    showMessage("error",accountConfig?missingAccountMessage(accountConfig):"正在读取账号配置，请稍候");
+    reloadAccountConfig(true);return;
+  }
+  closeHistorySuggestions();addToHistory(q);
+  if(currentMode==="instant")doInstantSearch(q,!!forceRefresh);
+  else if(currentMode==="export")doDeepExport(q);
+  else doBatchSearch(q);
+}
 function openIconModal(){var ov=document.getElementById("iconOverlay"),inp=document.getElementById("iconTargetInput");document.getElementById("iconModalError").style.display="none";inp.value="";inp.onkeydown=function(e){if(e.key==="Enter"){e.preventDefault();submitIconExtract()}else if(e.key==="Escape"){closeIconModal()}};ov.classList.add("show");setTimeout(function(){inp.focus()},50)}
 function closeIconModal(){document.getElementById("iconOverlay").classList.remove("show")}
 function iconModalError(msg){var el=document.getElementById("iconModalError");el.textContent=msg;el.style.display="block"}
 function submitIconExtract(){var inp=document.getElementById("iconTargetInput"),target=inp.value.trim();if(!target){iconModalError("请输入网站地址");return}var btn=document.getElementById("iconExtractBtn"),oldText=btn.textContent;btn.disabled=true;btn.textContent="提取中...";fetch("/api/icon",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:target})}).then(function(r){return r.json()}).then(function(data){if(!data.success){iconModalError(formatApiError(data,"icon 提取失败"));return}var hash=(data.data||{}).icon_hash;if(!hash){iconModalError("服务器返回数据缺少 icon_hash，请重试");return}var q='icon_hash="'+hash+'"';var qin=document.getElementById("queryInput");qin.value=q;autoResizeQueryInput();closeIconModal();qin.focus()}).catch(function(e){iconModalError("网络错误: "+e.message)}).finally(function(){btn.disabled=false;btn.textContent=oldText})}
 function applyInstantResults(data){clearMessage();currentResults=data.data.results||[];currentColumns=data.data.columns||[];currentTotal=(data.data&&data.data.total)||0;var box=getScrollBox();if(box)box.scrollTop=0;renderResults(data.data)}
+async function readAccountConfig(id,force=false){
+  var selection=accountSelectionRevision,pending=pendingPreview;
+  var url=accountUrl(force?"/api/config?reload=1":"/api/config",id);
+  for(var attempt=0;attempt<2;attempt++){
+    var instance=currentConfigInstance();
+    var result=await(await fetch(url)).json();
+    if(selection!==accountSelectionRevision||id!==selectedAccountId)return;
+    if(!result.success)throw new Error(formatApiError(result,"无法读取配置"));
+    if(syncAccountConfig(result.data,id,selection,instance)){
+      // 只有在收到查询结果后发起的配置请求才能确认这份结果。
+      if(pending&&pending===pendingPreview)finishPendingPreview(pending);
+      return;
+    }
+  }
+  throw new Error("配置已变化，请重新读取账号配置");
+}
+function finishPendingPreview(pending){
+  pendingPreview=null;
+  var d=pending.result.data;
+  if(!accountConfig.configured){showMessage("error",missingAccountMessage(accountConfig));return}
+  if(d.account_id!==selectedAccountId||d.cache_scope!==selectedAccountScope){
+    showMessage("error","账号配置已更新，请重新查询");return;
+  }
+  loadAccountInfo();
+  var requestId=instantSearchRequestId;
+  var saved=writePreviewCache(pending.key,d,pending.generation);
+  applyInstantResults(pending.result);setPreviewCacheSource("实时查询");
+  saved.then(function(status){
+    if(requestId===instantSearchRequestId&&previewRendered&&selectedAccountScope===d.cache_scope){
+      setPreviewCacheSource(status==="stored"?"实时查询 · 已缓存":status==="too_large"?"实时查询 · 结果超过 5 MiB，未缓存":status==="unavailable"?"实时查询 · 浏览器缓存不可用":"实时查询");
+    }
+  });
+}
 async function doInstantSearch(query,forceRefresh){
   var requestId=++instantSearchRequestId,generation=previewCacheGeneration;
+  var id=selectedAccountId,selection=accountSelectionRevision;
   var params={query:query,size:parseInt(document.getElementById("instantSize").value)||100,fields:getSelectedFields(),full:document.getElementById("instantFull").checked};
+  var pending=pendingPreview;
+  if(pending&&(forceRefresh||pending.result.data.account_id!==id||pending.key!==previewCacheKey(pending.result.data.cache_scope,params))){
+    pending=pendingPreview=null;
+  }
   clearResults();showMessage("info","查询中...");
   try{
-    var scope="",key="";
+    await readAccountConfig(id);
+    if(requestId!==instantSearchRequestId||pending)return;
+    if(!accountConfig.configured){showMessage("error",missingAccountMessage(accountConfig));return}
+    var scope=selectedAccountScope;
     if(previewCacheEnabled){
-      var config=await(await fetch("/api/config")).json();
-      if(!config.success)throw new Error(formatApiError(config,"无法读取配置"));
-      scope=(config.data||{}).cache_scope||"";key=previewCacheKey(scope,params);
-      if(key&&forceRefresh)await deletePreviewCacheEntry(key);
-      else if(key){
+      var key=previewCacheKey(scope,params);
+      if(forceRefresh)await deletePreviewCacheEntry(key);
+      else{
         var cached=await readPreviewCache(key);
         if(requestId!==instantSearchRequestId)return;
+        if(cached&&previewCacheEnabled&&generation===previewCacheGeneration){
+          await readAccountConfig(id);
+          if(requestId!==instantSearchRequestId)return;
+          if(!accountConfig.configured){showMessage("error",missingAccountMessage(accountConfig));return}
+          if(selectedAccountScope!==scope){showMessage("error","账号配置已更新，请重新查询");return}
+        }
         if(previewCacheEnabled&&generation===previewCacheGeneration){
           notePreviewCacheLookup(!!cached);
           if(cached){applyInstantResults({data:cached.data});setPreviewCacheSource("缓存已命中，命中率 "+previewCacheHitRate(),true);return}
@@ -596,26 +919,47 @@ async function doInstantSearch(query,forceRefresh){
       }
     }
     if(requestId!==instantSearchRequestId)return;
-    var data=await(await fetch("/api/search",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)})).json();
-    if(data.success)loadAccountInfo(true);
+    var instance=currentConfigInstance();
+    var data=await(await fetch(accountUrl("/api/search",id),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)})).json();
+    if(!data.success)syncAccountConfig(data.data,id,selection,instance);
+    if(requestId!==instantSearchRequestId){
+      if(data.success&&data.data.account_id===selectedAccountId&&data.data.cache_scope===selectedAccountScope)loadAccountInfo();
+      return;
+    }
+    if(data.success){
+      pending={result:data,key:previewCacheKey(data.data.cache_scope,params),generation:generation};
+      pendingPreview=pending;
+    }
+    await readAccountConfig(id);
+    if(requestId!==instantSearchRequestId||pending)return;
+    if(!accountConfig.configured){showMessage("error",missingAccountMessage(accountConfig));return}
+    if(selectedAccountScope!==scope){showMessage("error","账号配置已更新，请重新查询");return}
+    showMessage("error",formatApiError(data,"搜索失败"));
+  }catch(e){
     if(requestId!==instantSearchRequestId)return;
-    if(!data.success){clearMessage();showMessage("error",formatApiError(data,"搜索失败"));return}
-    var saved=writePreviewCache(previewCacheKey(data.data.cache_scope||scope,params),data.data,generation);
-    applyInstantResults(data);setPreviewCacheSource("实时查询");
-    saved.then(function(status){if(requestId===instantSearchRequestId){setPreviewCacheSource(status==="stored"?"实时查询 · 已缓存":status==="too_large"?"实时查询 · 结果超过 5 MiB，未缓存":status==="unavailable"?"实时查询 · 浏览器缓存不可用":"实时查询")}});
-  }catch(e){if(requestId===instantSearchRequestId)showMessage("error","请求失败: "+e.message)}
+    if(!pending)showMessage("error","请求失败: "+e.message);
+    else if(pending===pendingPreview){
+      showMessage("error","已收到查询结果，等待重新核对账号配置："+e.message);
+    }
+  }
 }
-function doDeepExport(query){var fill=parseFloat(document.getElementById("exportFill").value),maxSize=parseInt(document.getElementById("exportMaxSize").value)||0,fields=getSelectedFields(),full=document.getElementById("exportFull").checked;if(isNaN(fill))fill=0.8;if(fill<=0||fill>1){showMessage("error","覆盖率必须在 0 到 1 之间");return}if(maxSize<0){showMessage("error","上限不能小于 0");return}if(exportPollTimer){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}exportTaskId=null;clearMessage();showExportPanelStart(query,fill,maxSize,full);setSearchBusy(true,"导出中...");fetch("/api/export",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:query,fill_percent:fill,max_size:maxSize,fields:fields,full:full})}).then(function(r){return r.json()}).then(function(data){if(data.success){exportTaskId=data.task_id;pollProgress()}else{setSearchBusy(false);showExportPanelError(formatApiError(data,"导出失败"))}}).catch(function(e){setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})}
-function doBatchSearch(baseQuery){var ph=document.getElementById("batchPlaceholder").value||"{}",targets=document.getElementById("batchTargets").value.trim(),fill=parseFloat(document.getElementById("batchFill").value)||0.8,maxSize=parseInt(document.getElementById("batchMaxSize").value)||0,fields=getSelectedFields();if(!targets){showMessage("error","请输入批量目标");return}if(baseQuery.indexOf(ph)===-1){showMessage("error","基础查询必须包含占位符: "+ph);return}if(maxSize<0){showMessage("error","每目标上限不能小于 0");return}if(exportPollTimer){showMessage("error","已有任务正在运行，请先取消或等待完成");return}var targetLines=targets.replace(/\r/g,"").split("\n").map(function(l){return l.trim()}).filter(function(l){return l&&l.charAt(0)!=="#"});if(!targetLines.length){showMessage("error","请输入批量目标");return}exportTaskId=null;clearMessage();showBatchPanelStart(baseQuery,targetLines.length,ph,fill,maxSize);setSearchBusy(true,"批量查询中...");fetch("/api/batch",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({base_query:baseQuery,targets:targetLines,placeholder:ph,fill_percent:fill,max_size:maxSize,fields:fields})}).then(function(r){return r.json()}).then(function(data){if(data.success){exportTaskId=data.task_id;pollProgress()}else{setSearchBusy(false);showExportPanelError(formatApiError(data,"批量导出失败"))}}).catch(function(e){setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})}
+function doDeepExport(query){var fill=parseFloat(document.getElementById("exportFill").value),maxSize=parseInt(document.getElementById("exportMaxSize").value)||0,fields=getSelectedFields(),full=document.getElementById("exportFull").checked;if(isNaN(fill))fill=0.8;if(fill<=0||fill>1){showMessage("error","覆盖率必须在 0 到 1 之间");return}if(maxSize<0){showMessage("error","上限不能小于 0");return}if(exportPollTimer){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}exportTaskId=null;clearMessage();showExportPanelStart(query,fill,maxSize,full);setSearchBusy(true,"导出中...");fetch(accountUrl("/api/export"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:query,fill_percent:fill,max_size:maxSize,fields:fields,full:full})}).then(function(r){return r.json()}).then(function(data){handleExportSubmission(data,"导出失败")}).catch(function(e){setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})}
+function doBatchSearch(baseQuery){var ph=document.getElementById("batchPlaceholder").value||"{}",targets=document.getElementById("batchTargets").value.trim(),fill=parseFloat(document.getElementById("batchFill").value)||0.8,maxSize=parseInt(document.getElementById("batchMaxSize").value)||0,fields=getSelectedFields();if(!targets){showMessage("error","请输入批量目标");return}if(baseQuery.indexOf(ph)===-1){showMessage("error","基础查询必须包含占位符: "+ph);return}if(maxSize<0){showMessage("error","每目标上限不能小于 0");return}if(exportPollTimer){showMessage("error","已有任务正在运行，请先取消或等待完成");return}var targetLines=targets.replace(/\r/g,"").split("\n").map(function(l){return l.trim()}).filter(function(l){return l&&l.charAt(0)!=="#"});if(!targetLines.length){showMessage("error","请输入批量目标");return}exportTaskId=null;clearMessage();showBatchPanelStart(baseQuery,targetLines.length,ph,fill,maxSize);setSearchBusy(true,"批量查询中...");fetch(accountUrl("/api/batch"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({base_query:baseQuery,targets:targetLines,placeholder:ph,fill_percent:fill,max_size:maxSize,fields:fields})}).then(function(r){return r.json()}).then(function(data){handleExportSubmission(data,"批量导出失败")}).catch(function(e){setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})}
+function handleExportSubmission(data,fallback){
+  if(data.success){exportTaskId=data.task_id;pollProgress();return}
+  if(data.data&&data.data.configured===false)reloadAccountConfig();
+  setSearchBusy(false);showExportPanelError(formatApiError(data,fallback));
+}
 function exportMetaItem(label,value){return '<div class="export-meta-item"><span class="export-meta-label">'+escHtml(label)+'</span><span class="export-meta-value">'+escHtml(value)+'</span></div>'}
 function exportTarget(d){return d.target_count||d.total_estimated||0}
-function showExportPanelStart(query,fill,maxSize,full){document.getElementById("exportPanel").classList.add("show");document.getElementById("exportPanelTitle").textContent="深度导出";document.getElementById("exportPanelState").textContent="启动中";document.getElementById("exportPanelFill").style.width="0%";document.getElementById("exportPanelMessage").textContent="正在创建导出任务，完成后可下载 CSV / JSON / TXT。";document.getElementById("exportPanelMeta").innerHTML=exportMetaItem("查询",query)+exportMetaItem("覆盖率",Math.round(fill*100)+"%")+exportMetaItem("上限",maxSize>0?maxSize.toLocaleString():"不限制")+exportMetaItem("数据范围",full?"全部数据":"基础字段");document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="cancelExport()">取消</button>';updateLayout()}
-function showBatchPanelStart(baseQuery,targetCount,placeholder,fill,maxSize){document.getElementById("exportPanel").classList.add("show");document.getElementById("exportPanelTitle").textContent="批量查询";document.getElementById("exportPanelState").textContent="启动中";document.getElementById("exportPanelFill").style.width="0%";document.getElementById("exportPanelMessage").textContent="正在创建批量查询任务，完成后可下载 CSV / JSON / TXT。";document.getElementById("exportPanelMeta").innerHTML=exportMetaItem("基础查询",baseQuery)+exportMetaItem("占位符",placeholder)+exportMetaItem("目标数",targetCount.toLocaleString())+exportMetaItem("覆盖率",Math.round(fill*100)+"%")+exportMetaItem("每目标上限",maxSize>0?maxSize.toLocaleString():"不限制");document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="cancelExport()">取消</button>';updateLayout()}
+function exportPanelTitle(kind){var name=document.getElementById("accountName").textContent;return (kind==="batch"?"批量查询":"深度导出")+(name?" · "+name:"")}
+function showExportPanelStart(query,fill,maxSize,full){document.getElementById("exportPanel").classList.add("show");document.getElementById("exportPanelTitle").textContent=exportPanelTitle("export");document.getElementById("exportPanelState").textContent="启动中";document.getElementById("exportPanelFill").style.width="0%";document.getElementById("exportPanelMessage").textContent="正在创建导出任务，完成后可下载 CSV / JSON / TXT。";document.getElementById("exportPanelMeta").innerHTML=exportMetaItem("查询",query)+exportMetaItem("覆盖率",Math.round(fill*100)+"%")+exportMetaItem("上限",maxSize>0?maxSize.toLocaleString():"不限制")+exportMetaItem("数据范围",full?"全部数据":"基础字段");document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="cancelExport()">取消</button>';updateLayout()}
+function showBatchPanelStart(baseQuery,targetCount,placeholder,fill,maxSize){document.getElementById("exportPanel").classList.add("show");document.getElementById("exportPanelTitle").textContent=exportPanelTitle("batch");document.getElementById("exportPanelState").textContent="启动中";document.getElementById("exportPanelFill").style.width="0%";document.getElementById("exportPanelMessage").textContent="正在创建批量查询任务，完成后可下载 CSV / JSON / TXT。";document.getElementById("exportPanelMeta").innerHTML=exportMetaItem("基础查询",baseQuery)+exportMetaItem("占位符",placeholder)+exportMetaItem("目标数",targetCount.toLocaleString())+exportMetaItem("覆盖率",Math.round(fill*100)+"%")+exportMetaItem("每目标上限",maxSize>0?maxSize.toLocaleString():"不限制");document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="cancelExport()">取消</button>';updateLayout()}
 function showExportPanelError(message){document.getElementById("exportPanel").classList.add("show");document.getElementById("exportPanelState").textContent="失败";document.getElementById("exportPanelMessage").innerHTML='<span style="color:#dc2626">'+escHtml(message)+"</span>";document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="hideExportPanel()">关闭</button>';updateLayout()}
 function updateExportPanel(d,pct){var target=exportTarget(d),fetched=d.fetched||0,elapsed=d.elapsed_seconds?d.elapsed_seconds+" 秒":"刚开始";document.getElementById("exportPanel").classList.add("show");document.getElementById("exportPanelFill").style.width=pct+"%";document.getElementById("exportPanelState").textContent=d.status==="done"?(d.partial?"部分完成":"完成"):(d.status==="error"?"失败":pct+"%");document.getElementById("exportPanelMessage").textContent=d.status==="done"?(d.partial?("部分导出完成，已保留 "+fetched.toLocaleString()+" 条可用结果。"):"导出文件已生成，可选择格式下载。"):(d.message||(d.kind==="batch"?"正在批量查询...":"正在按时间游标分批拉取 FOFA 数据..."));document.getElementById("exportPanelMeta").innerHTML=d.kind==="batch"?exportMetaItem("目标",(d.current_target||0)+" / "+(d.total_targets||0))+exportMetaItem("当前",(d.current_fetched||0).toLocaleString()+" / ~"+(d.current_target_count||d.current_total_estimated||0).toLocaleString())+exportMetaItem("累计",(d.fetched||0).toLocaleString())+exportMetaItem("失败",(d.failed_count||0).toLocaleString())+exportMetaItem("耗时",elapsed):exportMetaItem("已获取",fetched.toLocaleString())+exportMetaItem("目标",target?("~"+target.toLocaleString()):"估算中")+exportMetaItem("总匹配",((d.total_estimated||0).toLocaleString()))+exportMetaItem("独立 IP",((d.unique_ips||0).toLocaleString()))+exportMetaItem("配额",((d.total_quota_used||0).toLocaleString()))+exportMetaItem("耗时",elapsed);if(d.status==="done"){document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-primary" onclick="downloadExport(\'csv\')">下载 CSV</button><button class="btn btn-secondary" onclick="downloadExport(\'json\')">下载 JSON</button><button class="btn btn-secondary" onclick="downloadExport(\'txt\')">下载 TXT</button><button class="btn btn-secondary" onclick="hideExportPanel()">收起</button>'}else if(d.status==="error"){document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="hideExportPanel()">关闭</button>';document.getElementById("exportPanelMessage").innerHTML='<span style="color:#dc2626">'+escHtml(d.error||"未知错误")+"</span>"}else{document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="cancelExport()">取消</button>'}updateLayout()}
 function hideExportPanel(){document.getElementById("exportPanel").classList.remove("show");updateLayout()}
 function setSearchBusy(busy,label){var btn=document.getElementById("searchBtn");btn.disabled=!!busy;if(busy)btn.textContent=label||"处理中...";else refreshModeButton()}
-function pollProgress(){if(!exportTaskId)return;if(exportPollTimer)clearInterval(exportPollTimer);exportPollTimer=setInterval(function(){fetch("/api/progress?task_id="+exportTaskId).then(function(r){return r.json()}).then(function(data){if(!data.success){clearInterval(exportPollTimer);exportPollTimer=null;setSearchBusy(false);showExportPanelError(formatApiError(data,"任务状态不可用"));return}var d=data.data,pct=(Math.max(0,Math.min(d.progress||0,1))*100).toFixed(1);updateExportPanel(d,pct);if(d.status==="done"||d.status==="error"){clearInterval(exportPollTimer);exportPollTimer=null;setSearchBusy(false);loadAccountInfo(true)}}).catch(function(e){clearInterval(exportPollTimer);exportPollTimer=null;setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})},800)}
+function pollProgress(){if(!exportTaskId)return;if(exportPollTimer)clearInterval(exportPollTimer);exportPollTimer=setInterval(function(){fetch("/api/progress?task_id="+exportTaskId).then(function(r){return r.json()}).then(function(data){if(!data.success){clearInterval(exportPollTimer);exportPollTimer=null;setSearchBusy(false);showExportPanelError(formatApiError(data,"任务状态不可用"));return}var d=data.data,pct=(Math.max(0,Math.min(d.progress||0,1))*100).toFixed(1);updateExportPanel(d,pct);if(d.status==="done"||d.status==="error"){clearInterval(exportPollTimer);exportPollTimer=null;setSearchBusy(false);loadAccountInfo()}}).catch(function(e){clearInterval(exportPollTimer);exportPollTimer=null;setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})},800)}
 function cancelExport(){if(exportTaskId)document.getElementById("cancelOverlay").classList.add("show")}
 function confirmCancel(save){if(!exportTaskId)return;document.getElementById("cancelOverlay").classList.remove("show");var discard=save?"0":"1";document.getElementById("exportPanelState").textContent="取消中";document.getElementById("exportPanelActions").innerHTML="";document.getElementById("exportPanelMessage").textContent="取消请求已发送，正在等待当前请求结束...";fetch("/api/progress/cancel?task_id="+exportTaskId+"&discard="+discard,{method:"POST"})}
 function hideCancelConfirm(){document.getElementById("cancelOverlay").classList.remove("show")}
@@ -672,7 +1016,7 @@ function moveHistorySelection(step){if(!historyVisibleItems.length)return;histor
 function pickActiveHistory(){if(historyActiveIndex<0||!historyVisibleItems[historyActiveIndex])return false;insertHistory(historyVisibleItems[historyActiveIndex].index);return true}
 function insertHistory(index){try{var history=getHistory();if(history[index]){document.getElementById("queryInput").value=history[index].query;autoResizeQueryInput();switchMode(history[index].mode||"instant");closeHistorySuggestions();document.getElementById("queryInput").focus()}}catch(e){}}
 function deleteHistory(index){try{var history=getHistory();history.splice(index,1);saveHistory(history);renderHistorySuggestions()}catch(e){}}
-document.addEventListener("click",function(e){if(!e.target.closest(".search-input-wrap"))closeHistorySuggestions();if(!e.target.closest(".settings-wrap"))document.getElementById("settingsPopup").classList.remove("show")});
+document.addEventListener("click",function(e){if(!e.target.closest(".search-input-wrap"))closeHistorySuggestions();if(!e.target.closest(".settings-wrap"))document.getElementById("settingsPopup").classList.remove("show");if(!e.target.closest("#accountPicker"))document.getElementById("accountPicker").open=false});
 var updatePolls=0;
 function applyUpdateBadge(d){var el=document.getElementById("updateBadge");if(!el||!d||!d.update_available||!d.latest)return false;var url=String(d.url||"");if(url.indexOf("__GITHUB_URL__/releases/")!==0)return false;el.href=url;el.textContent="新版本 v"+d.latest;el.title="当前 v"+(d.current||"")+"，点击打开发布页";el.style.display="inline-block";updateLayout();return true}
 function checkUpdate(){fetch("/api/update").then(function(r){return r.json()}).then(function(data){var d=(data&&data.data)||{};if(applyUpdateBadge(d))return;if(d.pending&&updatePolls<4){updatePolls++;setTimeout(checkUpdate,1500)}}).catch(function(){})}
@@ -702,7 +1046,7 @@ def render_web_html() -> str:
 
 
 def _app_config_dir() -> Path:
-    """获取默认配置目录（config.json 与更新缓存所在）。
+    """获取默认配置目录（账号配置与更新缓存所在）。
 
     Nuitka onefile 模式下，bootstrap 在子进程环境注入 `NUITKA_ONEFILE_DIRECTORY`，
     指向用户运行的原始可执行文件所在目录（解压出的临时目录不可用作配置目录，
@@ -733,117 +1077,351 @@ def _preview_cache_scope(url: str, key: str) -> str:
     return hashlib.sha256(identity).hexdigest()
 
 
+def _config_text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+@dataclass(frozen=True)
+class _ConfiguredAccount:
+    name: str
+    url: str
+    key: str = field(repr=False)
+    use_profile_name: bool
+
+    def make_client(self, account_id: str = "") -> FofaClient:
+        return FofaClient(
+            self.url,
+            self.key,
+            info_api=_detect_relay_info_api(self.url, self.key),
+            account_name=self.name,
+            account_id=account_id,
+        )
+
+
+def _parse_account(entry: dict, name: str, issues: list[str], prefix: str = "") -> Optional[_ConfiguredAccount]:
+    """仅用字段位置报告凭据错误。"""
+    url, key = _config_text(entry.get("url")), _config_text(entry.get("key"))
+    try:
+        parsed = urlparse(url)
+        if (
+            parsed.scheme not in {"https", "http"} or not parsed.hostname
+            or any(char.isspace() for char in url) or any(char in url for char in "?#\\")
+        ):
+            issues.append(f"{prefix}url 需要填写完整的 HTTP 或 HTTPS 服务地址，例如 https://fofa.info")
+            return None
+        if parsed.port == 0:
+            issues.append(f"{prefix}url 的端口需要在 1 到 65535 之间")
+            return None
+    except ValueError:
+        issues.append(f"{prefix}url 的主机名或端口格式有误")
+        return None
+    if key in {"", _API_KEY_PLACEHOLDER, "your-api-key", "your_fofa_api_key_here"}:
+        issues.append(f"{prefix}key 需要替换为你自己的 FOFA API Key")
+        return None
+    use_profile_name = not name
+    if use_profile_name:
+        name = "FOFA 官方" if _is_official_fofa_url(url) else parsed.hostname
+    return _ConfiguredAccount(name, url, key, use_profile_name)
+
+
+def _parse_toml_accounts(data: dict, issues: list[str]) -> list[_ConfiguredAccount]:
+    entries = data.get("accounts", [])
+    if not isinstance(entries, list):
+        issues.append("accounts 需要使用 [[accounts]] 配置账号")
+        return []
+
+    names = Counter(_config_text(entry.get("name")) for entry in entries if isinstance(entry, dict))
+    accounts = []
+    for index, entry in enumerate(entries):
+        location = f"accounts[{index}]"
+        if not isinstance(entry, dict):
+            issues.append(f"{location} 需要使用 [[accounts]] 配置账号")
+            continue
+        if "enabled" in entry:
+            issues.append(f"{location}.enabled：停用账号请注释整个 [[accounts]] 段")
+            continue
+        name = entry.get("name", "")
+        if not isinstance(name, str):
+            issues.append(f"{location}.name 需要填写文本")
+            continue
+        name = name.strip()
+        if name and names[name] > 1:
+            issues.append(f"{location}.name 重复，请为每个账号填写唯一的名称")
+            continue
+        account = _parse_account(entry, name, issues, f"{location}.")
+        if account:
+            accounts.append(account)
+    return accounts
+
+
+def _index_accounts(entries: list[_ConfiguredAccount]) -> dict[str, _ConfiguredAccount]:
+    """有名账号按名称选择，无名账号按凭据选择，账号位置只区分重复的无名项。"""
+    accounts = {}
+    occurrences = Counter()
+    for account in entries:
+        if account.use_profile_name:
+            scope = _preview_cache_scope(account.url, account.key)
+            occurrences[scope] += 1
+            account_id = f"credentials:{scope}:{occurrences[scope]}"
+        else:
+            account_id = f"name:{account.name}"
+        accounts[account_id] = account
+    return accounts
+
+
+def _config_error_location(error: ValueError, source: str) -> tuple[int, int]:
+    if hasattr(error, "lineno"):
+        return error.lineno, error.colno
+    # Python 3.11–3.13 的 TOMLDecodeError 仅在消息末尾提供位置。
+    match = re.search(r"\(at line (\d+), column (\d+)\)$", str(error))
+    if match:
+        return int(match[1]), int(match[2])
+    return source.count("\n") + 1, len(source.rpartition("\n")[2]) + 1
+
+
+@dataclass(frozen=True)
+class _ConfigSnapshot:
+    config_file: Path
+    config_format: str
+    config_template: str
+    accounts: Mapping[str, _ConfiguredAccount]
+    default_account_id: str
+    issues: tuple[str, ...]
+    web_auth_enabled: bool
+    web_auth_secret: str = field(repr=False)
+    web_auth_error: str
+    instance_id: str
+    revision: int
+
+    def web_auth_settings(self) -> tuple[bool, str, str]:
+        return self.web_auth_enabled, self.web_auth_secret, self.web_auth_error
+
+    def account_status(
+        self, account_name: Optional[str] = None, *, account_id: Optional[str] = None,
+    ) -> tuple[Optional[_ConfiguredAccount], dict]:
+        if account_name is not None and account_id is None:
+            account_id = f"name:{account_name.strip()}"
+        selected_id = self.default_account_id if account_id is None else account_id
+        account = self.accounts.get(selected_id)
+        service_url = ""
+        if account:
+            parsed = urlparse(account.url)
+            service_url = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1]).geturl()
+            service_url = _redact_sensitive(service_url, account.key, self.web_auth_secret)
+        return account, {
+            "configured": account is not None,
+            "accounts": [
+                {"id": entry_id, "name": entry.name, "use_profile_name": entry.use_profile_name}
+                for entry_id, entry in self.accounts.items()
+            ],
+            "default_account": self.accounts[self.default_account_id].name if self.default_account_id else "",
+            "account_id": selected_id if account else "",
+            "account_name": account.name if account else "",
+            "account_use_profile_name": bool(account and account.use_profile_name),
+            "account_missing": account_id is not None and account is None,
+            "config_issues": list(self.issues),
+            "official": bool(account and _is_official_fofa_url(account.url)),
+            "service_url": service_url,
+            "config_path": str(self.config_file),
+            "config_format": self.config_format,
+            "config_template": self.config_template,
+            "config_instance": self.instance_id,
+            "config_revision": self.revision,
+            "web_auth_enabled": self.web_auth_enabled,
+            "cache_scope": _preview_cache_scope(account.url, account.key) if account else "",
+        }
+
+
 class ConfigManager:
 
     def __init__(self, config_file: Optional[Path] = None):
-        self.config_file = (
-            Path(config_file).expanduser().resolve()
-            if config_file is not None
-            else _app_config_dir() / "config.json"
-        )
-        self.config_dir = self.config_file.parent
-        self.url = ""
-        self.key = ""
+        if config_file is None:
+            config_dir = _app_config_dir()
+            toml_path, json_path = config_dir / "config.toml", config_dir / "config.json"
+            config_file = json_path if not os.path.lexists(toml_path) and os.path.lexists(json_path) else toml_path
+        self.config_file = Path(os.path.abspath(Path(config_file).expanduser()))
+        self._accounts: dict[str, _ConfiguredAccount] = {}
+        self._default_account_id = ""
+        self._account_issues: list[str] = []
+        self._config_read_error = ""
         self.web_auth_enabled = False
         self.web_auth_secret = ""
-        # 成功读取后记录 (路径, mtime_ns, size)；None 表示尚未读过
+        self._web_auth_error = ""
+        # None 表示尚未成功读取；文件身份也参与比较，识别原子替换。
         self._cache_key: Optional[tuple] = None
         self._load_lock = threading.Lock()
+        self._instance_id = uuid.uuid4().hex
+        self._snapshot_revision = 0
+
+    @property
+    def config_dir(self) -> Path:
+        return self.config_file.parent
+
+    @property
+    def config_format(self) -> str:
+        return "TOML" if self.config_file.suffix.lower() == ".toml" else "JSON"
+
+    @property
+    def config_template(self) -> str:
+        return DEFAULT_CONFIG_TOML if self.config_format == "TOML" else LEGACY_CONFIG_JSON
 
     def ensure_exists(self) -> bool:
-        if self.config_file.exists():
-            return True
-
         try:
-            self.config_file.write_text(
-                json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=4),
-                encoding="utf-8",
-            )
-            print(f"[*] 已自动生成配置文件: {self.config_file}")
-            print("[*] 请编辑配置文件填入你的 FOFA API Key 后重试")
+            with self.config_file.open("x", encoding="utf-8") as file:
+                file.write(self.config_template)
+        except FileExistsError:
+            return True
+        except OSError:
+            print(f"[!] 无法创建配置文件，请检查目录和权限：{self.config_file}", file=sys.stderr)
             return False
-        except Exception as e:
-            print(f"[!] 创建配置文件失败: {e}", file=sys.stderr)
-            return False
+        print(f"[*] 已自动生成配置文件: {self.config_file}")
+        print("[*] 请编辑配置文件，填入你的 FOFA API Key 后重试")
+        return False
 
-    def load(self):
-        """读取配置文件；文件未变化时沿用上次结果（mtime+size 缓存）。
-
-        Web 每个请求都会经过 load()（鉴权门卫、get_client、public_status），
-        长导出期间 /api/progress 每秒轮询一次，逐次读盘+解析是纯冗余。
-        stat 出的 (mtime_ns, size) 与缓存键一致即直接返回。
-        缓存读取前的文件状态，读取期间保存的配置留到下次调用重新读取。
-        解析失败不落缓存键，下次调用照旧重试，与旧行为一致。
-        """
+    def load(self, *, force: bool = False):
         with self._load_lock:
-            try:
-                st = self.config_file.stat()
-            except OSError:
-                st = None
-            if st is not None:
-                key = (str(self.config_file), st.st_mtime_ns, st.st_size)
-                if key == self._cache_key:
-                    return self
-            if self.config_file.exists():
-                try:
-                    data = json.loads(self.config_file.read_text(encoding="utf-8"))
-                    self.url = data.get("url", "")
-                    self.key = data.get("key", "")
-                    self._load_web_auth(data)
-                except Exception as e:
-                    print(f"[警告] 读取配置文件 {self.config_file} 失败: {e}", file=sys.stderr)
-                    return self
-                self._cache_key = key if st is not None else None
+            self._reload(force)
         return self
 
-    def _load_web_auth(self, data: dict):
-        """解析 web_auth 访问鉴权配置（缺失或类型错误一律回退为关闭）。"""
-        web_auth = data.get("web_auth")
-        if not isinstance(web_auth, dict):
-            self.web_auth_enabled = False
-            self.web_auth_secret = ""
+    def snapshot(self, *, force: bool = False) -> _ConfigSnapshot:
+        """在同一次加锁读取中绑定账号、诊断和鉴权。"""
+        with self._load_lock:
+            self._reload(force)
+            # 同一实例内按加锁读取顺序编号；微秒可由 JavaScript 精确表示。
+            self._snapshot_revision = max(self._snapshot_revision + 1, time.monotonic_ns() // 1000)
+            auth_error = self._web_auth_error
+            if self._cache_key is None:
+                auth_error = self._config_read_error
+            return _ConfigSnapshot(
+                self.config_file,
+                self.config_format,
+                self.config_template,
+                MappingProxyType(self._accounts),
+                self._default_account_id,
+                tuple(self.config_issues),
+                self.web_auth_enabled,
+                self.web_auth_secret,
+                auth_error,
+                self._instance_id,
+                self._snapshot_revision,
+            )
+
+    def _reload(self, force: bool):
+        """在锁内读取；缓存读盘前的状态，读盘期间的保存交给下次检查。"""
+        source = ""
+        try:
+            st = self.config_file.stat()
+            cache_key = (self.config_file, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+            if not force and cache_key == self._cache_key and not self._config_read_error:
+                return
+            source = self.config_file.read_text(encoding="utf-8-sig")
+            data = tomllib.loads(source) if self.config_format == "TOML" else json.loads(source)
+            if not isinstance(data, dict):
+                self._report_read_error("配置文件顶层需要是 JSON 对象")
+                return
+        except (tomllib.TOMLDecodeError, json.JSONDecodeError) as error:
+            line, column = _config_error_location(error, source)
+            self._report_read_error(f"{self.config_format} 格式有误，请检查第 {line} 行、第 {column} 列")
             return
-        self.web_auth_enabled = bool(web_auth.get("enabled"))
+        except FileNotFoundError:
+            self._report_read_error("配置文件不存在")
+            return
+        except OSError:
+            self._report_read_error("无法读取配置文件，请检查路径和读取权限")
+            return
+        except UnicodeDecodeError:
+            self._report_read_error("配置文件编码有误，请使用 UTF-8 保存")
+            return
+        except ValueError:
+            self._report_read_error(f"无法解析 {self.config_format} 配置，请检查字段值")
+            return
+
+        issues = []
+        default_name = ""
+        if self.config_format == "TOML":
+            entries = _parse_toml_accounts(data, issues)
+            if "accounts" not in data and ("url" in data or "key" in data):
+                issues.append("url 和 key 需要写在 [[accounts]] 段内")
+            default_name = _config_text(data.get("default_account"))
+        else:
+            entries = []
+            if "accounts" in data and "url" not in data and "key" not in data:
+                issues.append("JSON 只支持顶层 url 和 key，多账号请改用 config.toml")
+            else:
+                account = _parse_account(data, "", issues)
+                if account:
+                    entries.append(account)
+        accounts = _index_accounts(entries)
+        default_id = f"name:{default_name}"
+        if default_id not in accounts:
+            default_id = next(iter(accounts), "")
+            if self.config_format == "TOML" and "default_account" in data:
+                fallback = f"已使用「{accounts[default_id].name}」" if default_id else "当前没有可用账号"
+                issues.append(f"default_account 指向的账号不可用，{fallback}")
+
+        auth_issue = self._load_web_auth(data)
+        self._web_auth_error = ""
+        if auth_issue:
+            message = f"{auth_issue}：{self.config_file}"
+            if self.web_auth_enabled:
+                message += "。当前沿用已生效的 Web 登录设置"
+            else:
+                self._web_auth_error = message
+            issues.append(message)
+        self._accounts = accounts
+        self._default_account_id = default_id
+        self._account_issues = issues
+        self._config_read_error = ""
+        self._cache_key = cache_key
+
+    def _report_read_error(self, reason: str):
+        message = f"{reason}：{self.config_file}"
+        if self._cache_key is not None:
+            message += "。当前沿用上一次成功读取的配置"
+        if message != self._config_read_error:
+            print(f"[警告] {message}", file=sys.stderr)
+        self._config_read_error = message
+
+    def _load_web_auth(self, data: dict) -> str:
+        """校验鉴权设置；已启用的服务需要显式关闭。"""
+        web_auth = data.get("web_auth", {})
+        if not isinstance(web_auth, dict):
+            return "web_auth 需要是配置表"
+        enabled = web_auth.get("enabled", False)
+        if not isinstance(enabled, bool):
+            return "web_auth.enabled 需要填写布尔值 true 或 false"
+        if self.web_auth_enabled and "enabled" not in web_auth:
+            return "关闭 Web 登录请显式设置 web_auth.enabled = false"
+        if self.web_auth_enabled and enabled and "secret" not in web_auth:
+            return "已开启 Web 登录，缺少 web_auth.secret"
         secret = web_auth.get("secret", "")
-        self.web_auth_secret = secret if isinstance(secret, str) else ""
+        if not isinstance(secret, str):
+            return "web_auth.secret 需要填写文本"
+        self.web_auth_enabled = enabled
+        self.web_auth_secret = secret
+        return ""
+
+    @property
+    def config_issues(self) -> list[str]:
+        return [self._config_read_error] if self._config_read_error else self._account_issues
 
     def is_valid(self) -> bool:
-        placeholder_keys = {
-            DEFAULT_CONFIG["key"],
-            "your-api-key",
-            "your_fofa_api_key_here",
-        }
-        return bool(self.url and self.key and self.key not in placeholder_keys)
+        return bool(self._accounts)
 
-    def public_status(self) -> dict:
-        """返回可安全展示给 Web UI 的配置状态。
+    def web_auth_settings(self) -> tuple[bool, str, str]:
+        return self.snapshot().web_auth_settings()
 
-        每次调用前重新读取配置，支持热更新：Web UI 无需重启即可
-        感知 config.json 的最新变化（用于配置引导提示和状态展示）。
-        """
-        self.load()
-        return {
-            "configured": self.is_valid(),
-            "official": _is_official_fofa_url(self.url),
-            "config_path": str(self.config_file),
-            "config_template": json.dumps(
-                DEFAULT_CONFIG, ensure_ascii=False, indent=4
-            ),
-            "web_auth_enabled": self.web_auth_enabled,
-            "cache_scope": _preview_cache_scope(self.url, self.key) if self.is_valid() else "",
-        }
+    def account_status(
+        self, account_name: Optional[str] = None, *, account_id: Optional[str] = None,
+    ) -> tuple[Optional[_ConfiguredAccount], dict]:
+        return self.snapshot().account_status(account_name, account_id=account_id)
 
-    def get_client(self) -> Optional[FofaClient]:
-        """重新读取配置并返回有效 client。
+    def public_status(self, account_name: Optional[str] = None, *, account_id: Optional[str] = None) -> dict:
+        return self.account_status(account_name, account_id=account_id)[1]
 
-        用于 Web UI 热更新：用户修改 config.json 后无需重启服务，
-        下次请求经 load() 读到最新配置。
-        """
-        self.load()
-        if not self.is_valid():
-            return None
-        info_api = _detect_relay_info_api(self.url, self.key)
-        return FofaClient(self.url, self.key, info_api=info_api)
+    def get_client(self, account_name: Optional[str] = None, *, account_id: Optional[str] = None) -> Optional[FofaClient]:
+        account, status = self.account_status(account_name, account_id=account_id)
+        return account.make_client(status["account_id"]) if account else None
 
 
 # ============ 更新检查 ============
@@ -2069,10 +2647,12 @@ def resolve_icon_cached(target: str) -> dict:
 class FofaClient:
     """FOFA API 客户端"""
 
-    def __init__(self, url: str, key: str, info_api: str = ""):
+    def __init__(self, url: str, key: str, info_api: str = "", *, account_name: str = "", account_id: str = ""):
         self.base_url = url.rstrip("/")
         self.key = key
         self.info_api = info_api  # 中转站账户信息 API（由 _detect_relay_info_api 自动填充）
+        self.account_name = account_name
+        self.account_id = account_id
 
     def get_usage(self) -> dict:
         if self.info_api:
@@ -2081,14 +2661,16 @@ class FofaClient:
         try:
             with urllib.request.urlopen(api_url, timeout=10) as resp:
                 data = json.loads(resp.read().decode())
-            if data.get("error"):
-                raise FofaAPIError(f"获取用量失败: {data.get('errmsg', '未知错误')}")
-            return data
-        except FofaAPIError:
-            raise
         except Exception as e:
-            err_msg = str(e).replace(self.key, "***") if self.key else str(e)
-            raise FofaAPIError(f"获取用量失败: {err_msg}")
+            raise FofaAPIError(f"获取用量失败: {_redact_sensitive(e, self.key)}") from None
+        if not isinstance(data, dict):
+            raise FofaAPIError("获取用量失败: 账户接口需要返回 JSON 对象")
+        if data.get("error"):
+            detail = _redact_sensitive(data.get("errmsg", "未知错误"), self.key)
+            raise FofaAPIError(f"获取用量失败: {detail}")
+        # relay 是专用账户接口的展示标记，由适配器设置。
+        data.pop("relay", None)
+        return data
 
     def _get_usage_relay(self) -> dict:
         """通过中转站自定义 API 获取账户信息并归一化为标准字段。"""
@@ -2096,9 +2678,10 @@ class FofaClient:
             with urllib.request.urlopen(self.info_api, timeout=10) as resp:
                 data = json.loads(resp.read().decode())
         except Exception as e:
-            err_msg = str(e).replace(self.key, "***") if self.key else str(e)
-            raise FofaAPIError(f"获取用量失败: {err_msg}")
-        return {
+            raise FofaAPIError(f"获取用量失败: {_redact_sensitive(e, self.key)}") from None
+        if not isinstance(data, dict):
+            raise FofaAPIError("获取用量失败: 账户接口需要返回 JSON 对象")
+        usage = {
             "isvip": bool(data.get("valid", False)),
             "remain_api_query": data.get("totalRemaining", "N/A"),
             "expiration": data.get("expireTime", "N/A"),
@@ -2106,6 +2689,9 @@ class FofaClient:
             "first_used": data.get("firstUsedAt"),
             "relay": True,
         }
+        if isinstance(data.get("username"), str):
+            usage["username"] = data["username"]
+        return usage
 
     def search(
         self,
@@ -2141,17 +2727,17 @@ class FofaClient:
                 with urllib.request.urlopen(url, timeout=45) as resp:
                     data = json.loads(resp.read().decode())
             except Exception as e:
+                detail = _redact_sensitive(e, self.key)
                 if attempt >= max_retries:
-                    err_msg = str(e).replace(self.key, "***") if self.key else str(e)
-                    raise FofaAPIError(f"请求失败: {err_msg}")
+                    raise FofaAPIError(f"请求失败: {detail}") from None
                 if retry_callback:
-                    retry_callback(attempt, max_retries, e)
+                    retry_callback(attempt, max_retries, FofaAPIError(detail))
                 _sleep_interruptible(_retry_sleep_seconds(e, attempt), cancel_check)
                 continue
 
             if data.get("error"):
                 errmsg = data.get("errmsg", "未知错误")
-                api_error = FofaAPIError(f"API 错误: {errmsg}")
+                api_error = FofaAPIError(f"API 错误: {_redact_sensitive(errmsg, self.key)}")
                 if attempt < max_retries and _is_retryable_api_error(errmsg):
                     if retry_callback:
                         retry_callback(attempt, max_retries, api_error)
@@ -2312,7 +2898,7 @@ class FofaClient:
                 request_size = min(10000, max(remaining, min_tail_size))
 
                 if before_time:
-                    range_query = f'({query}) && before="{before_time}"'
+                    range_query = f'({query}) && before="{before_time:%Y-%m-%d %H:%M:%S}"'
                 else:
                     range_query = query
 
@@ -2394,13 +2980,13 @@ class FofaClient:
 
                 if batch_min_time:
                     try:
-                        dt = datetime.strptime(batch_min_time, "%Y-%m-%d %H:%M:%S")
-                        dt -= timedelta(seconds=1)
-                        next_before_time = dt.strftime("%Y-%m-%d %H:%M:%S")
-                    except (ValueError, TypeError):
+                        next_before = datetime.strptime(
+                            batch_min_time, "%Y-%m-%d %H:%M:%S"
+                        ) - timedelta(seconds=1)
+                    except (ValueError, TypeError, OverflowError):
                         break
                     # 中转站忽略 before 或返回重复窗口时，必须停止，避免无限扣费。
-                    if before_time and next_before_time >= before_time:
+                    if before_time is not None and next_before >= before_time:
                         interrupted = True
                         trigger_cb(
                             EVENT_ERROR_PARTIAL,
@@ -2410,7 +2996,7 @@ class FofaClient:
                             total_estimated=total_estimated,
                         )
                         break
-                    before_time = next_before_time
+                    before_time = next_before
                 else:
                     break
 
@@ -2773,7 +3359,7 @@ def create_console_progress_callback(bar_width=25):
             error = state.get("error", "未知错误")
             fetched = state.get("fetched", 0)
             print(
-                f"[!] 请求重试后仍失败，保留已获取 {fetched:,} 条结果继续导出: {error}"
+                f"[!] 查询提前结束，保留已获取 {fetched:,} 条结果继续导出: {error}"
             )
 
         elif event == EVENT_INTERRUPTED:
@@ -2824,7 +3410,7 @@ def build_parser():
   %(prog)s --icon https://example.com "port=443"   # Icon 同款 + 附加过滤条件
   %(prog)s --icon ./favicon.ico -l max -csv        # 本地 icon 文件直接导出
   %(prog)s -c                                      # 快速检测账户状态
-  %(prog)s -w --config official.json              # 指定配置文件启动 Web UI
+  %(prog)s -w --config official.toml              # 指定配置文件启动 Web UI
         """,
     )
     parser.add_argument("query", nargs="?", help="FOFA 查询语句，如: domain=baidu.com（--icon 模式下作为附加过滤条件）")
@@ -2832,7 +3418,7 @@ def build_parser():
         "--config",
         type=Path,
         metavar="FILE",
-        help="指定配置文件路径（默认读取脚本或可执行文件旁的 config.json）",
+        help="指定配置文件（相对当前目录，.toml 为 TOML，其余为旧版 JSON；默认优先程序旁的 config.toml）",
     )
     parser.add_argument("-o", "--output", help="输出文件名（含后缀），如 results.csv")
     parser.add_argument(
@@ -2949,7 +3535,7 @@ def print_account_status(client: FofaClient):
                 print(highlight("[*] VIP等级", user_info.get("vip_level", "N/A")))
             print()
     except FofaAPIError as e:
-        print(f"[!] 用量检查失败: {e}", file=sys.stderr)
+        print(f"[!] 用量检查失败: {_redact_sensitive(e, client.key)}", file=sys.stderr)
 
 
 def determine_output_filename(args, prefix="fofa_results"):
@@ -3000,10 +3586,10 @@ def handle_batch_mode(client: FofaClient, args):
         print(f"[!] {e}", file=sys.stderr)
         sys.exit(1)
     except FofaAPIError as e:
-        print(f"[-] API 错误: {e}", file=sys.stderr)
+        print(f"[-] API 错误: {_redact_sensitive(e, client.key)}", file=sys.stderr)
         sys.exit(1)
     except Exception as e:
-        print(f"[-] 错误: {e}", file=sys.stderr)
+        print(f"[-] 错误: {_redact_sensitive(e, client.key)}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -3070,10 +3656,10 @@ def handle_single_mode(client: FofaClient, args):
         export_results(results, args)
 
     except FofaAPIError as e:
-        print(f"[-] API 错误: {e}", file=sys.stderr)
+        print(f"[-] API 错误: {_redact_sensitive(e, client.key)}", file=sys.stderr)
         sys.exit(1)
     except Exception as e:
-        print(f"[-] 错误: {e}", file=sys.stderr)
+        print(f"[-] 错误: {_redact_sensitive(e, client.key)}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -3085,6 +3671,14 @@ _EXPORT_TASK_TTL = 1800  # 终态任务完成 30 分钟后自动清理
 _MAX_REQUEST_BODY = 8 * 1024 * 1024  # Web API 请求体上限，挡住异常 Content-Length
 _export_cleanup_thread: Optional[threading.Thread] = None
 _export_cleanup_stop = threading.Event()
+
+
+def _remove_web_export_files(files: dict) -> None:
+    for filepath in files.values():
+        try:
+            Path(filepath).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _cleanup_export_tasks():
@@ -3100,14 +3694,10 @@ def _cleanup_export_tasks():
             if task.status in ("done", "error") and (
                 now - (task.finished_at or task.created_at)
             ) > _EXPORT_TASK_TTL:
-                expired.append((tid, dict(task.output_files)))
+                expired.append(dict(task.output_files))
                 del _export_tasks[tid]
-    for tid, files in expired:
-        for filepath in files.values():
-            try:
-                Path(filepath).unlink(missing_ok=True)
-            except Exception:
-                pass
+    for files in expired:
+        _remove_web_export_files(files)
 
 
 def _cleanup_loop() -> None:
@@ -3176,11 +3766,7 @@ def _finish_export_task(task_id: str, status: str, **fields) -> None:
                 setattr(task, name, value)
             # 轮询看到终态时，结果字段已就绪。
             task.status = status
-    for filepath in discarded_files.values():
-        try:
-            Path(filepath).unlink(missing_ok=True)
-        except OSError:
-            pass
+    _remove_web_export_files(discarded_files)
 
 
 def _start_export_thread(task_id: str, target: Callable, args: tuple) -> None:
@@ -3223,15 +3809,33 @@ class ExportTask:
     finished_at: float = 0.0
     cancelled: bool = False
     discard: bool = False
+    account_name: str = ""
 
 
-def _redact_sensitive(text: str, *secrets: str) -> str:
+def _redact_sensitive(text: object, *secrets: str) -> str:
     safe_text = str(text)
-    for secret in secrets:
-        if secret:
+    values = sorted(
+        {value for value in secrets if isinstance(value, str) and value},
+        key=len,
+        reverse=True,
+    )
+    for secret in values:
+        if "%" not in safe_text and (" " not in secret or "+" not in safe_text):
             safe_text = safe_text.replace(secret, "***")
-    safe_text = re.sub(r"(key=)[^&\s]+", r"\1***", safe_text)
-    return safe_text
+            continue
+        # 匹配逐字符编码及嵌套 URL 中的密钥，只忽略百分号转义的字母大小写。
+        parts = []
+        for char in secret:
+            encoded = "".join(
+                f"%(?:25)*{byte:02X}" for byte in char.encode("utf-8", errors="surrogatepass")
+            )
+            literal = re.escape(char)
+            if char == " ":
+                literal = r"[ +]"
+                encoded += r"|%(?:25)*2B"
+            parts.append(f"(?:(?i:{encoded})|{literal})")
+        safe_text = re.sub("".join(parts), "***", safe_text)
+    return re.sub(r"(key=)[^&\s]+", r"\1***", safe_text, flags=re.IGNORECASE)
 
 
 def _make_task_cancel_check(task_id: str):
@@ -3396,17 +4000,13 @@ def _write_web_exports(prefix: str, results: list, fields: str) -> dict:
             getattr(exporter, f"export_{fmt}")(path)
             _restrict_export_file(path)
     except BaseException:
-        for filepath in output_files.values():
-            try:
-                Path(filepath).unlink(missing_ok=True)
-            except OSError:
-                pass
+        _remove_web_export_files(output_files)
         raise
     return output_files
 
 
 # 成功的轮询与浏览器探测不进 CLI。页面本身在短时间内的重复打开也合并成一行。
-_WEB_QUIET_PATHS = frozenset({"/api/progress"})
+_WEB_QUIET_PATHS = frozenset({"/api/progress", "/api/config"})
 _WEB_LOG_METHOD_WIDTH = 6
 _WEB_LOG_PATH_WIDTH = 24
 _WEB_LOG_STATUS_WIDTH = 7  # 容纳 “dropped” 这类非数字状态，来源 IP 列保持对齐
@@ -3546,49 +4146,41 @@ def _write_web_log(line: str) -> None:
 #   才在后台刷新真实值，响应带 pending_refresh，前端每 2 秒补取，刷新完成后停止。
 _ACCOUNT_INFO_TTL = 600.0
 _ACCOUNT_INFO_FAIL_TTL = 60.0
+_ACCOUNT_INFO_FIELDS = (
+    "isvip", "vip_level", "expiration", "remain_api_query", "remain_api_data",
+    "relay", "today_remaining", "first_used", "fofa_server", "fofa_point",
+    "remain_free_point", "source", "dailyRemaining", "username", "nickname", "avatar",
+)
 _account_info_lock = threading.Lock()
-_account_info_state: dict = {
-    "data": None,       # 最近一次成功的 get_usage 载荷（含 server_ok=True）
-    "fetched_at": 0.0,  # 最近一次尝试（无论成败）的时间；0 表示从未尝试
-    "ok": False,
-    "error": "",
-    "quota_mark": 0,    # 拉取该缓存时 _local_quota_used 的值
-    "query_mark": 0,    # 拉取该缓存时 _local_query_count 的值
-    "client": None,     # 拉取时的 (base_url, key)，换账号即失效
-    "request_id": 0,    # 只允许最后启动的拉取写入缓存
-    "request_client": None,
-}
-_account_info_inflight = False
-_local_quota_used = 0  # 进程内计数；缓存存在时只累计该账号的返回条数
-_local_query_count = 0  # 成功查询次数，与返回条数分开（探测和空结果也各计一次）
+
+
+@dataclass
+class _AccountInfo:
+    data: Optional[dict] = None
+    fetched_at: float = 0.0
+    error: str = ""
+    inflight: bool = False
+    rows: int = 0
+    queries: int = 0
+    quota_mark: int = 0
+    query_mark: int = 0
+
+
+_account_info_states: dict[str, _AccountInfo] = defaultdict(_AccountInfo)
 
 
 def _note_quota_used(rows: int, client: FofaClient) -> None:
-    global _local_quota_used, _local_query_count
+    scope = _preview_cache_scope(client.base_url, client.key)
     with _account_info_lock:
-        # 热切换后旧任务仍可能返回，不计入新账号的余额估算。
-        cached_client = _account_info_state["client"]
-        if cached_client is not None and cached_client != _account_client_signature(client):
-            return
-        _local_quota_used += max(int(rows), 0)
-        _local_query_count += 1
+        state = _account_info_states[scope]
+        state.rows += max(int(rows), 0)
+        state.queries += 1
 
 
 def _reset_account_info_state() -> None:
     """清空账户信息缓存与本地计次。测试隔离用。"""
-    global _account_info_inflight, _local_quota_used, _local_query_count
     with _account_info_lock:
-        _account_info_state.update(
-            data=None, fetched_at=0.0, ok=False, error="", quota_mark=0, query_mark=0, client=None,
-            request_id=_account_info_state["request_id"] + 1, request_client=None,
-        )
-        _local_quota_used = 0
-        _local_query_count = 0
-        _account_info_inflight = False
-
-
-def _account_client_signature(client: FofaClient) -> tuple:
-    return (getattr(client, "base_url", ""), getattr(client, "key", ""))
+        _account_info_states.clear()
 
 
 def _web_idle_for_account_refresh() -> bool:
@@ -3597,90 +4189,51 @@ def _web_idle_for_account_refresh() -> bool:
         return not _has_running_export_task()
 
 
-def _fetch_account_info(client: FofaClient, request_id: Optional[int] = None) -> dict:
-    """真实调用一次账户接口并写入缓存，返回可直接下发的载荷。"""
+def _fetch_account_info(client: FofaClient, state: _AccountInfo) -> dict:
+    """刷新已标记为 inflight 的账号，保留该账号最近一次成功的数据。"""
     now = time.time()
-    signature = _account_client_signature(client)
-    if request_id is None:
-        with _account_info_lock:
-            _account_info_state["request_id"] += 1
-            request_id = _account_info_state["request_id"]
-            _account_info_state["request_client"] = signature
+    payload = None
+    error = ""
     try:
         info = client.get_usage()
+        payload = {"server_ok": True}
+        for name in _ACCOUNT_INFO_FIELDS:
+            if name not in info:
+                continue
+            value = info[name]
+            if isinstance(value, str):
+                value = _redact_sensitive(value, client.key)
+            if value is None or isinstance(value, (str, int, float)):
+                payload[name] = value
+        return payload
     except FofaAPIError as e:
+        error = _redact_sensitive(str(e), client.key) or "账户信息获取失败"
+        return {"server_ok": False, "error": error}
+    finally:
         with _account_info_lock:
-            if _account_info_state["request_id"] == request_id:
-                if _account_info_state["client"] != signature:
-                    _account_info_state["data"] = None
-                _account_info_state.update(
-                    fetched_at=now, ok=False, error=str(e), client=signature
-                )
-        return {"server_ok": False, "error": str(e)}
-    payload = dict(info)
-    payload["server_ok"] = True
-    with _account_info_lock:
-        if _account_info_state["request_id"] == request_id:
-            _account_info_state.update(
-                data=payload,
-                fetched_at=now,
-                ok=True,
-                error="",
-                quota_mark=_local_quota_used,
-                query_mark=_local_query_count,
-                client=signature,
-            )
-    return payload
+            state.fetched_at = now
+            state.error = error
+            state.inflight = False
+            if payload is not None:
+                state.data = payload
+                state.quota_mark = state.rows
+                state.query_mark = state.queries
 
 
-def _start_account_info_refresh(client: FofaClient) -> bool:
-    """后台刷新账户信息；已有刷新在跑时返回 False。"""
-    global _account_info_inflight
-    with _account_info_lock:
-        if (
-            _account_info_inflight
-            or _account_info_state["request_client"] != _account_client_signature(client)
-        ):
-            return False
-        _account_info_inflight = True
-        # 在线程启动前占用编号，避免旧账号的线程晚启动后变成最新请求。
-        _account_info_state["request_id"] += 1
-        request_id = _account_info_state["request_id"]
-
-    def worker():
-        global _account_info_inflight
-        try:
-            _fetch_account_info(client, request_id)
-        finally:
-            with _account_info_lock:
-                _account_info_inflight = False
-
-    threading.Thread(
-        target=worker, daemon=True, name="account-info-refresh"
-    ).start()
-    return True
-
-
-def _account_cached_payload(now: float, st: Optional[dict] = None) -> Optional[dict]:
-    """中转总余额按返回条数、今日余额按成功查询次数估算，官方配额沿用接口值。
-
-    传入 st 快照时按快照计算：调用方先定好本次要回什么，再启动后台
-    刷新，避免刷新线程抢先写回新值、漏进当次响应。
-    """
-    with _account_info_lock:
-        state = dict(st) if st is not None else dict(_account_info_state)
-        used_total = _local_quota_used
-        query_total = _local_query_count
-    if state["data"] is None:
-        return None
-    info = dict(state["data"])
-    used = max(used_total - state["quota_mark"], 0)
-    queries_used = max(query_total - state["query_mark"], 0)
+def _account_cached_payload(now: float, state: _AccountInfo) -> dict:
+    """调用方持锁时取快照；中转总余额按行数、今日余额按成功次数估算。"""
+    if state.data is None:
+        if state.fetched_at:
+            return {"server_ok": False, "error": state.error or "账户信息获取失败"}
+        return {"server_ok": None}
+    info = dict(state.data)
+    used = max(state.rows - state.quota_mark, 0)
+    queries_used = max(state.queries - state.query_mark, 0)
     try:
         remain_value = int(str(info.get("remain_api_query")))
     except (TypeError, ValueError):
         remain_value = None  # "N/A" 等非数值不动，只报 local_used
-    if info.get("relay") and remain_value is not None and used > 0:
+    if info.get("relay") and remain_value is not None and remain_value >= 0 and used > 0:
         info["remain_api_query"] = max(remain_value - used, 0)
     if info.get("relay") and queries_used > 0:
         try:
@@ -3692,13 +4245,13 @@ def _account_cached_payload(now: float, st: Optional[dict] = None) -> Optional[d
                 info["today_remaining"] = max(today_remaining - queries_used, 0)
     if used > 0:
         info["local_used"] = used
-    info["info_age_seconds"] = max(int(now - state["fetched_at"]), 0)
+    info["info_age_seconds"] = max(int(now - state.fetched_at), 0)
     return info
 
 
 # ============ Web 访问鉴权 ============
 
-# 由 config.json 的 web_auth（enabled/secret）控制。令牌为
+# 由配置文件的 web_auth（enabled/secret）控制。令牌为
 # "{签发秒级时间戳}.{HMAC-SHA256(secret, 时间戳)}"，无服务端会话存储；
 # 修改 web_auth.secret 立即吊销全部已发令牌（随配置热更新生效）。
 WEB_AUTH_COOKIE_NAME = "fofatoto_auth"
@@ -3826,6 +4379,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
     """FOFA Web UI 请求处理器"""
 
     config_manager: ConfigManager
+    _request_config: Optional[_ConfigSnapshot] = None
 
     # 路由表按方法名派发（getattr 到实例），实例级替换/mock 可直接生效；
     # 鉴权豁免的 POST 集中在一处：登录/登出本身是鉴权流程的一部分。
@@ -3909,28 +4463,38 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
 
-    def _config_status(self) -> dict:
-        return self.config_manager.public_status()
+    def _request_web_secret(self) -> str:
+        config = self._request_config or getattr(self, "config_manager", None)
+        secret = getattr(config, "web_auth_secret", "")
+        return secret if isinstance(secret, str) else ""
 
-    def _safe_error(self, error) -> str:
-        return _redact_sensitive(str(error), self.config_manager.key)
+    def _safe_error(self, error, client: Optional[FofaClient] = None) -> str:
+        return _redact_sensitive(error, client.key if client else "", self._request_web_secret())
 
-    def _send_error(self, error, status: int = 200, data: Optional[dict] = None):
-        payload = {"success": False, "error": self._safe_error(error)}
+    def _send_error(
+        self, error, status: int = 200, data: Optional[dict] = None, *,
+        client: Optional[FofaClient] = None,
+    ):
+        payload = {"success": False, "error": self._safe_error(error, client)}
         if data:
             payload["data"] = data
         self._send_json(payload, status)
 
-    def _current_client(self) -> Optional[FofaClient]:
-        return self.config_manager.get_client()
+    def _requested_account_status(self, parsed) -> tuple[Optional[_ConfiguredAccount], dict]:
+        parsed = parsed or urlparse(getattr(self, "path", ""))
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        config = self._request_config or self.config_manager
+        return config.account_status(
+            params.get("account", [None])[0],
+            account_id=params.get("account_id", [None])[0],
+        )
 
-    def _require_client(self) -> Optional[FofaClient]:
-        client = self._current_client()
-        if client:
-            return client
-        data = self._config_status()
-        data["configured"] = False
-        self._send_error("未配置有效的 FOFA API Key", data=data)
+    def _require_client(self, parsed) -> Optional[FofaClient]:
+        account, data = self._requested_account_status(parsed)
+        if account:
+            return account.make_client(data["account_id"])
+        error = "所选账号不可用，请重新选择" if data["account_missing"] else "未配置有效的 FOFA API Key"
+        self._send_error(error, data=data)
         return None
 
     def _send_html(self, html: str, status: int = 200):
@@ -3975,11 +4539,6 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             raise FofaAPIError("Invalid request body: expected a JSON object")
         return data
 
-    def _web_auth_enforced(self) -> bool:
-        """当前是否要求访问鉴权（每次调用重读配置，随 config.json 热更新）。"""
-        self.config_manager.load()
-        return self.config_manager.web_auth_enabled
-
     def _request_auth_token(self) -> str:
         """从 Cookie 头提取访问令牌；缺失或畸形返回空串。"""
         try:
@@ -3990,21 +4549,23 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         except (http.cookies.CookieError, AttributeError):
             return ""
 
-    def _request_authed(self) -> bool:
-        return verify_web_auth_token(
-            self._request_auth_token(), self.config_manager.web_auth_secret
-        )
-
     def _web_auth_check(self, path: str) -> bool:
-        """访问鉴权门卫：需要拦截时已写好响应并返回 True，放行返回 False。
-
-        开启且未认证时，GET / 返回登录页，其余路径一律 401 JSON。
-        enabled 为 true 但 secret 为空时同样拒绝（失败封闭），
-        登录页会引导先在 config.json 配置密钥。
-        """
-        if not self._web_auth_enforced():
-            return False
-        if self._request_authed():
+        """读取不到可靠的鉴权设置时拒绝访问。"""
+        config = self._request_config or self.config_manager
+        enabled, secret, auth_error = config.web_auth_settings()
+        if auth_error:
+            if path == "/":
+                self._send_html(
+                    '<!DOCTYPE html><html lang="zh-CN"><meta charset="UTF-8">'
+                    '<title>FOFATOTO · 配置错误</title><h1>无法读取配置</h1>'
+                    f"<p>{html.escape(auth_error)}</p>"
+                    "<p>请修复并保存配置文件，再刷新页面。</p></html>",
+                    503,
+                )
+            else:
+                self._send_json({"success": False, "error": auth_error}, 503)
+            return True
+        if not enabled or verify_web_auth_token(self._request_auth_token(), secret):
             return False
         if path == "/":
             self._send_html(WEB_LOGIN_HTML)
@@ -4017,23 +4578,26 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_login(self, parsed=None):
         """POST /api/auth/login：验证访问密钥并签发鉴权 Cookie。"""
-        cm = self.config_manager
-        cm.load()
+        cm = self._request_config or self.config_manager
+        enabled, secret, startup_error = cm.web_auth_settings()
+        if startup_error:
+            self._send_error(startup_error, 503)
+            return
         try:
             body = self._read_body()
         except FofaAPIError as e:
             self._send_error(e, 401)
             return
-        submitted = body.get("secret", "")
+        submitted = body.get("secret", "") if isinstance(body, dict) else ""
         submitted = submitted if isinstance(submitted, str) else ""
-        if not cm.web_auth_enabled:
-            self._send_error("config.json 未开启 web_auth 访问鉴权", 401)
+        if not enabled:
+            self._send_error("当前配置未开启 web_auth 访问鉴权", 401)
             return
-        if not cm.web_auth_secret:
+        if not secret:
             self._send_error(
-                "未配置访问密钥：请编辑 config.json 设置 web_auth.secret 后刷新重试",
+                f"未配置访问密钥：请在 {cm.config_file}（{cm.config_format}）设置 web_auth.secret 后刷新重试",
                 401,
-                data={"config_path": str(cm.config_file)},
+                data={"config_path": str(cm.config_file), "config_format": cm.config_format},
             )
             return
         now = time.time()
@@ -4050,7 +4614,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             )
             return
         if not secrets.compare_digest(
-            submitted.encode("utf-8"), cm.web_auth_secret.encode("utf-8")
+            submitted.encode("utf-8"), secret.encode("utf-8")
         ):
             # 上面的冷却检查已经放开锁。并行失败会同时看到空窗口，必须在记账的
             # 同一临界区里再次裁决：超额的不 sleep，避免占满线程。
@@ -4073,7 +4637,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             extra_headers=[
                 (
                     "Set-Cookie",
-                    f"{WEB_AUTH_COOKIE_NAME}={generate_web_auth_token(cm.web_auth_secret)}; "
+                    f"{WEB_AUTH_COOKIE_NAME}={generate_web_auth_token(secret)}; "
                     f"Path=/; Max-Age={WEB_AUTH_TOKEN_TTL}; HttpOnly; SameSite=Strict",
                 )
             ],
@@ -4094,91 +4658,87 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
     def _handle_index(self, parsed=None):
         self._send_html(render_web_html())
 
-    def do_GET(self):
+    def _dispatch_request(self, routes, auth_exempt=()):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        name = routes.get(path)
+        force = name == "_handle_config" and parse_qs(parsed.query).get("reload") == ["1"]
+        self._request_config = self.config_manager.snapshot()
+        try:
+            if path not in auth_exempt and self._web_auth_check(path):
+                return
+            if force:
+                self._request_config = self.config_manager.snapshot(force=True)
+                if self._web_auth_check(path):
+                    return
+            if name is None:
+                self._send_json({"success": False, "error": "Not found"}, 404)
+                return
+            getattr(self, name)(parsed)
+        finally:
+            self._request_config = None
 
-        if self._web_auth_check(path):
-            return
-
-        name = self._GET_ROUTES.get(path)
-        if name is None:
-            self._send_json({"success": False, "error": "Not found"}, 404)
-            return
-        getattr(self, name)(parsed)
+    def do_GET(self):
+        self._dispatch_request(self._GET_ROUTES)
 
     def do_POST(self):
-        parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
-
-        if path not in self._AUTH_EXEMPT_POST and self._web_auth_check(path):
-            return
-
-        name = self._POST_ROUTES.get(path)
-        if name is None:
-            self._send_json({"success": False, "error": "Not found"}, 404)
-            return
-        getattr(self, name)(parsed)
+        self._dispatch_request(self._POST_ROUTES, self._AUTH_EXEMPT_POST)
 
     def _handle_update(self, parsed=None):
         self._send_json({"success": True, "data": snapshot_update()})
 
     def _handle_config(self, parsed=None):
+        _, data = self._requested_account_status(parsed)
         self._send_json(
-            {"success": True, "data": self._config_status()},
+            {"success": True, "data": data},
             extra_headers=[("Cache-Control", "no-store")],
         )
 
     def _handle_info(self, parsed=None):
-        client = self._current_client()
-        if not client:
-            data = self._config_status()
+        account, data = self._requested_account_status(parsed)
+        if account is None:
             data["server_ok"] = False
-            self._send_json({"success": True, "data": data})
-            return
-
-        self._send_json({"success": True, "data": self._account_info_payload(client)})
+        else:
+            data.update(self._account_info_payload(account.make_client()))
+        self._send_json(
+            {"success": True, "data": data},
+            extra_headers=[("Cache-Control", "no-store")],
+        )
 
     def _account_info_payload(self, client: FofaClient) -> dict:
-        """带缓存与本地计次的 /api/info 数据（见「账户信息缓存」一节）。"""
+        """按凭据分别缓存；同一账号只允许一个余额请求在途。"""
         now = time.time()
+        scope = _preview_cache_scope(client.base_url, client.key)
+        idle = _web_idle_for_account_refresh()
         with _account_info_lock:
-            st = dict(_account_info_state)
-            inflight = _account_info_inflight
-
-        # 进程首次 / 换账号（url、key 变了）：同步取一次，页面加载即有数据
-        if st["fetched_at"] == 0.0 or st["client"] != _account_client_signature(client):
-            payload = _fetch_account_info(client)
-            if not payload.get("server_ok"):
-                payload["error"] = self._safe_error(payload.get("error", ""))
-            payload.update(self._config_status())
-            return payload
-
-        due = (now - st["fetched_at"]) >= (
-            _ACCOUNT_INFO_TTL if st["ok"] else _ACCOUNT_INFO_FAIL_TTL
-        )
-        # 先按进入时的快照算好本次响应，再启动后台刷新，
-        # 避免刷新线程抢先写回新值漏进当次响应
-        payload = None
-        if st["data"] is not None:
-            payload = _account_cached_payload(now, st)
-        started = False
-        if due and not inflight and _web_idle_for_account_refresh():
-            started = _start_account_info_refresh(client)
-
-        if payload is None:
-            # 首次尝试失败后的退避期：如实报失败，等退避结束再试
-            payload = {
-                "server_ok": False,
-                "error": self._safe_error(st["error"] or "账户信息获取失败"),
-            }
-        payload["pending_refresh"] = bool(inflight or started)
-        payload.update(self._config_status())
+            state = _account_info_states[scope]
+            first = state.fetched_at == 0.0
+            ttl = _ACCOUNT_INFO_FAIL_TTL if state.error else _ACCOUNT_INFO_TTL
+            refresh = not state.inflight and (first or (idle and now - state.fetched_at >= ttl))
+            if refresh:
+                state.inflight = True
+            payload = _account_cached_payload(now, state)
+            payload["pending_refresh"] = state.inflight
+        if refresh and first:
+            return _fetch_account_info(client, state)
+        if refresh:
+            try:
+                threading.Thread(
+                    target=_fetch_account_info,
+                    args=(client, state),
+                    daemon=True,
+                    name="account-info-refresh",
+                ).start()
+            except RuntimeError:
+                with _account_info_lock:
+                    state.inflight = False
+                payload["pending_refresh"] = False
         return payload
 
     def _handle_search(self, parsed=None):
+        client = None
         try:
-            client = self._require_client()
+            client = self._require_client(parsed)
             if not client:
                 return
             body = self._read_body()
@@ -4214,14 +4774,14 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                         "unique_ips": stats.unique_ips,
                         "columns": columns,
                         "results": results,
+                        "account_name": client.account_name,
+                        "account_id": client.account_id,
                         "cache_scope": _preview_cache_scope(client.base_url, client.key),
                     },
                 }
             )
-        except FofaAPIError as e:
-            self._send_error(e)
         except Exception as e:
-            self._send_error(e)
+            self._send_error(e, client=client)
 
     def _handle_icon(self, parsed=None):
         try:
@@ -4249,8 +4809,10 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             self._send_error(e)
 
     def _handle_export(self, parsed=None):
+        client = None
         try:
-            if not self._require_client():
+            client = self._require_client(parsed)
+            if not client:
                 return
             body = self._read_body()
             query = body.get("query", "")
@@ -4274,7 +4836,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             full = bool(body.get("full", False))
 
             task_id = uuid.uuid4().hex[:12]
-            task = ExportTask(task_id=task_id, kind="export")
+            task = ExportTask(task_id=task_id, kind="export", account_name=client.account_name)
 
             _cleanup_export_tasks()
             # 检查与注册在同一临界区，防止两个并发请求同时通过检查
@@ -4289,24 +4851,15 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             _start_export_thread(
                 task_id,
                 self._run_export_task,
-                (task_id, query, fields, fill_percent, max_size, full),
+                (task_id, client, query, fields, fill_percent, max_size, full, self._request_web_secret()),
             )
 
             self._send_json({"success": True, "task_id": task_id})
         except Exception as e:
-            self._send_error(e)
+            self._send_error(e, client=client)
 
-    def _run_export_task(self, task_id, query, fields, fill_percent, max_size, full):
+    def _run_export_task(self, task_id, client, query, fields, fill_percent, max_size, full, web_secret=""):
         try:
-            # client 获取也在 try 内：配置热重载期间若 config 异常导致
-            # get_client() 抛错，任务会被标记为 error，而不是让线程带着
-            # running 状态死亡（后者会永久卡住服务端并发守卫）
-            client = self._current_client()
-            if not client:
-                _finish_export_task(
-                    task_id, "error", error="未配置有效的 FOFA API Key"
-                )
-                return
             stats = client.search_all_efficient(
                 query,
                 max_size=max_size,
@@ -4349,7 +4902,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         except KeyboardInterrupt:
             _finish_export_task(task_id, "error", error="已取消")
         except Exception as e:
-            _finish_export_task(task_id, "error", error=self._safe_error(e))
+            _finish_export_task(task_id, "error", error=_redact_sensitive(e, client.key, web_secret))
 
     def _handle_progress(self, parsed):
         params = parse_qs(parsed.query)
@@ -4372,6 +4925,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                 "data": {
                     "status": task.status,
                     "kind": task.kind,
+                    "account_name": task.account_name,
                     "progress": task.progress,
                     "message": task.message,
                     "fetched": task.fetched,
@@ -4418,8 +4972,10 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         self._send_file(path, path.name)
 
     def _handle_batch(self, parsed=None):
+        client = None
         try:
-            if not self._require_client():
+            client = self._require_client(parsed)
+            if not client:
                 return
             body = self._read_body()
             base_query = body.get("base_query", "")
@@ -4451,6 +5007,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                 kind="batch",
                 total_targets=len(queries),
                 target_count=len(queries),
+                account_name=client.account_name,
             )
 
             _cleanup_export_tasks()
@@ -4466,23 +5023,15 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             _start_export_thread(
                 task_id,
                 self._run_batch_task,
-                (task_id, queries, fields, fill_percent, max_size),
+                (task_id, client, queries, fields, fill_percent, max_size, self._request_web_secret()),
             )
 
             self._send_json({"success": True, "task_id": task_id})
         except Exception as e:
-            self._send_error(e)
+            self._send_error(e, client=client)
 
-    def _run_batch_task(self, task_id, queries, fields, fill_percent, max_size=0):
+    def _run_batch_task(self, task_id, client, queries, fields, fill_percent, max_size=0, web_secret=""):
         try:
-            # 同 _run_export_task：client 获取在 try 内，异常时标记任务
-            # error，避免留下卡住并发守卫的 running 幽灵任务
-            client = self._current_client()
-            if not client:
-                _finish_export_task(
-                    task_id, "error", error="未配置有效的 FOFA API Key"
-                )
-                return
             all_results = []
             total_queries = len(queries)
             failed_count = 0
@@ -4590,7 +5139,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         except KeyboardInterrupt:
             _finish_export_task(task_id, "error", error="已取消")
         except Exception as e:
-            _finish_export_task(task_id, "error", error=self._safe_error(e))
+            _finish_export_task(task_id, "error", error=_redact_sensitive(e, client.key, web_secret))
 
     def _handle_cancel(self, parsed=None):
         parsed = parsed or urlparse(self.path)
@@ -4727,25 +5276,25 @@ class FofaWebServer:
         if is_wildcard:
             for ip in _lan_ips():
                 print(f"[*] 局域网访问: {CYAN}http://{ip}:{self.port}{RESET}")
-        self.config_manager.load()
-        auth_active = (
-            self.config_manager.web_auth_enabled and self.config_manager.web_auth_secret
-        )
-        if self.config_manager.web_auth_enabled:
+        enabled, secret, startup_error = self.config_manager.web_auth_settings()
+        auth_active = enabled and bool(secret)
+        if startup_error:
+            print(f"{YELLOW}[!] 请修复配置文件后再访问 Web UI{RESET}")
+        elif enabled:
             if auth_active:
                 print(
-                    f"{GREEN}[*] Web 访问鉴权已开启（密钥: config.json 的 web_auth.secret）{RESET}"
+                    f"{GREEN}[*] Web 访问鉴权已开启（配置项 web_auth.secret）{RESET}"
                 )
             else:
                 print(
                     f"{YELLOW}[!] web_auth 已开启但未设置密钥（web_auth.secret 为空），"
                     f"任何访问密钥都无法登录，请先补充配置{RESET}"
                 )
-        if self.host not in ("127.0.0.1", "localhost", "::1") and not auth_active:
+        if self.host not in ("127.0.0.1", "localhost", "::1") and not enabled and not startup_error:
             print(
                 f"{YELLOW}[!] 监听地址为非回环地址且访问鉴权未生效，"
                 f"局域网内任何人可访问并使用你的 FOFA 配额；"
-                f"建议在 config.json 开启 web_auth 访问鉴权{RESET}"
+                f"建议在配置文件中开启 web_auth 访问鉴权{RESET}"
             )
         print(f"[*] 按 {RED}Ctrl+C{RESET} 停止服务器\n")
 
@@ -4790,17 +5339,20 @@ def main():
     web_mode = args.web or (not args.query and not args.batch_file and not args.check and not args.icon)
 
     config_manager = ConfigManager(args.config)
-    config_file_ready = config_manager.ensure_exists()
+    config_manager.ensure_exists()
 
     print(BANNER)
+    print(f"[*] 配置文件（{config_manager.config_format}）: {config_manager.config_file}")
     if not web_mode:
         announce_update(blocking=True)
 
     config_manager.load()
+    for issue in config_manager.config_issues:
+        if issue != config_manager._config_read_error:  # 读取错误已由 load() 报出
+            print(f"[!] 配置提示：{issue}", file=sys.stderr)
 
     if web_mode:
-        if not config_manager.is_valid():
-            print(f"[*] 配置文件: {config_manager.config_file}")
+        if not config_manager.is_valid() and not config_manager._config_read_error:
             print("[*] Web UI 将显示 API Key 配置引导")
         try:
             server = FofaWebServer(
@@ -4815,22 +5367,14 @@ def main():
         server.start()
         return
 
-    client = None
-    if not config_manager.is_valid():
+    client = config_manager.get_client()
+    if not client:
         print("[!] 未找到有效的 FOFA API 凭证", file=sys.stderr)
-        print(f"[*] 配置文件: {config_manager.config_file}", file=sys.stderr)
-    else:
-        client = config_manager.get_client()
-
-    if not config_file_ready or not client:
-        if args.check:
-            print("[!] 配置无效，请检查 config.json", file=sys.stderr)
-            print(f"[*] 配置文件: {config_manager.config_file}")
-            sys.exit(1)
-        print("\n请填入配置后重试:", file=sys.stderr)
-        print(json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=4), file=sys.stderr)
+        print(f"[*] 请编辑 {config_manager.config_file}（{config_manager.config_format}）后重试。", file=sys.stderr)
+        print(config_manager.config_template, end="", file=sys.stderr)
         sys.exit(1)
 
+    print(f"[*] FOFA 账号: {client.account_name}")
     print_account_status(client)
 
     if args.check:
@@ -4927,9 +5471,9 @@ def run_batch_search(
             print(f"    {GREEN}+{RESET} 获取 {len(stats.results)} 条结果")
 
         except FofaAPIError as e:
-            print(f"    {RED}!{RESET} API 错误: {e}")
+            print(f"    {RED}!{RESET} API 错误: {_redact_sensitive(e, client.key)}")
         except Exception as e:
-            print(f"    {RED}!{RESET} 错误: {e}")
+            print(f"    {RED}!{RESET} 错误: {_redact_sensitive(e, client.key)}")
 
         if idx < total_queries:
             time.sleep(2)

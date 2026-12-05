@@ -2,6 +2,11 @@
 *.txt
 *.json
 !config.example.json
+config.toml
+accounts.toml
+config.json.bak*
+config.toml.bak*
+accounts.toml.bak*
 fofa_results*
 fofatoto
 dist/
