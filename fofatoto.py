@@ -39,13 +39,20 @@ from html.parser import HTMLParser
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Mapping, Optional
-from urllib.parse import parse_qs, quote, unquote_to_bytes, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote_to_bytes, urlencode, urljoin, urlparse
 
 # ============ Banner ============
 
 APP_VERSION = "1.10.0"
 GITHUB_URL = "https://github.com/keyblues/fofatoto"
 _API_KEY_PLACEHOLDER = "your-fofa-key-here"
+HUNTER_BASE_URL = "https://hunter.qianxin.com"
+_HUNTER_KEY_PLACEHOLDER = "your-hunter-key-here"
+_HUNTER_POINT_LABELS = {
+    "rest_equity_point": "剩余权益积分",
+    "rest_free_point": "今日剩余免费积分",
+    "day_free_point": "每日免费积分上限",
+}
 DEFAULT_CONFIG_TOML = f"""# 可选。填写某个账号的 name，省略时使用第一个可用账号。
 # default_account = "个人账号"
 
@@ -55,6 +62,12 @@ DEFAULT_CONFIG_TOML = f"""# 可选。填写某个账号的 name，省略时使�
 # 使用中转服务时填写完整的 HTTP 或 HTTPS 地址。
 url = "https://fofa.info"
 key = "{_API_KEY_PLACEHOLDER}"
+
+# 可选。添加后可在 Web 账号弹窗选择 Hunter。
+# [[accounts]]
+# name = "Hunter"
+# provider = "hunter"
+# key = "{_HUNTER_KEY_PLACEHOLDER}"
 
 # Web 登录默认关闭。开启时将 enabled 设为 true，并填写自己的访问密钥。
 [web_auth]
@@ -143,6 +156,19 @@ WEB_FIELD_CATEGORIES: list[dict] = [
     {"name": "系统", "fields": ["os", "product_category"]},
 ]
 
+# Hunter 个人和企业语法查询接口共用的返回字段。
+HUNTER_FIELD_CATEGORIES = [
+    {"name": "核心", "fields": ["url", "ip", "port", "domain", "protocol", "base_protocol", "is_web"]},
+    {"name": "服务", "fields": ["web_title", "status_code", "header_server", "header", "banner", "component", "os"]},
+    {"name": "网络", "fields": ["ip_tag", "asset_tag", "is_risk_protocol", "isp", "as_org"]},
+    {"name": "归属", "fields": ["country", "province", "city", "company", "number", "icp_exception"]},
+    {"name": "证书", "fields": ["cert_sha256", "ssl_certificate"]},
+    {"name": "时间", "fields": ["updated_at"]},
+]
+HUNTER_FIELD_NAMES = frozenset(name for category in HUNTER_FIELD_CATEGORIES for name in category["fields"])
+HUNTER_DEFAULT_FIELD_LIST = ["url", "ip", "port", "protocol", "domain", "web_title", "status_code", "updated_at"]
+HUNTER_PREVIEW_MAX_SIZE = 100
+
 WEB_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -163,7 +189,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 .update-badge:hover{color:#fff;border-color:#fbd38d}
 .header .account{display:flex;gap:12px;align-items:center;justify-content:flex-end;flex-wrap:wrap;font-size:12px;color:#a0aec0;min-width:0;text-align:right}
 .header .account strong{color:#e2e8f0}
-.account-picker{position:relative;min-width:0}
+.account-picker{min-width:0}
 .account-picker summary{display:flex;align-items:center;gap:7px;cursor:pointer;list-style:none}
 .account-picker summary::-webkit-details-marker{display:none}
 .account-picker summary:hover .account-name,.account-picker summary:focus-visible .account-name{color:#fff;text-decoration:underline;text-underline-offset:3px}
@@ -172,36 +198,72 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 .account-name{max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:#e2e8f0}
 .account-chevron{width:6px;height:6px;margin:-3px 2px 0 0;border:solid currentColor;border-width:0 1px 1px 0;transform:rotate(45deg);flex-shrink:0}
 .account-picker[open] .account-chevron{transform:rotate(225deg);margin-top:3px}
-.account-popup{position:absolute;top:calc(100% + 8px);right:0;z-index:100;width:320px;max-width:calc(100vw - 28px);max-height:min(420px,75dvh);overflow:auto;text-align:left;color:var(--text);background:var(--card-bg);border:1px solid var(--border);border-radius:4px;box-shadow:0 8px 24px rgba(15,36,64,.18);padding:8px}
-.account-options{display:grid;gap:3px}
-.account-option{display:flex;justify-content:space-between;gap:8px;padding:7px 9px;width:100%;text-align:left;font:inherit;color:var(--text);background:none;border:0;border-radius:3px;cursor:pointer;overflow-wrap:anywhere}
-.account-option:hover,.account-option:focus-visible{background:#f1f5f9}
-.account-option[aria-current=true]{font-weight:600;color:var(--accent);background:#eff6ff}
-.account-option[aria-current=true]::after{content:"✓";flex-shrink:0}
-.account-detail{border-top:1px solid var(--border);margin-top:6px;padding:8px 9px;line-height:1.6;overflow-wrap:anywhere}
-.header .account-detail strong{color:var(--text)}
-.account-detail #accountDetailError{color:var(--danger)}
-.account-popup .mini-btn{margin:4px 0 0}
+.account-popup{position:fixed;top:calc(var(--header-height,52px) + 8px);left:14px;z-index:100;width:312px;max-width:calc(100vw - 28px);text-align:left;color:var(--text);background:var(--card-bg);border:1px solid var(--border);border-radius:4px;box-shadow:0 8px 24px rgba(15,36,64,.18)}
+.account-sections{display:grid;grid-template-columns:minmax(0,1fr)}
+.account-popup[data-layout="columns"]{width:552px}
+.account-popup[data-layout="columns"] .account-sections{grid-template-columns:repeat(2,minmax(0,1fr))}
+.account-popup[data-layout="columns"] .account-section+.account-section{border-left:1px solid var(--border)}
+.account-section{min-width:0;padding:10px 12px}
+.account-section-title{font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:6px}
+.account-service-tabs{display:none;background:var(--card-bg);border-bottom:2px solid var(--border);border-radius:4px 4px 0 0}
+.account-popup[data-layout="tabs"] .account-service-tabs{display:flex}
+.account-popup[data-layout="tabs"] .account-section-title,.account-popup[data-layout="tabs"][data-provider="fofa"] #hunterAccounts,.account-popup[data-layout="tabs"][data-provider="hunter"] #fofaAccounts{display:none}
+.account-service-tab{flex:1 1 0;min-width:0;padding:7px 8px;font-size:12px;text-align:center}
+.select-field{position:relative;min-width:0}
+.select-field::after{content:"";position:absolute;z-index:1;top:50%;right:10px;width:6px;height:6px;border:solid var(--text-secondary);border-width:0 1px 1px 0;transform:translateY(-70%) rotate(45deg);pointer-events:none}
+.select-field:hover::after,.select-field:focus-within::after{border-color:var(--accent)}
+.select-field select{appearance:none;display:block;width:100%;min-width:0;padding:4px 26px 4px 8px;font:inherit;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.select-field select:focus-visible{border-color:var(--accent);outline:2px solid var(--accent-border);outline-offset:1px}
+@supports (appearance:base-select){
+.select-field select,.select-field select::picker(select){appearance:base-select}
+.select-field select>button{display:block;width:100%;min-width:0;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left}
+.select-field selectedcontent{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.select-field select::picker-icon{display:none}
+.select-field:has(select:open)::after{transform:translateY(-30%) rotate(225deg)}
+.select-field select::picker(select){width:anchor-size(width);min-width:0;max-width:calc(100vw - 28px);margin-top:4px;padding:3px;color:var(--text);background:var(--card-bg);border:1px solid var(--border);border-radius:2px;box-shadow:0 4px 12px rgba(0,0,0,0.08)}
+.select-field option:not([hidden]){min-width:0;gap:6px;padding:4px 7px;border-radius:2px;white-space:normal;overflow-wrap:anywhere;cursor:pointer}
+.select-field option:hover,.select-field option:focus-visible{background:var(--table-header)}
+.select-field option:checked{background:#eff6ff;color:var(--accent);font-weight:600}
+.select-field option::checkmark{order:1;margin-left:auto;color:var(--accent)}
+}
+.account-detail{border-top:1px solid var(--border);margin-top:8px;padding-top:8px;line-height:1.5}
+.account-facts{display:grid;gap:4px 10px}
+.account-facts[hidden]{display:none}
+.account-fact{display:grid;grid-template-columns:78px minmax(0,1fr);align-items:baseline;gap:8px;min-width:0}
+.account-fact dt,.account-fact dd,.account-detail-error{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.account-fact dt,.account-detail-message{color:var(--text-secondary)}
+.account-fact dd{font-variant-numeric:tabular-nums}
+.account-detail-error{color:var(--danger);margin-top:4px}
+.account-popup-actions{display:flex;justify-content:flex-end;gap:8px;padding:6px 12px;border-top:1px solid var(--border)}
+.account-popup-actions .mini-btn{flex:0 1 auto;margin:0}
+.account-popup[data-compact="true"] .account-section{padding:7px 10px}
+.account-popup[data-compact="true"] .account-detail{border:0;margin:0;padding:0}
+.account-popup[data-compact="true"][data-view="accounts"] .account-detail,.account-popup[data-compact="true"][data-view="details"] .select-field{display:none}
+.account-popup[data-compact="true"] .account-facts{grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 8px}
+.account-popup[data-compact="true"] .account-fact{display:block}
+.account-popup[data-compact="true"] .account-fact-wide{grid-column:1/-1;display:grid;grid-template-columns:74px minmax(0,1fr)}
 .account-status{display:flex;align-items:center;justify-content:inherit;flex-wrap:wrap;gap:inherit;min-width:0;line-height:1.6}
+.account-status[hidden]{display:none}
 .vip-badge{padding:2px 8px;border-radius:2px;font-size:11px;font-weight:600}
 .vip-badge.active{background:var(--success);color:#fff}
 .vip-badge.inactive{background:var(--danger);color:#fff}
 .vip-badge.relay{background:rgba(148,163,184,.2);color:#e2e8f0}
-.account-detail .vip-badge.relay{background:#f1f5f9;color:#475569}
 .container{width:100%;max-width:1400px;height:calc(100dvh - var(--header-height,52px));margin:0 auto;padding:16px 24px;overflow-y:auto;overscroll-behavior:contain}
 .mode-tabs{display:flex;overflow-x:auto;overflow-y:hidden;border-bottom:2px solid var(--border);margin-bottom:16px;background:var(--card-bg);border-radius:2px 2px 0 0;scrollbar-width:thin}
-.mode-tab{flex:0 0 auto;padding:10px 20px;font-size:13px;font-weight:600;color:var(--text-secondary);cursor:pointer;border:none;background:none;border-bottom:2px solid transparent;margin-bottom:-2px;transition:all 0.15s ease}
-.mode-tab:hover{color:var(--primary)}
-.mode-tab.active{color:var(--primary);border-bottom-color:var(--accent)}
+.mode-tab{flex:0 0 auto;padding:10px 20px;font-size:13px}
+.mode-tab,.account-service-tab{font-weight:600;color:var(--text-secondary);cursor:pointer;border:none;background:none;border-bottom:2px solid transparent;margin-bottom:-2px;transition:all 0.15s ease}
+.mode-tab:hover,.account-service-tab:hover{color:var(--primary)}
+.mode-tab.active,.account-service-tab[aria-pressed=true]{color:var(--primary);border-bottom-color:var(--accent)}
 .card{background:var(--card-bg);border:1px solid var(--border);border-left:3px solid var(--accent-border);border-radius:2px;padding:16px;margin-bottom:16px}
-.search-row{display:flex;gap:8px;align-items:flex-start}
-.search-input-wrap{position:relative;flex:1;min-width:0;min-height:calc(1.5em + 18px)}
+.search-card{--search-row-gap:8px;--search-control-height:38px;--option-control-height:26px;--option-group-gap:10px;--option-text-inset:8px;padding-block:14px}
+.search-row{display:flex;gap:var(--search-row-gap);align-items:flex-start}
+.search-input-wrap{position:relative;flex:1;min-width:0;min-height:var(--search-control-height)}
 .search-row input[type=text]{width:100%;padding:8px 12px;font-size:13px;font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;border:1px solid var(--border);border-radius:2px;background:#fafbfc;color:var(--text);outline:none;transition:all 0.15s ease}
 .search-row input[type=text]:focus{border-color:var(--accent);background:#fff}
-.search-row textarea#queryInput{display:block;width:100%;padding:8px 12px;font-size:13px;line-height:1.5;font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;border:1px solid var(--border);border-radius:2px;background:#fafbfc;color:var(--text);outline:none;transition:border-color 0.15s ease,background 0.15s ease;resize:none;overflow:hidden;white-space:nowrap;min-height:calc(1.5em + 18px);max-height:200px}
+.search-row textarea#queryInput{display:block;width:100%;padding:8px 12px;font-size:13px;line-height:1.5;font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;border:1px solid var(--border);border-radius:2px;background:#fafbfc;color:var(--text);outline:none;transition:border-color 0.15s ease,background 0.15s ease;resize:none;overflow:hidden;white-space:nowrap;min-height:var(--search-control-height);max-height:200px}
 .search-row textarea#queryInput:focus{border-color:var(--accent);background:#fff;position:absolute;left:0;right:0;top:0;z-index:50;box-shadow:0 6px 18px rgba(15,36,64,0.16);white-space:pre-wrap;max-height:calc(100dvh - 160px)}
 .search-row textarea#queryInput.drop-target{border-color:var(--accent);background:#eff6ff;outline:2px dashed rgba(49,130,206,0.45);outline-offset:-2px}
-.search-row .btn{flex-shrink:0}
+.search-row .btn{flex-shrink:0;min-height:var(--search-control-height)}
 .btn{padding:8px 20px;font-size:13px;font-weight:600;border:1px solid transparent;border-radius:2px;cursor:pointer;white-space:nowrap;transition:all 0.15s ease}
 .btn:disabled{opacity:.65;cursor:not-allowed}
 .btn-primary{background:var(--accent);color:#fff;border-color:var(--accent)}
@@ -210,9 +272,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 .btn-secondary:hover{background:#f1f5f9}
 .btn-danger{background:var(--danger);color:#fff;border-color:var(--danger)}
 .btn-danger:hover{background:#b91c1c}
-.field-row{display:flex;gap:8px;margin-top:10px;position:relative}
-.field-row>label{font-size:12px;color:var(--text-secondary);font-weight:600;padding-top:5px;min-width:40px;flex-shrink:0}
-.field-control{flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:4px;align-items:center;min-height:28px}
+.field-row{display:flex;gap:8px;margin-top:var(--search-row-gap)}
+.field-row>label{font-size:12px;line-height:22px;color:var(--text-secondary);font-weight:600;flex-shrink:0}
+.field-picker{position:relative;flex:1;min-width:0}
+.field-control{display:flex;flex-wrap:wrap;gap:4px;align-items:center;min-height:22px}
 .chip{display:inline-flex;align-items:center;gap:3px;background:var(--chip-bg);border:1px solid var(--chip-border);border-radius:2px;padding:2px 6px;font-size:11px;cursor:grab;user-select:none;font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;transition:all 0.15s ease}
 .chip:hover{border-color:var(--accent)}
 .chip-label{line-height:1.4}
@@ -223,7 +286,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 .chip.drop-after{box-shadow:2px 0 0 0 var(--accent)}
 .field-trigger{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border:1px dashed var(--border);border-radius:2px;cursor:pointer;color:var(--text-secondary);font-size:15px;font-weight:700;line-height:1;transition:all 0.15s ease;flex-shrink:0}
 .field-trigger:hover{border-color:var(--accent);color:var(--accent);background:var(--chip-bg)}
-.field-panel{display:none;position:absolute;top:calc(100% + 4px);left:48px;right:0;background:var(--card-bg);border:1px solid var(--border);border-radius:2px;z-index:200;max-height:340px;overflow:hidden;box-shadow:0 4px 16px rgba(0,0,0,0.12)}
+.field-panel{display:none;position:absolute;top:calc(100% + 4px);inset-inline:0;background:var(--card-bg);border:1px solid var(--border);border-radius:2px;z-index:200;max-height:340px;overflow:hidden;box-shadow:0 4px 16px rgba(0,0,0,0.12)}
 .field-panel.open{display:flex;flex-direction:column}
 .fp-search-wrap{padding:8px;border-bottom:1px solid var(--border);flex-shrink:0}
 .fp-search{width:100%;padding:5px 8px;font-size:12px;border:1px solid var(--border);border-radius:2px;background:#fafbfc;outline:none;font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;transition:all 0.15s ease}
@@ -237,18 +300,31 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 .fp-field.selected::after{content:'';display:inline-block;width:10px;height:10px;margin-left:4px;background:rgba(255,255,255,0.9);clip-path:polygon(20% 50%,40% 70%,80% 20%,70% 15%,40% 55%,28% 40%);vertical-align:middle}
 .fp-field.hidden{display:none}
 .fp-empty{padding:16px 10px;text-align:center;color:var(--text-secondary);font-size:12px}
-.options-row{display:flex;gap:16px;align-items:center;margin-top:12px;flex-wrap:wrap;min-height:25px}
+.options-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px var(--option-group-gap);margin-top:var(--search-row-gap);min-height:var(--option-control-height)}
 .options-row label{font-size:12px;color:var(--text-secondary);font-weight:600}
-.options-row select,.options-row input[type=number]{padding:4px 8px;font-size:12px;border:1px solid var(--border);border-radius:2px;background:#fafbfc;margin-left:4px;transition:all 0.15s ease}
-.options-row select{-webkit-appearance:none;-moz-appearance:none;appearance:none;padding:4px 24px 4px 8px;font-size:11px;font-weight:600;color:var(--text-secondary);cursor:pointer;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'><path d='M2 4l3 3 3-3' fill='none' stroke='%2364748b' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></svg>");background-repeat:no-repeat;background-position:right 6px center;background-color:var(--card-bg)}
-.options-row select:hover{border-color:var(--accent);color:var(--accent)}
-.options-row select:focus,.options-row input[type=number]:focus{border-color:var(--accent);background-color:#fff;outline:none}
-.options-row select:focus{background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'><path d='M2 4l3 3 3-3' fill='none' stroke='%233182ce' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></svg>")}
-.options-row input[type=number]{width:80px}
-.options-row input[type=text]{padding:4px 8px;font-size:12px;border:1px solid var(--border);border-radius:2px;background:#fafbfc;margin-left:4px;transition:all 0.15s ease}
-.options-row input[type=text]:focus{border-color:var(--accent);background:#fff;outline:none}
-.options-row select,.options-row input[type=number],.options-row input[type=text],.options-row .mini-btn{height:25px;box-sizing:border-box;vertical-align:middle}
-.batch-textarea{width:100%;min-height:160px;margin-top:12px;padding:10px;font-size:12px;font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;border:1px solid var(--border);border-radius:2px;background:#fafbfc;resize:vertical;outline:none;transition:all 0.15s ease}
+.option-control{display:flex;align-items:center;gap:8px;min-height:var(--option-control-height);white-space:nowrap}
+.options-row .mini-btn,.option-control select,.option-control input:is([type=number],[type=text]){height:var(--option-control-height);line-height:16px}
+.option-control input:is([type=number],[type=text]){width:68px;padding:0 var(--option-text-inset);font-family:inherit;font-weight:inherit;font-size:11px;font-variant-numeric:tabular-nums;color:var(--text);border:1px solid var(--border);border-radius:2px;background:#fafbfc;outline:none;transition:border-color 0.15s ease,background-color 0.15s ease}
+.option-control input[type=text]{width:92px}
+.option-control input.option-limit{width:84px}
+.option-control input:is([type=number],[type=text]):focus{border-color:var(--accent);background:var(--card-bg);outline:2px solid var(--accent-border);outline-offset:1px}
+.option-control input[type=checkbox]{margin:0}
+.instant-selectors,.instant-actions{display:flex;align-items:center;gap:var(--option-group-gap)}
+.instant-selectors .select-field{width:68px}
+.instant-selectors>label:first-child .select-field{width:76px}
+.instant-selectors .select-field select{padding-block:0;padding-inline:var(--option-text-inset) 22px;text-align:left;font-variant-numeric:tabular-nums}
+.instant-selectors .select-field::after{right:8px;transform:translateY(calc(-50% - 2px)) rotate(45deg)}
+@supports (appearance:base-select){
+.instant-selectors .select-field select{display:flex;align-items:center}
+.instant-selectors .select-field:has(select:open)::after{transform:translateY(calc(-50% + 2px)) rotate(225deg)}
+.instant-selectors .select-field select::picker(select){padding:2px 0}
+.instant-selectors .select-field option:not([hidden]){align-items:center;gap:4px;min-height:var(--option-control-height);padding:3px var(--option-text-inset);white-space:nowrap;overflow-wrap:normal}
+}
+.options-row .mini-btn{display:inline-flex;align-items:center;justify-content:center;padding:0 var(--option-text-inset);white-space:nowrap}
+#instantOptions [hidden]{display:none}
+#exclusionChips{flex-basis:100%;min-width:0}
+#exclusionChips:empty{display:none}
+.batch-textarea{display:block;width:100%;min-height:160px;margin-top:var(--search-row-gap);padding:10px;font-size:12px;font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;border:1px solid var(--border);border-radius:2px;background:#fafbfc;resize:vertical;outline:none;transition:all 0.15s ease}
 .batch-textarea:focus{border-color:var(--accent);background:#fff}
 .history-dropdown{display:none;position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:80;background:var(--card-bg);border:1px solid var(--border);border-radius:2px;max-height:min(300px,calc(100dvh - 180px));overflow-y:auto;overscroll-behavior:contain;box-shadow:0 8px 18px rgba(15,36,64,0.14)}
 .history-dropdown.show{display:block}
@@ -267,12 +343,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 .stat-item{display:inline-flex;align-items:center;gap:6px}
 .stat-dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex-shrink:0}
 .stat-value{font-weight:700;color:var(--text)}
-.mini-btn{padding:4px 8px;font-size:11px;font-weight:600;border:1px solid var(--border);border-radius:2px;background:var(--card-bg);color:var(--text-secondary);cursor:pointer;transition:all 0.15s ease}
-.mini-btn:hover{border-color:var(--accent);color:var(--accent);background:#eff6ff}
+.mini-btn{padding:4px 8px;font-size:11px}
+.mini-btn,.select-field select{font-weight:600;border:1px solid var(--border);border-radius:2px;background:var(--card-bg);color:var(--text-secondary);cursor:pointer;transition:all 0.15s ease}
+.mini-btn:hover,.select-field select:hover{border-color:var(--accent);color:var(--accent);background:#eff6ff}
 .mini-btn.pick-active{border-color:var(--warning);color:var(--warning);background:#fffbeb}
 #resultsTable.picking td{cursor:crosshair}
 #resultsTable.picking td:hover{background:#fffbeb;outline:1px solid var(--warning);box-shadow:inset 0 0 0 1px var(--warning)}
-.settings-wrap{position:relative}
+.settings-wrap{position:relative;display:flex}
 .settings-popup{display:none;position:absolute;top:100%;left:0;margin-top:4px;background:var(--card-bg);border:1px solid var(--border);border-radius:2px;padding:10px 12px;z-index:100;box-shadow:0 4px 12px rgba(0,0,0,0.08);min-width:180px;max-width:calc(100vw - 48px)}
 .settings-popup.show{display:block}
 .settings-popup label{display:flex;align-items:center;gap:6px;padding:4px 0;font-size:12px;cursor:pointer;white-space:nowrap}
@@ -280,7 +357,6 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 .cache-summary,.cache-hint,.cache-note{font-size:11px;color:var(--text-secondary);line-height:1.6}
 .cache-hint{margin:4px 0 6px;white-space:normal}
 .cache-status{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
-.cache-note:empty{display:none}
 .exc-chips{display:inline-flex;gap:4px;flex-wrap:wrap;align-items:center}
 .exc-chip{display:inline-flex;align-items:center;gap:3px;padding:2px 6px;font-size:11px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;border-radius:2px;white-space:nowrap}
 .exc-chip .exc-x{cursor:pointer;font-weight:700;color:#dc2626;opacity:.7}
@@ -341,17 +417,18 @@ td.mono{font-family:"SF Mono","Fira Code",Consolas,Monaco,monospace;font-size:11
 .header{align-items:flex-start;flex-direction:column;padding:10px 14px;gap:6px}
 .header .brand{width:100%;justify-content:space-between}
 .header .account{justify-content:flex-start;text-align:left;gap:6px 10px}
-.account-popup{left:0;right:auto}
 .container{padding:12px}
 .mode-tabs{margin-bottom:12px}
 .mode-tab{flex:1 1 0;min-width:0;text-align:center;padding:9px 12px}
 .card{padding:12px;margin-bottom:12px}
-.search-row{flex-direction:column}
+.search-row{flex-direction:column;align-items:stretch}
 .search-row .btn{width:100%}
 .field-row{display:block}
-.field-row>label{display:block;min-width:0;padding-top:0;margin-bottom:6px}
-.field-panel{left:0;right:0;max-height:min(300px,calc(100dvh - 220px))}
-.options-row{gap:8px 12px}
+.field-row>label{display:block;line-height:18px;margin-bottom:4px}
+.field-panel{max-height:min(300px,calc(100dvh - 220px))}
+#instantOptions{position:relative}
+.settings-wrap{position:static}
+.settings-popup{left:auto;right:0}
 .history-item{align-items:flex-start;flex-direction:column}
 .history-actions{margin-left:0}
 .stats-bar{align-items:stretch;flex-direction:column;gap:8px}
@@ -367,8 +444,6 @@ td{max-width:240px}
 .mode-tab{font-size:12px;padding:8px 6px}
 .chip{max-width:100%}
 .chip-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.options-row label{width:100%}
-.options-row select,.options-row input[type=number],.options-row input[type=text]{width:100%;margin:4px 0 0}
 .batch-textarea{min-height:120px}
 .history-dropdown{max-height:calc(100dvh - 170px)}
 .mini-btn{flex:1;text-align:center}
@@ -394,18 +469,38 @@ td{max-width:240px}
 <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><circle cx="12" cy="7" r="4"/><path d="M4 22v-2a8 8 0 0 1 16 0v2z"/></svg>
 <img id="accountAvatar" alt="" referrerpolicy="no-referrer" hidden onerror="this.hidden=true">
 </span>
-<span class="account-name" id="accountName"></span>
+<span class="account-name" id="accountName">选择账号</span>
 <span class="account-chevron" aria-hidden="true"></span>
 </summary>
 <div class="account-popup">
-<div class="account-options" id="accountOptions" aria-label="切换 FOFA 账号"></div>
-<div class="account-detail" id="accountDetail" hidden>
-<div>接口用户名：<strong id="accountUsername">—</strong></div>
-<div>服务地址：<span id="accountServiceUrl"></span></div>
-<div id="accountDetailQuota"></div>
-<div id="accountDetailError" hidden></div>
+<div class="account-service-tabs" role="group" aria-label="账号服务">
+<button type="button" class="account-service-tab" id="fofaAccountTab" aria-controls="fofaAccounts" aria-pressed="true" onclick="showAccountPane(&quot;fofa&quot;)">FOFA</button>
+<button type="button" class="account-service-tab" id="hunterAccountTab" aria-controls="hunterAccounts" aria-pressed="false" onclick="showAccountPane(&quot;hunter&quot;)">Hunter</button>
 </div>
+<div class="account-sections">
+<section class="account-section" id="fofaAccounts" hidden>
+<h2 class="account-section-title">FOFA</h2>
+<div class="select-field"><select id="fofaAccountSelect" aria-label="选择 FOFA 账号"><button type="button"><selectedcontent></selectedcontent></button></select></div>
+<div class="account-detail" id="accountDetail" hidden>
+<dl class="account-facts" id="accountFacts"></dl>
+<div class="account-detail-message" id="accountDetailMessage" role="status" hidden></div>
+<div class="account-detail-error" id="accountDetailError" hidden></div>
+</div>
+</section>
+<section class="account-section" id="hunterAccounts" hidden>
+<h2 class="account-section-title">Hunter</h2>
+<div class="select-field"><select id="hunterAccountSelect" aria-label="选择 Hunter 账号"><button type="button"><selectedcontent></selectedcontent></button></select></div>
+<div class="account-detail" id="hunterAccountDetail" hidden>
+<dl class="account-facts" id="hunterAccountFacts"></dl>
+<div class="account-detail-message" id="hunterAccountDetailMessage" role="status" hidden></div>
+<div class="account-detail-error" id="hunterAccountDetailError" hidden></div>
+</div>
+</section>
+</div>
+<div class="account-popup-actions">
+<button type="button" class="mini-btn" id="accountDetailsToggle" onclick="toggleAccountPopupDetails()" hidden>查看详情</button>
 <button type="button" class="mini-btn" onclick="reloadAccountConfig(false,true)">重新读取账号配置</button>
+</div>
 </div>
 </details>
 <span class="account-status" id="accountStatus" aria-live="polite">加载中...</span>
@@ -425,7 +520,7 @@ td{max-width:240px}
 <details><summary id="configExampleTitle">查看配置示例</summary><pre id="configTemplate"></pre></details>
 <button type="button" class="mini-btn" onclick="reloadAccountConfig(false,true)">重新读取配置</button>
 </div>
-<div class="card">
+<div class="card search-card">
 <div class="search-row">
 <div class="search-input-wrap">
 <textarea id="queryInput" placeholder="FOFA 查询语法，如 domain=baidu.com" autofocus autocomplete="off" spellcheck="false" rows="1"></textarea>
@@ -436,31 +531,51 @@ td{max-width:240px}
 <div class="query-feedback" id="queryFeedback" role="status" aria-live="polite" hidden></div>
 <div class="field-row">
 <label>字段</label>
+<div class="field-picker">
 <div class="field-control" id="fieldControl"></div>
 <div class="field-panel" id="fieldPanel">
 <div class="fp-search-wrap"><input type="text" class="fp-search" id="fpSearch" placeholder="搜索字段..." spellcheck="false" autocomplete="off"></div>
 <div class="fp-body" id="fpBody"></div>
 </div>
 </div>
+</div>
 <div class="options-row" id="instantOptions">
-<label>数量:<select id="instantSize"><option value="10">10</option><option value="20">20</option><option value="50">50</option><option value="100" selected>100</option><option value="200">200</option><option value="500">500</option><option value="1000">1000</option><option value="2000">2000</option><option value="5000">5000</option><option value="10000">10000</option></select></label>
-<span class="exc-chips" id="exclusionChips"></span>
-<button class="mini-btn" onclick="openIconModal()">Icon 提取</button>
-<div class="settings-wrap"><button class="mini-btn" onclick="toggleSettings(event)">设置</button><div class="settings-popup" id="settingsPopup"><label><input type="checkbox" id="fitToWindow" checked onchange="toggleFitToWindow(this)"> 适应窗口宽度</label><label><input type="checkbox" id="instantFull"> 全部数据</label><label><input type="checkbox" id="instantAutoQuery"> 选取查询后自动搜索</label><label><input type="checkbox" id="showHistory" checked onchange="toggleShowHistory(this)"> 显示历史记录</label><div class="cache-settings"><label><input type="checkbox" id="previewCacheEnabled" checked onchange="togglePreviewCache(this)"> 缓存预览结果</label><div class="cache-summary" id="previewCacheSummary">正在读取缓存...</div><div class="cache-summary" id="previewCacheStats">缓存命中 0 次，命中率 0%</div><div class="cache-hint">24 小时过期；单条最多 5 MiB，总计最多 50 MiB。深度、批量导出不缓存。</div><button type="button" class="mini-btn" onclick="clearPreviewCache()">清空查询缓存</button></div>
+<div class="instant-selectors">
+<label class="option-control">来源<span class="select-field">
+<select id="instantProvider" aria-label="查询来源" onchange="setInstantProvider(this.value)">
+<button type="button"><selectedcontent></selectedcontent></button>
+<option value="fofa">FOFA</option><option value="hunter">Hunter</option>
+</select></span></label>
+<label class="option-control" data-fofa-preview>数量<span class="select-field">
+<select id="instantSize">
+<button type="button"><selectedcontent></selectedcontent></button>
+<option value="10">10</option><option value="20">20</option><option value="50">50</option><option value="100" selected>100</option><option value="200">200</option><option value="500">500</option><option value="1000">1000</option><option value="2000">2000</option><option value="5000">5000</option><option value="10000">10000</option>
+</select></span></label>
+<label class="option-control" id="hunterPreviewSize" hidden>数量<span class="select-field">
+<select id="instantHunterSize">
+<button type="button"><selectedcontent></selectedcontent></button>
+<option value="10">10</option><option value="50">50</option><option value="100" selected>100</option>
+</select></span></label>
+</div>
+<div class="instant-actions">
+<button class="mini-btn" data-fofa-preview onclick="openIconModal()">Icon 提取</button>
+<div class="settings-wrap"><button class="mini-btn" onclick="toggleSettings(event)">设置</button><div class="settings-popup" id="settingsPopup"><label><input type="checkbox" id="fitToWindow" checked onchange="toggleFitToWindow(this)"> 适应窗口宽度</label><label data-fofa-preview><input type="checkbox" id="instantFull"> 全部数据</label><label data-fofa-preview><input type="checkbox" id="instantAutoQuery"> 选取查询后自动搜索</label><label><input type="checkbox" id="showHistory" checked onchange="toggleShowHistory(this)"> 显示历史记录</label><div class="cache-settings"><label><input type="checkbox" id="previewCacheEnabled" checked onchange="togglePreviewCache(this)"> 缓存预览结果</label><div class="cache-summary" id="previewCacheSummary">正在读取缓存...</div><div class="cache-summary" id="previewCacheStats">缓存命中 0 次，命中率 0%</div><div class="cache-hint">24 小时过期；单条最多 5 MiB，总计最多 50 MiB。深度、批量导出不缓存。</div><button type="button" class="mini-btn" onclick="clearPreviewCache()">清空查询缓存</button></div>
 <button type="button" class="mini-btn" onclick="reloadAccountConfig(false,true)">重新读取账号配置</button>
 <button type="button" class="mini-btn" id="logoutBtn" style="display:none;margin-top:6px" onclick="logoutWebAuth()">退出登录</button></div></div>
-<span class="cache-status"><span class="cache-note" id="previewCacheSource"></span><button class="mini-btn" id="refreshPreviewBtn" style="display:none" onclick="executeSearch(true)" title="跳过缓存，重新向 FOFA 查询，会使用查询额度">重新查询</button></span>
+</div>
+<span class="cache-status" hidden><span class="cache-note" id="previewCacheSource"></span><button class="mini-btn" id="refreshPreviewBtn" style="display:none" onclick="executeSearch(true)" title="跳过缓存，重新查询会使用当前账号的额度">重新查询</button></span>
+<span class="exc-chips" id="exclusionChips"></span>
 </div>
 <div class="options-row" id="exportOptions" style="display:none">
-<label>覆盖率:<input type="number" id="exportFill" value="0.8" min="0.1" max="1.0" step="0.1"></label>
-<label>上限:<input type="number" id="exportMaxSize" value="0" min="0" placeholder="0=不限制"></label>
-<label><input type="checkbox" id="exportFull"> 全部数据</label>
+<label class="option-control">覆盖率<input type="number" id="exportFill" value="0.8" min="0.1" max="1.0" step="0.1"></label>
+<label class="option-control">上限<input class="option-limit" type="number" id="exportMaxSize" value="0" min="0" placeholder="0=不限制"></label>
+<label class="option-control"><input type="checkbox" id="exportFull">全部数据</label>
 </div>
 <div id="batchOptions" style="display:none">
 <div class="options-row">
-<label>占位符:<input type="text" id="batchPlaceholder" value="{}" style="width:120px"></label>
-<label>覆盖率:<input type="number" id="batchFill" value="0.8" min="0.1" max="1.0" step="0.1"></label>
-<label>每目标上限:<input type="number" id="batchMaxSize" value="0" min="0" placeholder="0=不限制"></label>
+<label class="option-control">占位符<input type="text" id="batchPlaceholder" value="{}"></label>
+<label class="option-control">覆盖率<input type="number" id="batchFill" value="0.8" min="0.1" max="1.0" step="0.1"></label>
+<label class="option-control">每目标上限<input class="option-limit" type="number" id="batchMaxSize" value="0" min="0" placeholder="0=不限制"></label>
 </div>
 <textarea class="batch-textarea" id="batchTargets" placeholder="在此粘贴目标，每行一个..."></textarea>
 </div>
@@ -510,13 +625,19 @@ td{max-width:240px}
 <script>
 var fieldCategories=__FIELD_CATEGORIES_JSON__;
 var selectedFields=__DEFAULT_FIELDS_JSON__;
+var searchForms={
+  fofa:{categories:fieldCategories,fields:selectedFields,draft:""},
+  hunter:{categories:__HUNTER_FIELD_CATEGORIES_JSON__,fields:__HUNTER_DEFAULT_FIELDS_JSON__,draft:""}
+};
+var instantProvider="fofa",searchFormProvider="fofa";
 var currentMode="instant",currentResults=[],currentTotal=0,currentColumns=[],currentView=[],rowHeight=0,OVERSCAN=10,previewRendered=false,exportTaskId=null,exportPollTimer=null,sortColumn=null,sortAsc=true,historyActiveIndex=-1,historyVisibleItems=[],vsLastWindow=null;
 var instantSearchRequestId=0;
 var ACCOUNT_CONFIG_INTERVAL=5000,ACCOUNT_REFRESH_INTERVAL=180000;
-var accountRefreshTimer=null,lastAccountRefresh=0,accountInfoRepoll=null,accountInfoRequestId=0;
-var selectedAccountId="",selectedAccountScope="",accountConfig=null;
-var accountProfileNames=new Map();
-var accountSelectionRevision=0;
+var accountRefreshTimer=null,accountConfig=null,legacyAccountId="";
+var accountSelections={fofa:makeAccountSelection("fofa","FOFA"),hunter:makeAccountSelection("hunter","Hunter")};
+var fofaAccount=accountSelections.fofa,hunterAccount=accountSelections.hunter;
+var accountPopupProvider="fofa",accountPopupShowsDetails=false;
+var accountProfileNames=new Map(),accountProfileRetryAt=new Map(),accountProfileLoading=false;
 var PREVIEW_CACHE_TTL=24*60*60*1000,PREVIEW_CACHE_MAX_BYTES=50*1024*1024,PREVIEW_CACHE_ENTRY_BYTES=5*1024*1024,PREVIEW_CACHE_MAX_ENTRIES=50;
 var previewCacheDbPromise=null,previewCacheEnabled=true,previewCacheGeneration=0;
 var previewCacheStats={hits:0,lookups:0};
@@ -600,7 +721,13 @@ function writePreviewCache(key,data,generation){
     return stats&&stats.stored?"stored":"unavailable";
   });
 }
-function setPreviewCacheSource(text,cacheHit){var el=document.getElementById("previewCacheSource");if(el)el.textContent=text||"";var btn=document.getElementById("refreshPreviewBtn");if(btn)btn.style.display=cacheHit?"":"none"}
+function setPreviewCacheSource(text,cacheHit){
+  var el=document.getElementById("previewCacheSource"),btn=document.getElementById("refreshPreviewBtn");
+  el.textContent=text||"";
+  el.parentElement.hidden=!text;
+  btn.style.display=cacheHit?"":"none";
+  fitResultsHeight();
+}
 function togglePreviewCache(el){previewCacheEnabled=el.checked;previewCacheGeneration++;if(!previewCacheEnabled)setPreviewCacheSource("");try{localStorage.setItem("fofa_preview_cache_enabled",previewCacheEnabled?"1":"0")}catch(e){}}
 function clearPreviewCache(){
   previewCacheGeneration++;
@@ -629,15 +756,75 @@ document.addEventListener("DOMContentLoaded",function(){checkUpdate();initFieldS
 function setupModeTabs(){document.querySelectorAll(".mode-tab").forEach(function(t){t.addEventListener("click",function(){switchMode(this.dataset.mode)})})}
 function modeButtonText(){return currentMode==="instant"?"搜索":(currentMode==="export"?"导出":"批量查询")}
 function refreshModeButton(){var btn=document.getElementById("searchBtn");btn.textContent=modeButtonText();btn.className="btn btn-primary"}
-function switchMode(mode){if(exportPollTimer&&currentMode!==mode){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}currentMode=mode;document.querySelectorAll(".mode-tab").forEach(function(t){t.classList.toggle("active",t.dataset.mode===mode)});document.getElementById("instantOptions").style.display=mode==="instant"?"":"none";document.getElementById("exportOptions").style.display=mode==="export"?"":"none";document.getElementById("batchOptions").style.display=mode==="batch"?"":"none";if(!document.getElementById("searchBtn").disabled)refreshModeButton();clearMessage();updateLayout()}
+function searchAccount(){return currentMode==="instant"?accountSelections[instantProvider]:fofaAccount}
+function syncSearchForm(){
+  var provider=searchAccount().provider;
+  if(provider===searchFormProvider)return;
+  var input=document.getElementById("queryInput"),form=searchForms[provider],usingHunter=provider==="hunter";
+  searchForms[searchFormProvider].draft=input.value;
+  searchFormProvider=provider;
+  input.value=form.draft;
+  input.placeholder=usingHunter?'Hunter 查询语法，如 domain="example.com"':"FOFA 查询语法，如 domain=baidu.com";
+  fieldCategories=form.categories;
+  selectedFields=form.fields;
+  document.querySelectorAll("[data-fofa-preview]").forEach(function(el){el.hidden=usingHunter});
+  document.getElementById("hunterPreviewSize").hidden=!usingHunter;
+  document.getElementById("fieldPanel").classList.remove("open");
+  closeHistorySuggestions();
+  renderChips();
+  renderFieldPanel();
+  autoResizeQueryInput();
+}
+function setInstantProvider(provider){
+  if(provider===instantProvider)return;
+  instantProvider=provider;
+  document.getElementById("instantProvider").value=provider;
+  instantSearchRequestId++;
+  clearResults();
+  if(currentMode==="instant")clearMessage();
+  syncSearchForm();
+}
+function switchMode(mode){
+  if(exportPollTimer&&currentMode!==mode){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}
+  if(currentMode==="instant"&&mode!=="instant")instantSearchRequestId++;
+  currentMode=mode;
+  document.querySelectorAll(".mode-tab").forEach(function(t){t.classList.toggle("active",t.dataset.mode===mode)});
+  document.getElementById("instantOptions").style.display=mode==="instant"?"":"none";
+  document.getElementById("exportOptions").style.display=mode==="export"?"":"none";
+  document.getElementById("batchOptions").style.display=mode==="batch"?"":"none";
+  if(!document.getElementById("searchBtn").disabled)refreshModeButton();
+  syncSearchForm();
+  clearMessage();
+}
 function syncModeContent(){var results=document.getElementById("resultsArea"),panel=document.getElementById("exportPanel");if(results)results.style.display=currentMode==="instant"&&previewRendered?"block":"none";if(panel)panel.style.display=(currentMode==="export"||currentMode==="batch")&&panel.classList.contains("show")?"":"none"}
 function autoResizeQueryInput(){var el=document.getElementById("queryInput");if(!el)return;el.style.height="auto";var h=el.scrollHeight;var maxH=el===document.activeElement?Math.floor(window.innerHeight-160):200;el.style.height=Math.max(34,Math.min(h,maxH))+"px";var dd=document.getElementById("historyDropdown");if(dd&&dd.classList.contains("show")){dd.style.top=el.getBoundingClientRect().height+4+"px";fitHistoryDropdown()}updateLayout()}
 function setupSearchShortcut(){var input=document.getElementById("queryInput");input.addEventListener("focus",function(){renderHistorySuggestions(true);autoResizeQueryInput()});input.addEventListener("input",function(){renderHistorySuggestions(false);autoResizeQueryInput()});input.addEventListener("blur",function(){input.style.height="calc(1.5em + 18px)";var dd=document.getElementById("historyDropdown");if(dd)dd.style.top="";updateLayout()});input.addEventListener("keydown",function(e){var dd=document.getElementById("historyDropdown"),open=dd&&dd.classList.contains("show");if(e.key==="ArrowDown"){e.preventDefault();if(!open)renderHistorySuggestions(true);moveHistorySelection(1)}else if(e.key==="ArrowUp"){e.preventDefault();if(!open)renderHistorySuggestions(true);moveHistorySelection(-1)}else if(e.key==="Escape"){closeHistorySuggestions()}else if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();if(open&&historyActiveIndex>-1&&pickActiveHistory()){return}closeHistorySuggestions();executeSearch()}})}
 function dropFieldToQuery(fieldName){var input=document.getElementById("queryInput"),base=input.value.replace(/\s+$/,""),frag=fieldName+'=""',pos;if(!base){input.value=frag;pos=frag.length-1}else if(/(&&|\|\|)\s*$/.test(base)){input.value=base+" "+frag;pos=input.value.length-1}else{input.value=base+" || "+frag;pos=input.value.length-1}input.focus();closeHistorySuggestions();input.setSelectionRange(pos,pos);autoResizeQueryInput()}
-function setupQueryDropTarget(){var input=document.getElementById("queryInput");input.addEventListener("dragover",function(e){if(dragField===null)return;e.preventDefault();e.dataTransfer.dropEffect="move";input.classList.add("drop-target")});input.addEventListener("dragleave",function(){if(dragField===null)return;input.classList.remove("drop-target")});input.addEventListener("drop",function(e){if(dragField===null)return;e.preventDefault();e.stopPropagation();input.classList.remove("drop-target");var f=dragField;dragField=null;clearChipDropClasses();dropFieldToQuery(f)})}
+function setupQueryDropTarget(){
+  var input=document.getElementById("queryInput");
+  input.addEventListener("dragover",function(e){
+    if(dragField===null)return;
+    e.preventDefault();
+    if(searchFormProvider==="fofa"){
+      e.dataTransfer.dropEffect="move";
+      input.classList.add("drop-target");
+    }
+  });
+  input.addEventListener("dragleave",function(){input.classList.remove("drop-target")});
+  input.addEventListener("drop",function(e){
+    if(dragField===null)return;
+    e.preventDefault();
+    e.stopPropagation();
+    input.classList.remove("drop-target");
+    var field=dragField;
+    dragField=null;
+    clearChipDropClasses();
+    if(searchFormProvider==="fofa")dropFieldToQuery(field);
+  });
+}
 function showConfigNotice(d){
   var issues=d.config_issues||[],list=document.getElementById("configIssues");
-  document.getElementById("configAlertTitle").textContent=(d.accounts||[]).length?"请检查账号配置":"没有可用的 FOFA 账号";
+  document.getElementById("configAlertTitle").textContent=(d.accounts||[]).length?"请检查账号配置":"没有可用账号";
   document.getElementById("configAlertText").textContent=issues.length?"修改下方文件，保存后点击「重新读取配置」。":"请参照示例填写账号和 API Key，保存后点击「重新读取配置」。";
   list.replaceChildren(...issues.map(function(message){var item=document.createElement("li");item.textContent=message;return item}));
   list.hidden=!issues.length;
@@ -649,28 +836,28 @@ function showConfigNotice(d){
 function hideConfigNotice(){document.getElementById("configAlert").classList.remove("show")}
 function formatApiError(data,fallback){var msg=(data&&data.error)||fallback||"请求失败";if(data&&data.data&&data.data.configured===false&&data.data.config_path){msg+="。配置文件（"+data.data.config_format+"）"+data.data.config_path}return msg}
 function accountValueText(value){var text=value==null?"":String(value).trim();return text===""||text==="-1"||text.toUpperCase()==="N/A"?"—":text}
-function renderAccountPicker(id,accounts){
-  var picker=document.getElementById("accountPicker"),label=document.getElementById("accountName");
+function accountAmountText(value){return typeof value==="number"&&value>=0?value.toLocaleString("zh-CN"):accountValueText(value)}
+function renderAccountOptions(state){
+  var section=document.getElementById(state.provider+"Accounts"),select=state.view.select;
+  var accounts=state.accounts,id=state.scope?state.id:"";
   var labels=accounts.map(function(account){return accountProfileNames.get(account.id)||account.name});
   var counts=new Map(),displayName="";
   var usedLabels=new Set(labels);
   labels.forEach(function(text){counts.set(text,(counts.get(text)||0)+1)});
-  picker.hidden=!accounts.length;
-  document.getElementById("accountDetail").hidden=!id;
-  var list=document.getElementById("accountOptions"),options=Array.from(list.children);
-  if(options.length!==accounts.length||options.some(function(button,i){return button.dataset.accountId!==accounts[i].id})){
-    options=accounts.map(function(account){
-      var button=document.createElement("button");
-      button.type="button";button.className="account-option";
-      button.dataset.accountId=account.id;
-      button.addEventListener("click",function(){chooseAccount(account.id,accounts)});
-      return button;
-    });
-    list.replaceChildren(...options);
+  section.hidden=!accounts.length;
+  state.view.detail.hidden=!id;
+  var options=Array.from(select.options).slice(1);
+  if(!select.options.length||options.length!==accounts.length||options.some(function(option,i){return option.value!==accounts[i].id})){
+    var empty=new Option("请选择 "+state.label+" 账号","");
+    empty.disabled=true;empty.hidden=true;
+    options=accounts.map(function(account){return new Option("",account.id)});
+    var children=[empty,...options],trigger=select.firstElementChild;
+    if(trigger&&trigger.tagName==="BUTTON")children.unshift(trigger);
+    select.replaceChildren(...children);
   }
-  options.forEach(function(button,i){
+  options.forEach(function(option,i){
     var text=labels[i];
-    if(accounts[i].use_profile_name&&counts.get(text)>1){
+    if((accounts[i].use_profile_name||state.provider==="hunter")&&counts.get(text)>1){
       var base=text,number=i+1;
       do{
         text=base+"（"+number+"）";
@@ -678,23 +865,29 @@ function renderAccountPicker(id,accounts){
       }while(usedLabels.has(text));
       usedLabels.add(text);
     }
-    if(button.textContent!==text)button.textContent=text;
-    if(button.dataset.accountId===id){
-      displayName=text;
-      button.setAttribute("aria-current","true");
-    }else button.removeAttribute("aria-current");
+    if(option.textContent!==text)option.textContent=text;
+    if(option.value===id)displayName=text;
   });
-  label.textContent=displayName||"选择账号";
-  label.title=displayName;
+  if(select.value!==id)select.value=id;
+  select.title=displayName;
+  var content=select.querySelector("selectedcontent"),text=select.selectedOptions[0]?.textContent||"";
+  if(content&&content.textContent!==text)content.textContent=text;
+  if(state===fofaAccount){
+    var label=document.getElementById("accountName");
+    label.textContent=displayName||"选择账号";
+    label.title=displayName;
+  }
 }
-function renderAccountProfile(d){
+function rememberAccountUsername(d){
   var username=typeof d.username==="string"?accountValueText(d.username):"—";
   if(username==="-")username="—";
-  if(d.account_use_profile_name&&d.server_ok===true){
-    if(username==="—")accountProfileNames.delete(d.account_id);
-    else accountProfileNames.set(d.account_id,username);
+  if((d.account_use_profile_name||d.provider==="hunter")&&d.server_ok===true){
+    accountProfileNames.set(d.account_id,username==="—"?"":username);
+    accountProfileRetryAt.delete(d.account_id);
   }
-  document.getElementById("accountUsername").textContent=username;
+  return username;
+}
+function renderFofaAvatar(d){
   var avatar=document.getElementById("accountAvatar"),url=String(d.avatar||"").trim();
   if(url&&avatar.getAttribute("src")!==url){
     avatar.hidden=false;
@@ -704,164 +897,303 @@ function renderAccountProfile(d){
     avatar.removeAttribute("src");
   }
 }
-function accountQuotaHtml(d){
-  var fields=[["remain_api_query","剩余查询次数"],["remain_api_data","剩余查询数量"]];
+function createAccountFact(label,value,wide=false,tone=""){
+  var item=document.createElement("div"),term=document.createElement("dt"),description=document.createElement("dd");
+  item.className=wide?"account-fact account-fact-wide":"account-fact";
+  term.textContent=label;
+  description.textContent=accountAmountText(value);
+  description.title=description.textContent;
+  if(tone)description.className="server-status "+tone;
+  item.append(term,description);
+  return item;
+}
+function fofaVipText(d){
+  return d.isvip==null||d.isvip===""?"":(d.isvip?("VIP "+(d.vip_level||"")).trim():"未激活");
+}
+function renderAccountFacts(state,d,username){
+  var facts=[];
+  if(username!=="—"&&username!==state.view.select.title){
+    facts.push([state===fofaAccount?"接口用户名":"账号名称",username,true]);
+  }
+  facts.push(["服务地址",d.service_url,true],["服务器",d.server_ok?"正常":"异常",false,d.server_ok?"ok":"fail"]);
+  if(state!==fofaAccount){
+    facts.push(["账号类型",d.hunter_account_type],["剩余权益积分",d.rest_equity_point]);
+    if("rest_free_point" in d||"day_free_point" in d){
+      facts.push(["今日免费积分",accountValueText(d.rest_free_point)+" / "+accountValueText(d.day_free_point)]);
+    }
+    if(d.hunter_account_type==="企业账号"||d.hunter_account_type==="企业子账号"){
+      facts.push(["订单开始时间",d.hunter_order_start],["订单结束时间",d.hunter_order_end]);
+    }else if(d.hunter_account_type==="个人账号"){
+      var charge=typeof d.hunter_is_charge==="boolean"?(d.hunter_is_charge?"是":"否"):"—";
+      facts.push(["手机号",d.hunter_phone],["充值用户",charge]);
+    }
+  }else{
+    if(d.relay){
+      facts.push(["Key 状态",d.isvip?"有效":"无效"],["剩余查询",d.remain_api_query]);
+      if(d.today_remaining!=null)facts.push(["今日剩余",d.today_remaining]);
+    }else{
+      var vip=fofaVipText(d);
+      if(d.official&&vip)facts.push(["会员状态",vip]);
+      facts.push(["剩余查询次数",d.remain_api_query],["剩余查询数量",d.remain_api_data]);
+    }
+    facts.push(["过期时间",d.expiration]);
+  }
+  state.view.facts.replaceChildren(...facts.map(function(fact){return createAccountFact(...fact)}));
+}
+async function loadAccountProfileNames(){
+  if(accountProfileLoading||document.hidden||!accountConfig)return;
+  accountProfileLoading=true;
+  try{
+    for(var account of accountConfig.accounts){
+      if(document.hidden||!accountConfig)break;
+      var id=account.id,state=accountSelections[account.provider];
+      if(!account.use_profile_name&&(state===fofaAccount||!document.getElementById("accountPicker").open))continue;
+      if(accountProfileNames.has(id)||(id===state.id&&accountInfoVisible(state)))continue;
+      if(Date.now()<(accountProfileRetryAt.get(id)||0))continue;
+      accountProfileRetryAt.set(id,Date.now()+ACCOUNT_REFRESH_INTERVAL);
+      try{
+        var result=await(await fetch(accountUrl("/api/info",id))).json(),d=result.data;
+        if(!result.success||!d||d.account_id!==id||accountProfileNames.has(id))continue;
+        if(!state.accounts.some(function(a){return a.id===id}))continue;
+        if(d.server_ok===true){
+          rememberAccountUsername(d);
+          renderAccountOptions(state);
+          updateLayout();
+        }else if(d.pending_refresh){
+          accountProfileRetryAt.set(id,Date.now()+ACCOUNT_CONFIG_INTERVAL);
+        }
+      }catch(e){}
+    }
+  }finally{accountProfileLoading=false}
+}
+function accountQuotaHtml(d,dual){
+  var fields=[["remain_api_query","剩余查询次数"]];
+  if(!dual)fields.push(["remain_api_data","剩余查询数量"]);
   return fields.map(function(item){return item[1]+": <strong>"+escHtml(accountValueText(d[item[0]]))+"</strong>"}).join(" | ");
 }
-function accountStatusHtml(d){
+function accountStatusHtml(d,dual){
+  var serverText=d.server_ok?"正常":"异常",serverClass=d.server_ok?"ok":"fail";
+  var serverStatus='服务器: <span class="server-status '+serverClass+'">'+serverText+'</span>';
   var relayBadge=d.official?"":'<span class="vip-badge relay">中转站</span> ';
-  var expiration=" | 过期: "+escHtml(accountValueText(d.expiration));
+  var expiration=dual?"":" | 过期: "+escHtml(accountValueText(d.expiration));
   if(d.relay){
     var valid=d.isvip?"有效":"无效",badge=d.isvip?"active":"inactive";
-    var total=' 剩余查询: <strong>'+escHtml(accountValueText(d.remain_api_query))+'</strong>';
+    var total=dual?"":' 剩余查询: <strong>'+escHtml(accountValueText(d.remain_api_query))+'</strong>';
     var today=d.today_remaining==null?"":' | 今日剩余: <strong>'+escHtml(accountValueText(d.today_remaining))+'</strong>';
     return relayBadge+'<span class="vip-badge '+badge+'">'+valid+'</span>'+total+today+expiration;
   }
-  var vipClass=d.isvip?"active":"inactive",vipText=d.isvip==null||d.isvip===""?"":(d.isvip?"VIP "+(d.vip_level||""):"未激活");
+  var vipClass=d.isvip?"active":"inactive",vipText=fofaVipText(d);
   var vipBadge=d.official&&vipText?'<span class="vip-badge '+vipClass+'">'+escHtml(vipText)+'</span> ':"";
-  var serverText=d.server_ok?"正常":"异常",serverClass=d.server_ok?"ok":"fail";
-  return relayBadge+vipBadge+'服务器: <span class="server-status '+serverClass+'">'+serverText+'</span> | '+accountQuotaHtml(d)+expiration;
+  return relayBadge+vipBadge+serverStatus+' | '+accountQuotaHtml(d,dual)+expiration;
 }
-function accountUrl(path,id=selectedAccountId){return id?path+(path.includes("?")?"&":"?")+"account_id="+encodeURIComponent(id):path}
-function rememberAccount(id){
-  selectedAccountId=id;
-  try{sessionStorage.setItem("fofatoto_web_account_id",id)}catch(e){}
+function dualAccountSelected(){return !!(fofaAccount.scope&&hunterAccount.scope)}
+function renderAccountHeader(){
+  var status=document.getElementById("accountStatus");
+  status.hidden=!fofaAccount.accounts.length&&hunterAccount.accounts.length>0;
+  if(!fofaAccount.scope){
+    var message=accountConfig.accounts.length?missingAccountMessage(fofaAccount):"没有可用账号";
+    if(status.textContent!==message)status.textContent=message;
+    return;
+  }
+  var info=fofaAccount.info,dual=dualAccountSelected();
+  var html=info&&info.server_ok!==null?accountStatusHtml(info,dual):
+    info?.error?"账户信息不可用":"加载账号信息...";
+  if(dual){
+    html+=' | <span>Hunter 权益积分: <strong>'+escHtml(accountAmountText(hunterAccount.info?.rest_equity_point))+'</strong></span>';
+  }
+  if(status.innerHTML!==html)status.innerHTML=html;
 }
-function resetAccountProfile(){
-  accountInfoRequestId++;lastAccountRefresh=0;
-  clearTimeout(accountInfoRepoll);accountInfoRepoll=null;
-  document.getElementById("accountDetailQuota").textContent="";
-  document.getElementById("accountDetailError").hidden=true;
-  renderAccountProfile({});
+function makeAccountSelection(provider,label){
+  return {provider:provider,label:label,id:"",scope:"",accounts:[],storageKey:"fofatoto_web_account_id_"+provider,
+    view:null,info:null,infoRequestId:0,lastRefresh:0,repoll:null};
 }
-function missingAccountMessage(d){
-  if(!d.account_missing)return "请先配置可用账号";
-  return d.accounts.length?"所选账号不可用，请重新选择":"所选账号不可用，请配置账号后重新选择";
+function accountUrl(path,id=fofaAccount.id){return id?path+(path.includes("?")?"&":"?")+"account_id="+encodeURIComponent(id):path}
+function rememberAccount(state,id){
+  state.id=id;
+  try{sessionStorage.setItem(state.storageKey,id)}catch(e){}
 }
-function syncAccountConfig(d,id,selection){
-  if(!d||!Number.isSafeInteger(d.config_revision)||selection!==accountSelectionRevision||id!==selectedAccountId)return;
-  // 配置按服务端版本发布，搜索编号只控制结果和消息。
+function showAccountDetailMessage(state,message){
+  state.view.message.textContent=message;
+  state.view.message.hidden=!message;
+  state.view.facts.hidden=!!message;
+}
+function resetAccountProfile(state){
+  state.infoRequestId++;state.lastRefresh=0;state.info=null;
+  clearTimeout(state.repoll);state.repoll=null;
+  state.view.facts.replaceChildren();
+  showAccountDetailMessage(state,"");
+  state.view.error.hidden=true;
+  if(state===fofaAccount)renderFofaAvatar({});
+}
+function missingAccountMessage(state){
+  return state.accounts.length?"所选 "+state.label+" 账号不可用，请重新选择":"请先配置 "+state.label+" 账号";
+}
+function refreshAccountSelection(state){
+  var account=state.accounts.find(function(entry){return entry.id===state.id});
+  var scope=account?account.cache_scope:"";
+  if(scope!==state.scope){
+    state.scope=scope;
+    resetAccountProfile(state);
+    if(state.provider===instantProvider){
+      clearResults();
+      if(currentMode==="instant"&&document.getElementById("queryLoading").hidden)clearMessage();
+    }
+  }
+  renderAccountOptions(state);
+}
+function accountInfoVisible(state){
+  return state===fofaAccount||dualAccountSelected()||document.getElementById("accountPicker").open;
+}
+function refreshAccountInfo(state){
+  if(state.scope&&accountInfoVisible(state)&&Date.now()-state.lastRefresh>=ACCOUNT_REFRESH_INTERVAL){
+    if(!state.lastRefresh){
+      showAccountDetailMessage(state,"加载账号信息...");
+    }
+    return loadAccountInfo(state);
+  }
+}
+function syncAccountConfig(d){
+  if(!d||!Array.isArray(d.accounts)||!Number.isSafeInteger(d.config_revision))return;
+  // 各接口返回的是同一配置快照中的账号列表。只接受更新的快照，保留各服务的选择。
   if(accountConfig&&d.config_revision<=accountConfig.config_revision)return;
-  var scope=d.cache_scope,changed=scope!==selectedAccountScope;
-  if(changed){
-    clearResults();resetAccountProfile();
-    if(document.getElementById("queryLoading").hidden)clearMessage();
-    selectedAccountScope=scope;
-  }
+  var firstConfig=!accountConfig;
   accountConfig=d;
-  if(!selectedAccountId&&d.account_id)rememberAccount(d.account_id);
-  renderAccountPicker(d.account_id,d.accounts);
-  document.getElementById("accountServiceUrl").textContent=d.service_url;
-  var missing=d.account_missing&&d.accounts.length;
-  if((d.config_issues||[]).length||(d.configured===false&&!missing))showConfigNotice(d);else hideConfigNotice();
-  toggleLogoutItem(!!d.web_auth_enabled);
-  var info=document.getElementById("accountStatus");
-  if(d.configured===false){
-    info.textContent=d.account_missing?missingAccountMessage(d):"没有可用账号";
-  }else if(Date.now()-lastAccountRefresh>=ACCOUNT_REFRESH_INTERVAL){
-    if(!lastAccountRefresh)info.textContent="加载账号信息...";
-    loadAccountInfo();
+  for(var state of Object.values(accountSelections)){
+    state.accounts=d.accounts.filter(function(account){return account.provider===state.provider});
+    if(!state.id&&state.accounts.length){
+      var initial=state.accounts.find(function(account){return account.id===legacyAccountId})
+        ||state.accounts.find(function(account){return account.id===d.default_account_id})||state.accounts[0];
+      rememberAccount(state,initial.id);
+    }
+    refreshAccountSelection(state);
   }
+  if(firstConfig&&!fofaAccount.accounts.length&&hunterAccount.accounts.length)setInstantProvider("hunter");
+  var picker=document.getElementById("accountPicker");
+  picker.hidden=!d.accounts.length;
+  if(picker.hidden)picker.open=false;
+  if((d.config_issues||[]).length||!d.accounts.length)showConfigNotice(d);else hideConfigNotice();
+  toggleLogoutItem(!!d.web_auth_enabled);
+  renderAccountHeader();
+  var refreshes=Object.values(accountSelections).map(refreshAccountInfo).filter(Boolean);
+  if(refreshes.length)Promise.allSettled(refreshes).then(loadAccountProfileNames);
+  else loadAccountProfileNames();
   updateLayout();
 }
-function chooseAccount(id,accounts){
-  if(id===selectedAccountId&&selectedAccountScope)return;
-  rememberAccount(id);
-  selectedAccountScope="";
-  accountSelectionRevision++;
-  accountConfig=null;
-  instantSearchRequestId++;
-  clearResults();clearMessage();resetAccountProfile();
-  renderAccountPicker(id,accounts);
-  document.getElementById("accountServiceUrl").textContent="";
-  document.getElementById("accountStatus").textContent="加载账号信息...";
-  var picker=document.getElementById("accountPicker");
-  picker.open=false;
-  picker.querySelector("summary").focus();
-  reloadAccountConfig();
+function chooseAccount(state,id){
+  if(id!==state.id&&state.accounts.some(function(account){return account.id===id})){
+    rememberAccount(state,id);
+    state.scope="";
+    if(state.provider===instantProvider){
+      instantSearchRequestId++;
+      if(currentMode==="instant")clearMessage();
+    }
+    refreshAccountSelection(state);
+    renderAccountHeader();
+    refreshAccountInfo(state);
+    updateLayout();
+  }
 }
 function setupAccountPicker(){
-  var picker=document.getElementById("accountPicker");
   try{
     var previousName=sessionStorage.getItem("fofatoto_web_account_name");
-    selectedAccountId=sessionStorage.getItem("fofatoto_web_account_id")||(previousName?"name:"+previousName:"");
+    legacyAccountId=sessionStorage.getItem("fofatoto_web_account_id")||(previousName?"name:"+previousName:"");
   }catch(e){}
-  picker.addEventListener("toggle",function(){if(picker.open)reloadAccountConfig(true)});
+  for(const state of Object.values(accountSelections)){
+    const prefix=state===fofaAccount?"account":"hunterAccount";
+    state.view={
+      detail:document.getElementById(prefix+"Detail"),
+      select:document.getElementById(state.provider+"AccountSelect"),
+      facts:document.getElementById(prefix+"Facts"),
+      message:document.getElementById(prefix+"DetailMessage"),
+      error:document.getElementById(prefix+"DetailError")
+    };
+    state.view.select.addEventListener("change",function(){chooseAccount(state,state.view.select.value)});
+    try{state.id=sessionStorage.getItem(state.storageKey)||""}catch(e){}
+  }
+  var picker=document.getElementById("accountPicker");
+  picker.addEventListener("toggle",function(){if(picker.open){positionAccountPopup();reloadAccountConfig(true)}});
   picker.addEventListener("keydown",function(e){
     if(e.key==="Escape"&&picker.open){picker.open=false;picker.querySelector("summary").focus()}
   });
   reloadAccountConfig();
 }
 async function reloadAccountConfig(silent,force=false){
-  var id=selectedAccountId,selection=accountSelectionRevision;
-  try{
-    await readAccountConfig(id,force);
-  }catch(e){if(!silent&&selection===accountSelectionRevision&&id===selectedAccountId)showMessage("error",e.message)}
+  try{await readAccountConfig(force)}catch(e){if(!silent)showMessage("error",e.message)}
 }
-async function loadAccountInfo(){
-  if(!selectedAccountId||!selectedAccountScope)return;
-  var id=selectedAccountId,selection=accountSelectionRevision;
-  var requestId=++accountInfoRequestId,info=document.getElementById("accountStatus");
-  var quota=document.getElementById("accountDetailQuota"),error=document.getElementById("accountDetailError");
-  clearTimeout(accountInfoRepoll);accountInfoRepoll=null;lastAccountRefresh=Date.now();
+async function loadAccountInfo(state=fofaAccount){
+  if(!state.id||!state.scope)return;
+  clearTimeout(state.repoll);state.repoll=null;
+  if(!accountInfoVisible(state)){state.lastRefresh=0;return}
+  var id=state.id,requestId=++state.infoRequestId;
+  var error=state.view.error;
+  state.lastRefresh=Date.now();
   try{
     var data=await(await fetch(accountUrl("/api/info",id))).json();
-    if(data.success)syncAccountConfig(data.data,id,selection);
-    if(requestId!==accountInfoRequestId)return;
+    if(data.success)syncAccountConfig(data.data);
+    if(requestId!==state.infoRequestId)return;
     if(!data.success)throw new Error(formatApiError(data,"账户信息不可用"));
     var d=data.data;
-    if(d.cache_scope!==selectedAccountScope||d.account_id!==selectedAccountId)return;
-    if(d.pending_refresh)accountInfoRepoll=setTimeout(loadAccountInfo,2000);
-    renderAccountProfile(d);
-    renderAccountPicker(d.account_id,accountConfig.accounts);
-    quota.innerHTML=info.innerHTML=d.server_ok===null?"加载账号信息...":accountStatusHtml(d);
-    error.textContent=d.error||"";error.hidden=!d.error;
+    if(d.provider!==state.provider||d.cache_scope!==state.scope||d.account_id!==state.id)return;
+    state.info=d;
+    if(d.pending_refresh)state.repoll=setTimeout(function(){loadAccountInfo(state)},2000);
+    var username=rememberAccountUsername(d);
+    if(state===fofaAccount)renderFofaAvatar(d);
+    renderAccountOptions(state);
+    if(d.server_ok===null){
+      showAccountDetailMessage(state,"加载账号信息...");
+    }else{
+      renderAccountFacts(state,d,username);
+      showAccountDetailMessage(state,"");
+    }
+    error.textContent=d.error||"";error.title=error.textContent;error.hidden=!d.error;
+    renderAccountHeader();
   }catch(e){
-    if(requestId===accountInfoRequestId){
-      info.textContent="账户信息不可用";
-      error.textContent=e.message;error.hidden=false;
+    if(requestId===state.infoRequestId){
+      state.info={server_ok:null,error:true};
+      showAccountDetailMessage(state,"账户信息不可用");
+      error.textContent=e.message;error.title=e.message;error.hidden=false;
+      renderAccountHeader();
     }
   }finally{
-    if(requestId===accountInfoRequestId)updateLayout();
+    if(requestId===state.infoRequestId)updateLayout();
   }
 }
 function startAccountRefresh(){if(accountRefreshTimer||document.hidden)return;accountRefreshTimer=setInterval(function(){reloadAccountConfig(true)},ACCOUNT_CONFIG_INTERVAL)}
 function stopAccountRefresh(){if(accountRefreshTimer){clearInterval(accountRefreshTimer);accountRefreshTimer=null}}
 function onVisibilityChange(){if(document.hidden)stopAccountRefresh();else{reloadAccountConfig(true);startAccountRefresh()}}
 function executeSearch(forceRefresh){
-  var q=document.getElementById("queryInput").value.trim();
+  var q=document.getElementById("queryInput").value.trim(),account=searchAccount();
   if(!q||document.getElementById("searchBtn").disabled)return;
-  if(!selectedAccountId||(!selectedAccountScope&&currentMode!=="instant")){
-    showMessage("error",accountConfig?missingAccountMessage(accountConfig):"正在读取账号配置，请稍候");
+  if(!account.id||(!account.scope&&currentMode!=="instant")){
+    showMessage("error",accountConfig?missingAccountMessage(account):"正在读取账号配置，请稍候");
     reloadAccountConfig(true);return;
   }
   closeHistorySuggestions();addToHistory(q);
-  if(currentMode==="instant")doInstantSearch(q,!!forceRefresh);
+  if(currentMode==="instant")doInstantSearch(q,!!forceRefresh,account);
   else if(currentMode==="export")doDeepExport(q);
   else doBatchSearch(q);
 }
 function openIconModal(){var ov=document.getElementById("iconOverlay"),inp=document.getElementById("iconTargetInput");document.getElementById("iconModalError").style.display="none";inp.value="";inp.onkeydown=function(e){if(e.key==="Enter"){e.preventDefault();submitIconExtract()}else if(e.key==="Escape"){closeIconModal()}};ov.classList.add("show");setTimeout(function(){inp.focus()},50)}
 function closeIconModal(){document.getElementById("iconOverlay").classList.remove("show")}
 function iconModalError(msg){var el=document.getElementById("iconModalError");el.textContent=msg;el.style.display="block"}
-function submitIconExtract(){var inp=document.getElementById("iconTargetInput"),target=inp.value.trim();if(!target){iconModalError("请输入网站地址");return}var btn=document.getElementById("iconExtractBtn"),oldText=btn.textContent;btn.disabled=true;btn.textContent="提取中...";fetch("/api/icon",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:target})}).then(function(r){return r.json()}).then(function(data){if(!data.success){iconModalError(formatApiError(data,"icon 提取失败"));return}var hash=(data.data||{}).icon_hash;if(!hash){iconModalError("服务器返回数据缺少 icon_hash，请重试");return}var q='icon_hash="'+hash+'"';var qin=document.getElementById("queryInput");qin.value=q;autoResizeQueryInput();closeIconModal();qin.focus()}).catch(function(e){iconModalError("网络错误: "+e.message)}).finally(function(){btn.disabled=false;btn.textContent=oldText})}
+function submitIconExtract(){var inp=document.getElementById("iconTargetInput"),target=inp.value.trim();if(!target){iconModalError("请输入网站地址");return}var btn=document.getElementById("iconExtractBtn"),oldText=btn.textContent;btn.disabled=true;btn.textContent="提取中...";fetch("/api/icon",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:target})}).then(function(r){return r.json()}).then(function(data){if(!data.success){iconModalError(formatApiError(data,"icon 提取失败"));return}var hash=(data.data||{}).icon_hash;if(!hash){iconModalError("服务器返回数据缺少 icon_hash，请重试");return}var q='icon_hash="'+hash+'"';if(searchFormProvider!=="fofa"){searchForms.fofa.draft=q;return}var qin=document.getElementById("queryInput");qin.value=q;autoResizeQueryInput();closeIconModal();qin.focus()}).catch(function(e){iconModalError("网络错误: "+e.message)}).finally(function(){btn.disabled=false;btn.textContent=oldText})}
 function applyInstantResults(data){clearMessage();currentResults=data.data.results||[];currentColumns=data.data.columns||[];currentTotal=(data.data&&data.data.total)||0;var box=getScrollBox();if(box)box.scrollTop=0;renderResults(data.data)}
-async function readAccountConfig(id,force=false){
-  var selection=accountSelectionRevision;
-  var result=await(await fetch(accountUrl(force?"/api/config?reload=1":"/api/config",id))).json();
-  if(result.success)syncAccountConfig(result.data,id,selection);
-  else if(selection===accountSelectionRevision&&id===selectedAccountId)
-    throw new Error(formatApiError(result,"无法读取配置"));
+async function readAccountConfig(force=false){
+  var result=await(await fetch(force?"/api/config?reload=1":"/api/config")).json();
+  if(!result.success)throw new Error(formatApiError(result,"无法读取配置"));
+  syncAccountConfig(result.data);
 }
-async function doInstantSearch(query,forceRefresh){
+async function doInstantSearch(query,forceRefresh,account){
   var requestId=++instantSearchRequestId,generation=previewCacheGeneration;
-  var id=selectedAccountId,selection=accountSelectionRevision;
-  var params={query:query,size:parseInt(document.getElementById("instantSize").value)||100,fields:getSelectedFields(),full:document.getElementById("instantFull").checked};
+  var id=account.id,usingFofa=account===fofaAccount;
+  var sizeInput=document.getElementById(usingFofa?"instantSize":"instantHunterSize");
+  var params={query:query,size:parseInt(sizeInput.value)||100,fields:getSelectedFields(),full:usingFofa&&document.getElementById("instantFull").checked};
   clearResults();showMessage("info","查询中...");
   try{
-    await readAccountConfig(id);
+    await readAccountConfig();
     if(requestId!==instantSearchRequestId)return;
-    if(!accountConfig.configured){showMessage("error",missingAccountMessage(accountConfig));return}
-    var scope=selectedAccountScope;
+    if(!account.scope){showMessage("error",missingAccountMessage(account));return}
+    var scope=account.scope;
     if(previewCacheEnabled){
       var key=previewCacheKey(scope,params);
       if(forceRefresh)await deletePreviewCacheEntry(key);
@@ -869,10 +1201,10 @@ async function doInstantSearch(query,forceRefresh){
         var cached=await readPreviewCache(key);
         if(requestId!==instantSearchRequestId)return;
         if(cached&&previewCacheEnabled&&generation===previewCacheGeneration){
-          await readAccountConfig(id);
+          await readAccountConfig();
           if(requestId!==instantSearchRequestId)return;
-          if(!accountConfig.configured){showMessage("error",missingAccountMessage(accountConfig));return}
-          if(selectedAccountScope!==scope){showMessage("error","账号配置已更新，请重新查询");return}
+          if(!account.scope){showMessage("error",missingAccountMessage(account));return}
+          if(account.scope!==scope){showMessage("error","账号配置已更新，请重新查询");return}
         }
         if(previewCacheEnabled&&generation===previewCacheGeneration){
           notePreviewCacheLookup(!!cached);
@@ -882,26 +1214,26 @@ async function doInstantSearch(query,forceRefresh){
     }
     if(requestId!==instantSearchRequestId)return;
     var data=await(await fetch(accountUrl("/api/search",id),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)})).json();
-    if(!data.success)syncAccountConfig(data.data,id,selection);
+    if(!data.success)syncAccountConfig(data.data);
     if(requestId!==instantSearchRequestId){
-      if(data.success&&data.data.account_id===selectedAccountId&&data.data.cache_scope===selectedAccountScope)loadAccountInfo();
+      if(data.success&&data.data.account_id===account.id&&data.data.cache_scope===account.scope)loadAccountInfo(account);
       return;
     }
-    await readAccountConfig(id);
+    await readAccountConfig();
     if(requestId!==instantSearchRequestId)return;
-    if(!accountConfig.configured){showMessage("error",missingAccountMessage(accountConfig));return}
+    if(!account.scope){showMessage("error",missingAccountMessage(account));return}
     var responseScope=data.success?data.data.cache_scope:scope;
-    if(selectedAccountScope!==responseScope||(data.success&&data.data.account_id!==id)){
+    if(account.scope!==responseScope||(data.success&&(data.data.account_id!==id||data.data.provider!==account.provider))){
       showMessage("error","账号配置已更新，请重新查询");return;
     }
     if(!data.success){
       showMessage("error",formatApiError(data,"搜索失败"));return;
     }
-    loadAccountInfo();
+    loadAccountInfo(account);
     var saved=writePreviewCache(previewCacheKey(responseScope,params),data.data,generation);
     applyInstantResults(data);setPreviewCacheSource("实时查询");
     saved.then(function(status){
-      if(requestId===instantSearchRequestId&&previewRendered&&selectedAccountScope===responseScope){
+      if(requestId===instantSearchRequestId&&previewRendered&&account.scope===responseScope){
         setPreviewCacheSource(status==="stored"?"实时查询 · 已缓存":status==="too_large"?"实时查询 · 结果超过 5 MiB，未缓存":status==="unavailable"?"实时查询 · 浏览器缓存不可用":"实时查询");
       }
     });
@@ -928,25 +1260,34 @@ function cancelExport(){if(exportTaskId)document.getElementById("cancelOverlay")
 function confirmCancel(save){if(!exportTaskId)return;document.getElementById("cancelOverlay").classList.remove("show");var discard=save?"0":"1";document.getElementById("exportPanelState").textContent="取消中";document.getElementById("exportPanelActions").innerHTML="";document.getElementById("exportPanelMessage").textContent="取消请求已发送，正在等待当前请求结束...";fetch("/api/progress/cancel?task_id="+exportTaskId+"&discard="+discard,{method:"POST"})}
 function hideCancelConfirm(){document.getElementById("cancelOverlay").classList.remove("show")}
 function downloadExport(format){if(!exportTaskId)return;fetch("/api/export/download?task_id="+exportTaskId+"&format="+format).then(function(r){if(!r.ok)return r.json().then(function(j){throw new Error(j.error||("HTTP "+r.status))});var cd=r.headers.get("Content-Disposition")||"",m=cd.match(/filename="([^"]*)"/),name=m&&m[1]?m[1]:("fofa_export."+format);return r.blob().then(function(b){var u=URL.createObjectURL(b),a=document.createElement("a");a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u)},1000)})}).catch(function(e){showMessage("error","下载失败: "+e.message)})}
-function renderResults(data){var area=document.getElementById("resultsArea"),rows=data.results||[],table=document.getElementById("resultsTable"),empty=document.getElementById("emptyState");previewRendered=true;syncModeContent();var pickBtns='<button class="mini-btn" id="pickFilterBtn" onclick="enterPickMode(\'filter\')">不看</button><button class="mini-btn" id="pickQueryBtn" onclick="enterPickMode(\'query\')">选取查询</button>';var actions=rows.length>0?'<div class="stats-actions"><span class="preview-status" id="previewStatus"></span>'+pickBtns+'<button class="mini-btn" onclick="exportPreview(&quot;csv&quot;)">导出 CSV</button><button class="mini-btn" onclick="exportPreview(&quot;json&quot;)">JSON</button><button class="mini-btn" onclick="exportPreview(&quot;txt&quot;)">TXT</button></div>':(excludedFilters.length?'<div class="stats-actions"><span class="preview-status" id="previewStatus"></span></div>':"");document.getElementById("statsBar").innerHTML='<div class="stats-metrics"><span class="stat-item"><span class="stat-dot" style="background:var(--accent)"></span>总计: <span class="stat-value">'+(data.total||0).toLocaleString()+'</span></span><span class="stat-item"><span class="stat-dot" style="background:var(--success)"></span>独立IP: <span class="stat-value">'+(data.unique_ips||0).toLocaleString()+'</span></span><span class="stat-item"><span class="stat-dot" style="background:var(--warning)"></span>结果: <span class="stat-value">'+rows.length.toLocaleString()+'</span></span></div>'+actions;var cols=data.columns||[];if(cols.length===0&&rows.length>0)cols=Object.keys(rows[0]);currentColumns=cols;if(rows.length===0){table.style.display="none";empty.style.display="block";empty.textContent=excludedFilters.length?"所有结果已被「不看」排除，移除排除项可恢复显示。":((data.total||0)>0?"当前预览没有返回记录，可调大数量或更换字段后重试。":"没有匹配结果。");document.querySelector("#resultsTable thead").innerHTML="";document.querySelector("#resultsTable tbody").innerHTML="";updateLayout();return}table.style.display="table";empty.style.display="none";var thead="";cols.forEach(function(col){var sc=sortColumn===col?" sorted":"";thead+="<th class=\""+sc+"\" onclick=\"sortBy('"+escHtml(col)+"')\">"+(sortColumn===col?(sortAsc?"▲ ":"▼ "):"")+escHtml(col)+"</th>"});document.querySelector("#resultsTable thead").innerHTML="<tr>"+thead+"</tr>";currentView=rows;vsLastWindow=null;stabilizeColumnWidths();setupVirtualScroll();updateLayout();renderVirtual()}
+function renderResults(data){var area=document.getElementById("resultsArea"),rows=data.results||[],table=document.getElementById("resultsTable"),empty=document.getElementById("emptyState");previewRendered=true;syncModeContent();var pickBtns='<button class="mini-btn" id="pickFilterBtn" onclick="enterPickMode(\'filter\')">不看</button>';
+  if(instantProvider==="fofa")pickBtns+='<button class="mini-btn" id="pickQueryBtn" onclick="enterPickMode(\'query\')">选取查询</button>';
+  var actions=rows.length>0?'<div class="stats-actions"><span class="preview-status" id="previewStatus"></span>'+pickBtns+'<button class="mini-btn" onclick="exportPreview(&quot;csv&quot;)">导出 CSV</button><button class="mini-btn" onclick="exportPreview(&quot;json&quot;)">JSON</button><button class="mini-btn" onclick="exportPreview(&quot;txt&quot;)">TXT</button></div>':(excludedFilters.length?'<div class="stats-actions"><span class="preview-status" id="previewStatus"></span></div>':"");document.getElementById("statsBar").innerHTML='<div class="stats-metrics"><span class="stat-item"><span class="stat-dot" style="background:var(--accent)"></span>总计: <span class="stat-value">'+(data.total||0).toLocaleString()+'</span></span><span class="stat-item"><span class="stat-dot" style="background:var(--success)"></span>独立IP: <span class="stat-value">'+(data.unique_ips||0).toLocaleString()+'</span></span><span class="stat-item"><span class="stat-dot" style="background:var(--warning)"></span>结果: <span class="stat-value">'+rows.length.toLocaleString()+'</span></span></div>'+actions;var cols=data.columns||[];if(cols.length===0&&rows.length>0)cols=Object.keys(rows[0]);currentColumns=cols;if(rows.length===0){table.style.display="none";empty.style.display="block";empty.textContent=excludedFilters.length?"所有结果已被「不看」排除，移除排除项可恢复显示。":((data.total||0)>0?"当前预览没有返回记录，可调大数量或更换字段后重试。":"没有匹配结果。");document.querySelector("#resultsTable thead").innerHTML="";document.querySelector("#resultsTable tbody").innerHTML="";updateLayout();return}table.style.display="table";empty.style.display="none";var thead="";cols.forEach(function(col){var sc=sortColumn===col?" sorted":"";thead+="<th class=\""+sc+"\" onclick=\"sortBy('"+escHtml(col)+"')\">"+(sortColumn===col?(sortAsc?"▲ ":"▼ "):"")+escHtml(col)+"</th>"});document.querySelector("#resultsTable thead").innerHTML="<tr>"+thead+"</tr>";currentView=rows;vsLastWindow=null;stabilizeColumnWidths();setupVirtualScroll();updateLayout();renderVirtual()}
 function buildUrl(host,protocol,port){host=host==null?"":String(host);if(!host)return"";if(host.indexOf("http")===0)return host;var hasPort=false,rb=host.lastIndexOf("]"),tail=rb>=0?host.slice(rb+1):host,colon=tail.lastIndexOf(":");if(colon>=0&&(rb>=0||host.indexOf(":")===colon)){var ps=tail.slice(colon+1),n=+ps;hasPort=/^\d+$/.test(ps)&&n<=65535}port=port==null||port===""?"":String(port);protocol=protocol?String(protocol).toLowerCase():(port==="443"||port==="8443"||port==="4443"?"https":"http");if(protocol.indexOf(",")>-1)protocol=protocol.split(",")[0];if(!hasPort&&port){if((protocol==="http"&&port==="80")||(protocol==="https"&&port==="443"))return protocol+"://"+host;return protocol+"://"+host+":"+port}return protocol+"://"+host}
-function buildRowsHtml(pageRows,cols){var html="";pageRows.forEach(function(row){html+="<tr>";cols.forEach(function(col){var val=row[col]!==undefined?row[col]:"",cls=(col==="ip"||col==="port"||col==="host")?" mono":"";if((col==="host"||col==="url")&&val){var url=buildUrl(val,row.protocol,row.port);html+='<td class="'+escAttr(cls)+'"><a href="'+escAttr(url)+'" target="_blank" rel="noopener">'+escHtml(val)+"</a></td>"}else html+='<td class="'+escAttr(cls)+'" title="'+escAttr(val)+'">'+escHtml(val)+"</td>"});html+="</tr>"});return html}
+function buildRowsHtml(pageRows,cols){var html="";pageRows.forEach(function(row){html+="<tr>";cols.forEach(function(col){var val=previewValue(row[col]),cls=(col==="ip"||col==="port"||col==="host")?" mono":"";if((col==="host"||col==="url")&&val&&(instantProvider==="fofa"||/^https?:\/\//i.test(val))){var url=instantProvider==="hunter"?val:buildUrl(val,row.protocol,row.port);html+='<td class="'+escAttr(cls)+'"><a href="'+escAttr(url)+'" target="_blank" rel="noopener">'+escHtml(val)+"</a></td>"}else html+='<td class="'+escAttr(cls)+'" title="'+escAttr(val)+'">'+escHtml(val)+"</td>"});html+="</tr>"});return html}
 function getScrollBox(){return document.getElementById("resultsTable").parentElement}
 function measureRowHeight(){var cols=currentColumns,probe=currentView[0]||{},tbody=document.querySelector("#resultsTable tbody");var n=Math.min(8,currentView.length||1),rows=[];for(var k=0;k<n;k++)rows.push(probe);tbody.innerHTML=buildRowsHtml(rows,cols);vsLastWindow=null;var h=tbody.offsetHeight;return h>0?h/n:31}
 var colWidthsRef=null;var fitToWindow=true;function toggleFitToWindow(el){fitToWindow=el.checked;colWidthsRef=null;stabilizeColumnWidths();renderVirtual()}function stabilizeColumnWidths(){var table=document.getElementById("resultsTable");var oldCg=table.querySelector("colgroup");if(colWidthsRef===currentResults&&oldCg)return;colWidthsRef=currentResults;var cols=currentColumns;if(oldCg)oldCg.remove();if(!cols.length||!currentResults.length){table.style.tableLayout="";table.style.width="";return}var tbody=document.querySelector("#resultsTable tbody");var probeRows=currentResults.slice(0,Math.min(100,currentResults.length));tbody.innerHTML=buildRowsHtml(probeRows,cols);var firstRow=tbody.querySelector("tr");if(!firstRow){table.style.tableLayout="";table.style.width="";return}table.style.width="auto";table.style.tableLayout="auto";var stackH=tbody.offsetHeight;if(stackH>0&&probeRows.length>1){var eff=stackH/probeRows.length;if(eff>0)rowHeight=eff}else{var h=firstRow.offsetHeight;if(h>0)rowHeight=h}var widths=[];firstRow.querySelectorAll("td").forEach(function(td){widths.push(td.offsetWidth)});table.style.width="";var cg=document.createElement("colgroup");if(fitToWindow){var total=0;widths.forEach(function(w){total+=w});cols.forEach(function(col,i){var el=document.createElement("col");var w=widths[i]||100;el.style.width=total>0?((w/total)*100).toFixed(3)+"%":w+"px";cg.appendChild(el)})}else{cols.forEach(function(col,i){var el=document.createElement("col");el.style.width=(widths[i]||100)+"px";cg.appendChild(el)})}table.insertBefore(cg,table.firstChild);table.style.tableLayout="fixed";vsLastWindow=null}
 function renderVirtual(){var box=getScrollBox();if(!box)return;var total=currentView.length,tbody=document.querySelector("#resultsTable tbody");if(total===0){if(tbody.childNodes.length)tbody.innerHTML="";vsLastWindow=null;return}if(!rowHeight)rowHeight=measureRowHeight();var cols=currentColumns,vh=box.clientHeight||parseFloat(box.style.maxHeight)||0;if(vh<=0)return;var st=box.scrollTop;var start=Math.max(0,Math.floor(st/rowHeight)-OVERSCAN);var end=Math.min(total,Math.ceil((st+vh)/rowHeight)+OVERSCAN);if(vsLastWindow&&vsLastWindow[0]===start&&vsLastWindow[1]===end&&vsLastWindow[2]===cols.length)return;if(!vsLastWindow){tbody.innerHTML=""}else if(vsLastWindow[2]!==cols.length){tbody.innerHTML=""}if(!tbody.childNodes.length){tbody.appendChild(document.createElement("tr"));tbody.appendChild(document.createElement("tr"))}var topSpacer=tbody.firstChild,bottomSpacer=tbody.lastChild;var need=2+(end-start);while(tbody.childNodes.length>need)tbody.removeChild(bottomSpacer.previousSibling);while(tbody.childNodes.length<need)tbody.insertBefore(document.createElement("tr"),bottomSpacer);topSpacer.style.height=(start*rowHeight)+"px";topSpacer.style.padding="0";topSpacer.style.border="0";if(topSpacer._striped!==false){topSpacer.classList.remove("vs-stripe");topSpacer._striped=false}topSpacer._idx=null;var tds=topSpacer.childNodes;while(tds.length>1)topSpacer.removeChild(tds.lastChild);if(!tds.length){var td=document.createElement("td");td.colSpan=cols.length;td.style.padding="0";td.style.border="0";topSpacer.appendChild(td)}else{tds[0].colSpan=cols.length;tds[0].style.padding="0";tds[0].style.border="0";if(tds[0].innerHTML)tds[0].innerHTML=""}bottomSpacer.style.height=((total-end)*rowHeight)+"px";bottomSpacer.style.padding="0";bottomSpacer.style.border="0";if(bottomSpacer._striped!==false){bottomSpacer.classList.remove("vs-stripe");bottomSpacer._striped=false}bottomSpacer._idx=null;var btds=bottomSpacer.childNodes;while(btds.length>1)bottomSpacer.removeChild(btds.lastChild);if(!btds.length){var btd=document.createElement("td");btd.colSpan=cols.length;btd.style.padding="0";btd.style.border="0";bottomSpacer.appendChild(btd)}else{btds[0].colSpan=cols.length;btds[0].style.padding="0";btds[0].style.border="0";if(btds[0].innerHTML)btds[0].innerHTML=""}var dataNodes=[];for(var k=1;k<tbody.childNodes.length-1;k++)dataNodes.push(tbody.childNodes[k]);var stale=[];for(var k=0;k<dataNodes.length;k++){var n=dataNodes[k];if(n._idx>=start&&n._idx<end){}else{stale.push(n)}}var stalePos=0;for(var i=start;i<end;i++){var match=null;for(var k=0;k<dataNodes.length;k++){var n=dataNodes[k];if(n._idx===i){match=n;break}}if(match){tbody.insertBefore(match,bottomSpacer)}else{var reuse=stalePos<stale.length?stale[stalePos++]:null;if(reuse){updateRowNode(reuse,currentView[i],cols,i);reuse._idx=i;tbody.insertBefore(reuse,bottomSpacer)}else{var fresh=document.createElement("tr");updateRowNode(fresh,currentView[i],cols,i);fresh._idx=i;tbody.insertBefore(fresh,bottomSpacer)}}}vsLastWindow=[start,end,cols.length]}
-function updateRowNode(tr,row,cols,rowIndex){if(tr.style.height)tr.style.height="";if(tr.style.padding)tr.style.padding="";if(tr.style.border)tr.style.border="";var striped=rowIndex%2===1;if(tr._striped!==striped){tr.classList.toggle("vs-stripe",striped);tr._striped=striped}var need=cols.length,cells=tr.childNodes;while(cells.length>need)tr.removeChild(cells.lastChild);for(var c=0;c<need;c++){var col=cols[c],val=row[col]!==undefined?row[col]:"",isLink=(col==="host"||col==="url")&&val,cls=(col==="ip"||col==="port"||col==="host")?" mono":"",td=cells[c];if(!td){td=document.createElement("td");tr.appendChild(td)}else{if(td.style.padding)td.style.padding="";if(td.style.border)td.style.border="";if(td.style.height)td.style.height="";if(td.colSpan&&td.colSpan!==1)td.colSpan=1}if(td.className!==cls)td.className=cls;var url=buildUrl(val,row.protocol,row.port);if(isLink){var a=td.firstChild;if(!a||a.tagName!=="A"){td.innerHTML="";a=document.createElement("a");a.target="_blank";a.rel="noopener";td.appendChild(a)}if(a.getAttribute("href")!==url)a.setAttribute("href",url);if(a.textContent!==val)a.textContent=val}else{var n=td.firstChild;if(td.childNodes.length!==1||n.nodeType!==3){td.innerHTML="";td.appendChild(document.createTextNode(val))}else if(n.nodeValue!==val){n.nodeValue=val}if(td.getAttribute("title")!==val)td.setAttribute("title",val)}}}
+function updateRowNode(tr,row,cols,rowIndex){if(tr.style.height)tr.style.height="";if(tr.style.padding)tr.style.padding="";if(tr.style.border)tr.style.border="";var striped=rowIndex%2===1;if(tr._striped!==striped){tr.classList.toggle("vs-stripe",striped);tr._striped=striped}var need=cols.length,cells=tr.childNodes;while(cells.length>need)tr.removeChild(cells.lastChild);for(var c=0;c<need;c++){var col=cols[c],val=previewValue(row[col]),isLink=(col==="host"||col==="url")&&val&&(instantProvider==="fofa"||/^https?:\/\//i.test(val)),cls=(col==="ip"||col==="port"||col==="host")?" mono":"",td=cells[c];if(!td){td=document.createElement("td");tr.appendChild(td)}else{if(td.style.padding)td.style.padding="";if(td.style.border)td.style.border="";if(td.style.height)td.style.height="";if(td.colSpan&&td.colSpan!==1)td.colSpan=1}if(td.className!==cls)td.className=cls;if(isLink){var url=instantProvider==="hunter"?val:buildUrl(val,row.protocol,row.port);var a=td.firstChild;if(!a||a.tagName!=="A"){td.innerHTML="";a=document.createElement("a");a.target="_blank";a.rel="noopener";td.appendChild(a)}if(a.getAttribute("href")!==url)a.setAttribute("href",url);if(a.textContent!==val)a.textContent=val}else{var n=td.firstChild;if(td.childNodes.length!==1||n.nodeType!==3){td.innerHTML="";td.appendChild(document.createTextNode(val))}else if(n.nodeValue!==val){n.nodeValue=val}if(td.getAttribute("title")!==val)td.setAttribute("title",val)}}}
 function setupVirtualScroll(){var box=getScrollBox();if(!box||box._vsBound)return;box._vsBound=true;var tick=false,scrollTimer=null;var table=document.getElementById("resultsTable");box.addEventListener("scroll",function(){if(table)table.classList.add("scrolling");if(scrollTimer)clearTimeout(scrollTimer);scrollTimer=setTimeout(function(){scrollTimer=null;if(table)table.classList.remove("scrolling")},180);if(tick)return;tick=true;requestAnimationFrame(function(){tick=false;renderVirtual()})})}
 function previewTimestamp(){return new Date().toISOString().replace(/[-:]/g,"").replace(/\..+/,"").replace("T","_")}
 function previewColumns(){return currentColumns.length?currentColumns:Object.keys(currentResults[0]||{})}
-function previewRows(){var cols=previewColumns(),src=currentResults;if(excludedFilters.length){src=src.filter(function(r){return !excludedFilters.some(function(f){return String(r[f.field]||"")===String(f.value)})})}return src.map(function(row){var out={};cols.forEach(function(col){out[col]=row[col]!==undefined&&row[col]!==null?row[col]:""});return out})}
-function csvCell(v){var s=v===undefined||v===null?"":String(v);return /[",\r\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s}
+function previewValue(value){return value==null?"":(typeof value==="object"?JSON.stringify(value):String(value))}
+function filteredPreviewRows(){
+  if(!excludedFilters.length)return currentResults;
+  return currentResults.filter(function(row){
+    return !excludedFilters.some(function(filter){return previewValue(row[filter.field]).trim()===filter.value});
+  });
+}
+function previewRows(src){var cols=previewColumns();return src.map(function(row){var out={};cols.forEach(function(col){out[col]=row[col]!==undefined&&row[col]!==null?row[col]:""});return out})}
+function csvCell(v){var s=previewValue(v);return /[",\r\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s}
 function previewUrl(row){var val=row.url||row.link||row.host||"";if(!val&&row.ip)val=row.ip;if(val&&row.host&&String(val).indexOf("http")!==0)val=buildUrl(val,row.protocol,row.port);return val}
 function downloadPreviewBlob(content,filename,type){var blob=new Blob([content],{type:type}),url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url)},1000)}
 function showPreviewStatus(text){var el=document.getElementById("previewStatus");if(el){el.textContent=text;updateLayout()}}
-function exportPreview(format){if(!currentResults.length){showMessage("error","当前预览没有可导出的结果");return}var cols=previewColumns(),rows=previewRows(),ts=previewTimestamp(),content="",filename="fofatoto_preview_"+ts+"."+format,type="text/plain;charset=utf-8";var src=currentResults;if(excludedFilters.length){src=src.filter(function(r){return !excludedFilters.some(function(f){return String(r[f.field]||"")===String(f.value)})})}var exportedCount=0;if(format==="csv"){content="\ufeff"+[cols.map(csvCell).join(",")].concat(rows.map(function(row){return cols.map(function(col){return csvCell(row[col])}).join(",")})).join("\r\n")+"\r\n";type="text/csv;charset=utf-8";exportedCount=rows.length}else if(format==="json"){content=JSON.stringify(rows,null,2)+"\n";type="application/json;charset=utf-8";exportedCount=rows.length}else{var values;if(cols.length===1&&cols[0]==="ip")values=src.map(function(row){return row.ip||""});else if(cols.length===1&&cols[0]==="domain")values=src.map(function(row){return row.domain||""});else values=src.map(previewUrl);values=values.filter(function(v){return v});exportedCount=values.length;content=values.join("\n")+"\n"}downloadPreviewBlob(content,filename,type);clearMessage();showPreviewStatus("已导出 "+exportedCount.toLocaleString()+" 条")}
+function exportPreview(format){if(!currentResults.length){showMessage("error","当前预览没有可导出的结果");return}var src=filteredPreviewRows(),cols=previewColumns(),rows=previewRows(src),ts=previewTimestamp(),content="",filename="fofatoto_preview_"+ts+"."+format,type="text/plain;charset=utf-8";var exportedCount=0;if(format==="csv"){content="\ufeff"+[cols.map(csvCell).join(",")].concat(rows.map(function(row){return cols.map(function(col){return csvCell(row[col])}).join(",")})).join("\r\n")+"\r\n";type="text/csv;charset=utf-8";exportedCount=rows.length}else if(format==="json"){content=JSON.stringify(rows,null,2)+"\n";type="application/json;charset=utf-8";exportedCount=rows.length}else{var values;if(cols.length===1&&cols[0]==="ip")values=src.map(function(row){return row.ip||""});else if(cols.length===1&&cols[0]==="domain")values=src.map(function(row){return row.domain||""});else values=src.map(previewUrl);values=values.filter(function(v){return v});exportedCount=values.length;content=values.join("\n")+"\n"}downloadPreviewBlob(content,filename,type);clearMessage();showPreviewStatus("已导出 "+exportedCount.toLocaleString()+" 条")}
 function sortValueCompare(a,b){var na=Number(a),nb=Number(b);if(a!==""&&b!==""&&!isNaN(na)&&!isNaN(nb))return na<nb?-1:(na>nb?1:0);return a<b?-1:(a>b?1:0)}
-function sortBy(col){if(sortColumn===col){sortAsc=!sortAsc}else{sortColumn=col;sortAsc=true}currentResults.sort(function(a,b){var r=sortValueCompare(a[col]||"",b[col]||"");return sortAsc?r:-r});renderCurrentView()}
+function sortBy(col){if(sortColumn===col){sortAsc=!sortAsc}else{sortColumn=col;sortAsc=true}currentResults.sort(function(a,b){var r=sortValueCompare(previewValue(a[col]),previewValue(b[col]));return sortAsc?r:-r});renderCurrentView()}
 var pickModeActive=false,pickModeAction="query",excludedFilters=[];
 function enterPickMode(mode){if(!currentResults.length){showMessage("error","当前预览没有可选取的结果");return}if(pickModeActive)return;pickModeActive=true;pickModeAction=mode;var t=document.getElementById("resultsTable");t.classList.add("picking");var bId=mode==="filter"?"pickFilterBtn":"pickQueryBtn",b=document.getElementById(bId);if(b)b.classList.add("pick-active");t.addEventListener("click",pickTableClick,true);document.addEventListener("keydown",pickKeyHandler);showPreviewStatus(mode==="filter"?"不看：点击单元格排除该值，Esc 取消":"加入查询：点击单元格选取值加入查询，Esc 取消")}
 function exitPickMode(){if(!pickModeActive)return;pickModeActive=false;var t=document.getElementById("resultsTable");if(t){t.classList.remove("picking");t.removeEventListener("click",pickTableClick,true)}["pickFilterBtn","pickQueryBtn"].forEach(function(id){var b=document.getElementById(id);if(b)b.classList.remove("pick-active")});document.removeEventListener("keydown",pickKeyHandler);showPreviewStatus(excludedFilters.length?("已排除 "+excludedFilters.length+" 项"):"")}
@@ -956,13 +1297,41 @@ function applyQueryPick(field,value){var safe=value.replace(/"/g,'\\"');var frag
 function addExclusion(field,value){for(var i=0;i<excludedFilters.length;i++){if(excludedFilters[i].field===field&&excludedFilters[i].value===value)return}excludedFilters.push({field:field,value:value});renderCurrentView()}
 function removeExclusion(index){if(index<0||index>=excludedFilters.length)return;excludedFilters.splice(index,1);renderCurrentView()}
 function renderExclusionChips(){var c=document.getElementById("exclusionChips");if(!c)return;var h="";excludedFilters.forEach(function(f,i){h+='<span class="exc-chip">不看 '+escHtml(f.field)+'="'+escHtml(f.value)+'"<span class="exc-x" onclick="removeExclusion('+i+')">&times;</span></span>'});c.innerHTML=h}
-function renderCurrentView(){var view=currentResults,ips={};if(excludedFilters.length){view=currentResults.filter(function(r){return !excludedFilters.some(function(f){return String(r[f.field]||"")===String(f.value)})})}view.forEach(function(r){if(r.ip)ips[r.ip]=1});renderResults({results:view,columns:currentColumns,total:currentTotal,unique_ips:Object.keys(ips).length});renderExclusionChips();if(excludedFilters.length)showPreviewStatus("已排除 "+excludedFilters.length+" 项，显示 "+view.length+"/"+currentResults.length)}
+function renderCurrentView(){var view=filteredPreviewRows(),ips={};view.forEach(function(r){if(r.ip)ips[r.ip]=1});renderResults({results:view,columns:currentColumns,total:currentTotal,unique_ips:Object.keys(ips).length});renderExclusionChips();if(excludedFilters.length)showPreviewStatus("已排除 "+excludedFilters.length+" 项，显示 "+view.length+"/"+currentResults.length)}
 function toggleSettings(e){if(e)e.stopPropagation();var p=document.getElementById("settingsPopup");p.classList.toggle("show");if(p.classList.contains("show")){loadPreviewCacheStats();updatePreviewCacheStats();cleanPreviewCache()}}
 function toggleLogoutItem(show){var b=document.getElementById("logoutBtn");if(b)b.style.display=show?"block":"none"}
 function logoutWebAuth(){fetch("/api/auth/logout",{method:"POST"}).then(function(r){return r.json()}).then(function(){location.href="/"}).catch(function(){location.href="/"})}
 function clearResults(){exitPickMode();excludedFilters=[];currentView=[];rowHeight=0;vsLastWindow=null;renderExclusionChips();previewRendered=false;document.getElementById("resultsArea").style.display="none";document.getElementById("resultsTable").style.display="table";document.getElementById("emptyState").style.display="none";document.querySelector("#resultsTable thead").innerHTML="";document.querySelector("#resultsTable tbody").innerHTML="";currentResults=[];currentColumns=[];currentTotal=0;sortColumn=null;setPreviewCacheSource("");updateLayout()}
 function updateShellHeight(){var header=document.querySelector(".header");if(header)document.documentElement.style.setProperty("--header-height",Math.ceil(header.getBoundingClientRect().height)+"px")}
-function updateLayout(){syncModeContent();updateShellHeight();fitHistoryDropdown();fitResultsHeight()}
+function showAccountPane(provider){accountPopupProvider=provider;positionAccountPopup()}
+function toggleAccountPopupDetails(){accountPopupShowsDetails=!accountPopupShowsDetails;positionAccountPopup()}
+function positionAccountPopup(){
+  var picker=document.getElementById("accountPicker");
+  if(!picker.open)return;
+  var popup=picker.querySelector(".account-popup"),trigger=picker.querySelector("summary");
+  var viewport=document.documentElement,margin=14;
+  var headerBottom=Math.ceil(document.querySelector(".header").getBoundingClientRect().bottom);
+  var top=headerBottom+8,compact=viewport.clientHeight-top-margin<260;
+  var both=fofaAccount.accounts.length&&accountSelections.hunter.accounts.length;
+  var layout=both?(viewport.clientWidth<552+2*margin?"tabs":"columns"):"single";
+  if(!accountSelections[accountPopupProvider].accounts.length)accountPopupProvider=fofaAccount.accounts.length?"fofa":"hunter";
+  popup.dataset.layout=layout;
+  popup.dataset.provider=accountPopupProvider;
+  popup.dataset.compact=String(compact);
+  for(const state of Object.values(accountSelections)){
+    document.getElementById(state.provider+"AccountTab").setAttribute("aria-pressed",String(state.provider===accountPopupProvider));
+  }
+  var hasDetails=layout==="tabs"?!!accountSelections[accountPopupProvider].scope:Object.values(accountSelections).some(function(state){return state.scope});
+  var details=compact&&hasDetails&&accountPopupShowsDetails;
+  popup.dataset.view=details?"details":"accounts";
+  var toggle=document.getElementById("accountDetailsToggle");
+  toggle.hidden=!compact||!hasDetails;
+  toggle.textContent=details?"返回账号选择":"查看详情";
+  var box=popup.getBoundingClientRect();
+  popup.style.left=Math.max(margin,Math.min(trigger.getBoundingClientRect().left,viewport.clientWidth-box.width-margin))+"px";
+  popup.style.top=Math.max(margin,Math.min(top,viewport.clientHeight-box.height-margin))+"px";
+}
+function updateLayout(){syncModeContent();updateShellHeight();positionAccountPopup();fitHistoryDropdown();fitResultsHeight()}
 function shellBottom(){var shell=document.querySelector(".container");return shell?shell.getBoundingClientRect().bottom:window.innerHeight}
 function fitResultsHeight(){var area=document.getElementById("resultsArea"),box=document.querySelector("#resultsArea .table-container");if(!area||!box||area.style.display==="none")return;var rect=box.getBoundingClientRect(),pad=window.innerWidth<=760?12:24,minH=window.innerHeight<560?120:180,loading=document.getElementById("queryLoading"),loadingH=loading&&!loading.hidden?loading.offsetHeight+12:0,available=shellBottom()-rect.top-pad-2-loadingH;box.style.maxHeight=Math.max(minH,available)+"px"}
 function showMessage(type,text){var el=document.getElementById(type==="info"?"queryLoading":"queryFeedback"),other=document.getElementById(type==="info"?"queryFeedback":"queryLoading");other.textContent="";other.hidden=true;el.textContent=text;el.classList.toggle("error",type==="error");el.hidden=false;updateLayout()}
@@ -972,15 +1341,19 @@ function saveHistory(history){localStorage.setItem("fofa_query_history",JSON.str
 function getShowHistory(){try{return localStorage.getItem("fofa_show_history")!=="0"}catch(e){return true}}
 function setShowHistory(v){try{localStorage.setItem("fofa_show_history",v?"1":"0")}catch(e){}}
 function toggleShowHistory(el){setShowHistory(el.checked);if(!el.checked)closeHistorySuggestions()}
-function addToHistory(query){try{var history=getHistory();history=history.filter(function(h){return h.query!==query});history.unshift({query:query,mode:currentMode});if(history.length>50)history=history.slice(0,50);saveHistory(history)}catch(e){}}
+function addToHistory(query){try{var history=getHistory();history=history.filter(function(h){return h.query!==query||(h.provider||"fofa")!==searchFormProvider});history.unshift({query:query,mode:currentMode,provider:searchFormProvider});if(history.length>50)history=history.slice(0,50);saveHistory(history)}catch(e){}}
 function fitHistoryDropdown(){var dd=document.getElementById("historyDropdown");if(!dd||!dd.classList.contains("show"))return;var rect=dd.getBoundingClientRect(),minH=window.innerHeight<520?120:160,maxH=Math.max(minH,shellBottom()-rect.top-12);dd.style.maxHeight=Math.min(320,maxH)+"px"}
-function renderHistorySuggestions(showAll){var dd=document.getElementById("historyDropdown"),input=document.getElementById("queryInput");if(!dd||!input)return false;if(!getShowHistory())return false;var q=showAll?"":input.value.trim().toLowerCase(),history=getHistory(),items=[];history.forEach(function(h,i){if(!q||String(h.query||"").toLowerCase().indexOf(q)>-1)items.push({item:h,index:i})});historyVisibleItems=items.slice(0,20);historyActiveIndex=-1;if(!historyVisibleItems.length){closeHistorySuggestions();return false}var html="";historyVisibleItems.forEach(function(entry){var h=entry.item,ml=h.mode==="instant"?"即":(h.mode==="export"?"深":"批");html+='<div class="history-item" data-history-index="'+entry.index+'" onclick="insertHistory('+entry.index+')"><span class="query-text" title="'+escAttr(h.query)+'">['+ml+"] "+escHtml(h.query)+'</span><span class="history-actions"><button class="h-act del" onclick="event.stopPropagation();deleteHistory('+entry.index+')">删除</button></span></div>'});dd.innerHTML=html;dd.classList.add("show");fitHistoryDropdown();return true}
+function renderHistorySuggestions(showAll){var dd=document.getElementById("historyDropdown"),input=document.getElementById("queryInput");if(!dd||!input)return false;if(!getShowHistory())return false;var q=showAll?"":input.value.trim().toLowerCase(),history=getHistory(),items=[];history.forEach(function(h,i){if((h.provider||"fofa")===searchFormProvider&&(!q||String(h.query||"").toLowerCase().indexOf(q)>-1))items.push({item:h,index:i})});historyVisibleItems=items.slice(0,20);historyActiveIndex=-1;if(!historyVisibleItems.length){closeHistorySuggestions();return false}var html="";historyVisibleItems.forEach(function(entry){var h=entry.item,ml=h.mode==="instant"?"即":(h.mode==="export"?"深":"批");html+='<div class="history-item" data-history-index="'+entry.index+'" onclick="insertHistory('+entry.index+')"><span class="query-text" title="'+escAttr(h.query)+'">['+ml+"] "+escHtml(h.query)+'</span><span class="history-actions"><button class="h-act del" onclick="event.stopPropagation();deleteHistory('+entry.index+')">删除</button></span></div>'});dd.innerHTML=html;dd.classList.add("show");fitHistoryDropdown();return true}
 function closeHistorySuggestions(){var dd=document.getElementById("historyDropdown");if(dd){dd.classList.remove("show");dd.style.maxHeight="";dd.innerHTML=""}historyActiveIndex=-1;historyVisibleItems=[]}
 function moveHistorySelection(step){if(!historyVisibleItems.length)return;historyActiveIndex=(historyActiveIndex+step+historyVisibleItems.length)%historyVisibleItems.length;document.querySelectorAll("#historyDropdown .history-item").forEach(function(el,i){el.classList.toggle("active",i===historyActiveIndex);if(i===historyActiveIndex)el.scrollIntoView({block:"nearest"})})}
 function pickActiveHistory(){if(historyActiveIndex<0||!historyVisibleItems[historyActiveIndex])return false;insertHistory(historyVisibleItems[historyActiveIndex].index);return true}
-function insertHistory(index){try{var history=getHistory();if(history[index]){document.getElementById("queryInput").value=history[index].query;autoResizeQueryInput();switchMode(history[index].mode||"instant");closeHistorySuggestions();document.getElementById("queryInput").focus()}}catch(e){}}
+function insertHistory(index){try{var history=getHistory();if(history[index]){switchMode(history[index].mode||"instant");document.getElementById("queryInput").value=history[index].query;autoResizeQueryInput();closeHistorySuggestions();document.getElementById("queryInput").focus()}}catch(e){}}
 function deleteHistory(index){try{var history=getHistory();history.splice(index,1);saveHistory(history);renderHistorySuggestions()}catch(e){}}
-document.addEventListener("click",function(e){if(!e.target.closest(".search-input-wrap"))closeHistorySuggestions();if(!e.target.closest(".settings-wrap"))document.getElementById("settingsPopup").classList.remove("show");if(!e.target.closest("#accountPicker"))document.getElementById("accountPicker").open=false});
+document.addEventListener("click",function(e){
+  if(!e.target.closest(".search-input-wrap"))closeHistorySuggestions();
+  if(!e.target.closest(".settings-wrap"))document.getElementById("settingsPopup").classList.remove("show");
+  if(!e.target.closest("#accountPicker"))document.getElementById("accountPicker").open=false;
+});
 var updatePolls=0;
 function applyUpdateBadge(d){var el=document.getElementById("updateBadge");if(!el||!d||!d.update_available||!d.latest)return false;var url=String(d.url||"");if(url.indexOf("__GITHUB_URL__/releases/")!==0)return false;el.href=url;el.textContent="新版本 v"+d.latest;el.title="当前 v"+(d.current||"")+"，点击打开发布页";el.style.display="inline-block";updateLayout();return true}
 function checkUpdate(){fetch("/api/update").then(function(r){return r.json()}).then(function(data){var d=(data&&data.data)||{};if(applyUpdateBadge(d))return;if(d.pending&&updatePolls<4){updatePolls++;setTimeout(checkUpdate,1500)}}).catch(function(){})}
@@ -1003,6 +1376,11 @@ def render_web_html() -> str:
             "__DEFAULT_FIELDS_JSON__",
             json.dumps(DEFAULT_FIELD_LIST, ensure_ascii=False),
         )
+        .replace(
+            "__HUNTER_FIELD_CATEGORIES_JSON__",
+            json.dumps(HUNTER_FIELD_CATEGORIES, ensure_ascii=False),
+        )
+        .replace("__HUNTER_DEFAULT_FIELDS_JSON__", json.dumps(HUNTER_DEFAULT_FIELD_LIST))
     )
 
 
@@ -1035,10 +1413,12 @@ def _is_official_fofa_url(url: str) -> bool:
         return False
 
 
-def _preview_cache_scope(url: str, key: str) -> str:
+def _preview_cache_scope(url: str, key: str, provider: str = "fofa") -> str:
     """浏览器缓存的账号标识；不向前端暴露 API Key。"""
-    identity = json.dumps([url.rstrip("/"), key], ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(identity).hexdigest()
+    identity = [url.rstrip("/"), key]
+    if provider != "fofa":
+        identity.append(provider)
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _config_text(value) -> str:
@@ -1051,8 +1431,15 @@ class _ConfiguredAccount:
     url: str
     key: str = field(repr=False)
     use_profile_name: bool
+    provider: str = "fofa"
 
-    def make_client(self, account_id: str = "") -> FofaClient:
+    @property
+    def cache_scope(self) -> str:
+        return _preview_cache_scope(self.url, self.key, self.provider)
+
+    def make_client(self, account_id: str = "") -> FofaClient | HunterClient:
+        if self.provider == "hunter":
+            return HunterClient(self.url, self.key, account_name=self.name, account_id=account_id)
         return FofaClient(
             self.url,
             self.key,
@@ -1064,14 +1451,21 @@ class _ConfiguredAccount:
 
 def _parse_account(entry: dict, name: str, issues: list[str], prefix: str = "") -> Optional[_ConfiguredAccount]:
     """仅用字段位置报告凭据错误。"""
-    url, key = _config_text(entry.get("url")), _config_text(entry.get("key"))
+    provider = _config_text(entry.get("provider", "fofa")).lower()
+    if provider not in {"fofa", "hunter"}:
+        issues.append(f'{prefix}provider 需要填写 "fofa" 或 "hunter"')
+        return None
+    hunter = provider == "hunter"
+    url = _config_text(entry.get("url", HUNTER_BASE_URL if hunter else ""))
+    key = _config_text(entry.get("key"))
     try:
         parsed = urlparse(url)
         if (
             parsed.scheme not in {"https", "http"} or not parsed.hostname
             or any(char.isspace() for char in url) or any(char in url for char in "?#\\")
         ):
-            issues.append(f"{prefix}url 需要填写完整的 HTTP 或 HTTPS 服务地址，例如 https://fofa.info")
+            example = HUNTER_BASE_URL if hunter else "https://fofa.info"
+            issues.append(f"{prefix}url 需要填写完整的 HTTP 或 HTTPS 服务地址，例如 {example}")
             return None
         if parsed.port == 0:
             issues.append(f"{prefix}url 的端口需要在 1 到 65535 之间")
@@ -1079,13 +1473,17 @@ def _parse_account(entry: dict, name: str, issues: list[str], prefix: str = "") 
     except ValueError:
         issues.append(f"{prefix}url 的主机名或端口格式有误")
         return None
-    if key in {"", _API_KEY_PLACEHOLDER, "your-api-key", "your_fofa_api_key_here"}:
-        issues.append(f"{prefix}key 需要替换为你自己的 FOFA API Key")
+    if key in {"", _API_KEY_PLACEHOLDER, _HUNTER_KEY_PLACEHOLDER, "your-api-key", "your_fofa_api_key_here"}:
+        service = "Hunter" if hunter else "FOFA"
+        issues.append(f"{prefix}key 需要替换为你自己的 {service} API Key")
         return None
     use_profile_name = not name
     if use_profile_name:
-        name = "FOFA 官方" if _is_official_fofa_url(url) else parsed.hostname
-    return _ConfiguredAccount(name, url, key, use_profile_name)
+        if hunter:
+            name = "Hunter"
+        else:
+            name = "FOFA 官方" if _is_official_fofa_url(url) else parsed.hostname
+    return _ConfiguredAccount(name, url, key, use_profile_name, provider)
 
 
 def _parse_toml_accounts(data: dict, issues: list[str]) -> list[_ConfiguredAccount]:
@@ -1124,7 +1522,7 @@ def _index_accounts(entries: list[_ConfiguredAccount]) -> dict[str, _ConfiguredA
     occurrences = Counter()
     for account in entries:
         if account.use_profile_name:
-            scope = _preview_cache_scope(account.url, account.key)
+            scope = account.cache_scope
             occurrences[scope] += 1
             account_id = f"credentials:{scope}:{occurrences[scope]}"
         else:
@@ -1174,23 +1572,31 @@ class _ConfigSnapshot:
         return account, {
             "configured": account is not None,
             "accounts": [
-                {"id": entry_id, "name": entry.name, "use_profile_name": entry.use_profile_name}
+                {
+                    "id": entry_id,
+                    "name": entry.name,
+                    "provider": entry.provider,
+                    "use_profile_name": entry.use_profile_name,
+                    "cache_scope": entry.cache_scope,
+                }
                 for entry_id, entry in self.accounts.items()
             ],
             "default_account": self.accounts[self.default_account_id].name if self.default_account_id else "",
+            "default_account_id": self.default_account_id,
             "account_id": selected_id if account else "",
             "account_name": account.name if account else "",
             "account_use_profile_name": bool(account and account.use_profile_name),
             "account_missing": account_id is not None and account is None,
             "config_issues": list(self.issues),
-            "official": bool(account and _is_official_fofa_url(account.url)),
+            "provider": account.provider if account else "",
+            "official": bool(account and account.provider == "fofa" and _is_official_fofa_url(account.url)),
             "service_url": service_url,
             "config_path": str(self.config_file),
             "config_format": self.config_format,
             "config_template": self.config_template,
             "config_revision": self.revision,
             "web_auth_enabled": self.web_auth_enabled,
-            "cache_scope": _preview_cache_scope(account.url, account.key) if account else "",
+            "cache_scope": account.cache_scope if account else "",
         }
 
 
@@ -1377,7 +1783,9 @@ class ConfigManager:
     def public_status(self, account_name: Optional[str] = None, *, account_id: Optional[str] = None) -> dict:
         return self.account_status(account_name, account_id=account_id)[1]
 
-    def get_client(self, account_name: Optional[str] = None, *, account_id: Optional[str] = None) -> Optional[FofaClient]:
+    def get_client(
+        self, account_name: Optional[str] = None, *, account_id: Optional[str] = None,
+    ) -> FofaClient | HunterClient | None:
         account, status = self.account_status(account_name, account_id=account_id)
         return account.make_client(status["account_id"]) if account else None
 
@@ -2602,6 +3010,100 @@ def resolve_icon_cached(target: str) -> dict:
     return info
 
 
+def _read_api_json(url: str, key: str, error_prefix: str, *, timeout: int = 10) -> dict:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode())
+    except Exception as e:
+        raise FofaAPIError(f"{error_prefix}: {_redact_sensitive(e, key)}") from None
+    if not isinstance(data, dict):
+        raise FofaAPIError(f"{error_prefix}: 接口需要返回 JSON 对象")
+    return data
+
+
+class HunterClient:
+    """Hunter 个人和企业账号共用的用量与语法查询接口。"""
+
+    def __init__(self, url: str, key: str, *, account_name: str = "", account_id: str = ""):
+        self.base_url = url.rstrip("/")
+        self.key = key
+        self.account_name = account_name
+        self.account_id = account_id
+
+    def _get(self, endpoint: str, params: dict, error_prefix: str, *, timeout: int = 10) -> dict:
+        query_string = urlencode({"api-key": self.key, **params})
+        url = f"{self.base_url}/openApi/{endpoint}?{query_string}"
+        response = _read_api_json(url, self.key, error_prefix, timeout=timeout)
+        if response.get("code") not in (200, "200"):
+            detail = response.get("message") or response.get("msg") or f"状态码 {response.get('code', '未知')}"
+            raise FofaAPIError(f"{error_prefix}: {_redact_sensitive(detail, self.key)}")
+        data = response.get("data")
+        if not isinstance(data, dict):
+            raise FofaAPIError(f"{error_prefix}: Hunter 接口的 data 需要是 JSON 对象")
+        return data
+
+    def get_usage(self) -> dict:
+        data = self._get("userInfo", {}, "获取用量失败")
+        account_type = _config_text(data.get("type"))
+        usage = {"hunter_account_type": _redact_sensitive(account_type, self.key), "rest_equity_point": None}
+        if account_type == "个人账号":
+            usage.update(rest_free_point=None, day_free_point=None)
+        for name in _HUNTER_POINT_LABELS:
+            try:
+                points = int(str(data.get(name)))
+            except ValueError:
+                continue
+            if points >= -1:
+                usage[name] = points
+        if account_type in {"企业账号", "企业子账号"}:
+            profile = data.get("enterprise_info")
+            if isinstance(profile, dict):
+                usage.update(
+                    username=_config_text(profile.get("account")),
+                    hunter_order_start=_config_text(profile.get("start_time")),
+                    hunter_order_end=_config_text(profile.get("end_time")),
+                )
+        else:
+            profile = data.get("personal_info")
+            if isinstance(profile, dict):
+                usage["username"] = _config_text(profile.get("username"))
+                if account_type == "个人账号":
+                    charge = profile.get("is_charge")
+                    usage["hunter_phone"] = _config_text(profile.get("phone"))
+                    usage["hunter_is_charge"] = charge if isinstance(charge, bool) else None
+        return usage
+
+    def search(self, query: str, *, size: int, fields: list[str]) -> SearchStats:
+        """查询第一页，按所选字段保留 Hunter 原生的结果字典。"""
+        unknown_fields = set(fields) - HUNTER_FIELD_NAMES
+        if unknown_fields:
+            raise FofaAPIError(f"Hunter 不支持返回字段 {', '.join(sorted(unknown_fields))}")
+        data = self._get(
+            "search",
+            {
+                "search": base64.urlsafe_b64encode(query.encode("utf-8")).decode("ascii"),
+                "page": 1,
+                "page_size": max(1, min(size, HUNTER_PREVIEW_MAX_SIZE)),
+                "is_web": 3,
+                "fields": ",".join(fields),
+            },
+            "Hunter 查询失败",
+            timeout=45,
+        )
+        try:
+            total = max(0, int(data["total"]))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise FofaAPIError("Hunter 查询失败: 响应中的 total 无效") from None
+        rows = data.get("arr")
+        if rows is None and total == 0:
+            rows = []
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise FofaAPIError("Hunter 查询失败: 响应中的 arr 需要是对象列表")
+        unique_ips = {row["ip"] for row in rows if isinstance(row.get("ip"), str) and row["ip"]}
+        results = [{name: row[name] for name in fields if name in row} for row in rows]
+        return SearchStats(total=total, unique_ips=len(unique_ips), results=results)
+
+
 class FofaClient:
     """FOFA API 客户端"""
 
@@ -2616,13 +3118,7 @@ class FofaClient:
         if self.info_api:
             return self._get_usage_relay()
         api_url = f"{self.base_url}/api/v1/info/my?key={quote(self.key, safe='')}"
-        try:
-            with urllib.request.urlopen(api_url, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
-        except Exception as e:
-            raise FofaAPIError(f"获取用量失败: {_redact_sensitive(e, self.key)}") from None
-        if not isinstance(data, dict):
-            raise FofaAPIError("获取用量失败: 账户接口需要返回 JSON 对象")
+        data = _read_api_json(api_url, self.key, "获取用量失败")
         if data.get("error"):
             detail = _redact_sensitive(data.get("errmsg", "未知错误"), self.key)
             raise FofaAPIError(f"获取用量失败: {detail}")
@@ -2632,13 +3128,7 @@ class FofaClient:
 
     def _get_usage_relay(self) -> dict:
         """通过中转站自定义 API 获取账户信息并归一化为标准字段。"""
-        try:
-            with urllib.request.urlopen(self.info_api, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
-        except Exception as e:
-            raise FofaAPIError(f"获取用量失败: {_redact_sensitive(e, self.key)}") from None
-        if not isinstance(data, dict):
-            raise FofaAPIError("获取用量失败: 账户接口需要返回 JSON 对象")
+        data = _read_api_json(self.info_api, self.key, "获取用量失败")
         usage = {
             "isvip": bool(data.get("valid", False)),
             "remain_api_query": data.get("totalRemaining", "N/A"),
@@ -3456,12 +3946,18 @@ def build_parser():
     return parser
 
 
-def print_account_status(client: FofaClient):
+def print_account_status(client: FofaClient | HunterClient):
     """检查并打印账号状态"""
     try:
         user_info = client.get_usage()
         if user_info:
-            if user_info.get("relay"):
+            if isinstance(client, HunterClient):
+                print(highlight("[*] 类型", user_info.get("hunter_account_type") or "—"))
+                for name, label in _HUNTER_POINT_LABELS.items():
+                    if name in user_info:
+                        value = user_info[name]
+                        print(highlight(f"[*] {label}", "—" if value in (None, -1) else str(value)))
+            elif user_info.get("relay"):
                 valid = user_info.get("isvip", False)
                 status = f"{GREEN}有效{RESET}" if valid else f"{RED}无效{RESET}"
                 print(highlight("[*] 类型", "中转站"))
@@ -4108,6 +4604,8 @@ _ACCOUNT_INFO_FIELDS = (
     "isvip", "vip_level", "expiration", "remain_api_query", "remain_api_data",
     "relay", "today_remaining", "first_used", "fofa_server", "fofa_point",
     "remain_free_point", "source", "dailyRemaining", "username", "nickname", "avatar",
+    "hunter_account_type", "hunter_order_start", "hunter_order_end", "hunter_phone", "hunter_is_charge",
+    *_HUNTER_POINT_LABELS,
 )
 _account_info_lock = threading.Lock()
 
@@ -4147,7 +4645,7 @@ def _web_idle_for_account_refresh() -> bool:
         return not _has_running_export_task()
 
 
-def _fetch_account_info(client: FofaClient, state: _AccountInfo) -> dict:
+def _fetch_account_info(client: FofaClient | HunterClient, state: _AccountInfo) -> dict:
     """刷新已标记为 inflight 的账号，保留该账号最近一次成功的数据。"""
     now = time.time()
     payload = None
@@ -4426,12 +4924,12 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         secret = getattr(config, "web_auth_secret", "")
         return secret if isinstance(secret, str) else ""
 
-    def _safe_error(self, error, client: Optional[FofaClient] = None) -> str:
+    def _safe_error(self, error, client: FofaClient | HunterClient | None = None) -> str:
         return _redact_sensitive(error, client.key if client else "", self._request_web_secret())
 
     def _send_error(
         self, error, status: int = 200, data: Optional[dict] = None, *,
-        client: Optional[FofaClient] = None,
+        client: FofaClient | HunterClient | None = None,
     ):
         payload = {"success": False, "error": self._safe_error(error, client)}
         if data:
@@ -4447,11 +4945,14 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             account_id=params.get("account_id", [None])[0],
         )
 
-    def _require_client(self, parsed) -> Optional[FofaClient]:
+    def _require_client(self, parsed, *, allow_hunter: bool = False) -> FofaClient | HunterClient | None:
         account, data = self._requested_account_status(parsed)
         if account:
-            return account.make_client(data["account_id"])
-        error = "所选账号不可用，请重新选择" if data["account_missing"] else "未配置有效的 FOFA API Key"
+            if account.provider == "fofa" or allow_hunter:
+                return account.make_client(data["account_id"])
+            error = "Hunter 账号支持即时预览，深度导出和批量查询请使用 FOFA 账号。"
+        else:
+            error = "所选账号不可用，请重新选择" if data["account_missing"] else "未配置有效的 API Key"
         self._send_error(error, data=data)
         return None
 
@@ -4663,10 +5164,11 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             extra_headers=[("Cache-Control", "no-store")],
         )
 
-    def _account_info_payload(self, client: FofaClient) -> dict:
+    def _account_info_payload(self, client: FofaClient | HunterClient) -> dict:
         """按凭据分别缓存；同一账号只允许一个余额请求在途。"""
         now = time.time()
-        scope = _preview_cache_scope(client.base_url, client.key)
+        provider = "hunter" if isinstance(client, HunterClient) else "fofa"
+        scope = _preview_cache_scope(client.base_url, client.key, provider)
         idle = _web_idle_for_account_refresh()
         with _account_info_lock:
             state = _account_info_states[scope]
@@ -4696,12 +5198,12 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
     def _handle_search(self, parsed=None):
         client = None
         try:
-            client = self._require_client(parsed)
+            client = self._require_client(parsed, allow_hunter=True)
             if not client:
                 return
             body = self._read_body()
             query = body.get("query", "")
-            if not query:
+            if not isinstance(query, str) or not query.strip():
                 self._send_error("Query is required")
                 return
 
@@ -4710,19 +5212,24 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 size = 100
             size = max(1, min(size, 10000))
-            fields = body.get("fields") or DEFAULT_FIELDS
-            full = bool(body.get("full", False))
-
-            stats = client.search(query, size=size, fields=fields, full=full)
-
-            columns = [f.strip() for f in fields.split(",") if f.strip()]
-            has_url = "url" in columns
-            results = []
-            for r in stats.results:
-                d = r.to_dict()
-                if has_url:
-                    d["url"] = build_url(r)
-                results.append(d)
+            if isinstance(client, HunterClient):
+                provider = "hunter"
+                columns = _field_names(body.get("fields") or "") or HUNTER_DEFAULT_FIELD_LIST
+                stats = client.search(query, size=size, fields=columns)
+                results = stats.results
+            else:
+                provider = "fofa"
+                fields = body.get("fields") or DEFAULT_FIELDS
+                full = bool(body.get("full", False))
+                stats = client.search(query, size=size, fields=fields, full=full)
+                columns = [f.strip() for f in fields.split(",") if f.strip()]
+                has_url = "url" in columns
+                results = []
+                for r in stats.results:
+                    d = r.to_dict()
+                    if has_url:
+                        d["url"] = build_url(r)
+                    results.append(d)
 
             self._send_json(
                 {
@@ -4732,9 +5239,10 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                         "unique_ips": stats.unique_ips,
                         "columns": columns,
                         "results": results,
+                        "provider": provider,
                         "account_name": client.account_name,
                         "account_id": client.account_id,
-                        "cache_scope": _preview_cache_scope(client.base_url, client.key),
+                        "cache_scope": _preview_cache_scope(client.base_url, client.key, provider),
                     },
                 }
             )
@@ -5327,12 +5835,17 @@ def main():
 
     client = config_manager.get_client()
     if not client:
-        print("[!] 未找到有效的 FOFA API 凭证", file=sys.stderr)
+        print("[!] 未找到有效的 API 凭证", file=sys.stderr)
         print(f"[*] 请编辑 {config_manager.config_file}（{config_manager.config_format}）后重试。", file=sys.stderr)
         print(config_manager.config_template, end="", file=sys.stderr)
         sys.exit(1)
 
-    print(f"[*] FOFA 账号: {client.account_name}")
+    hunter = isinstance(client, HunterClient)
+    if hunter and not args.check:
+        print("[!] Hunter 账号可用 -c 查看额度，普通查询请使用 Web 即时预览。", file=sys.stderr)
+        sys.exit(1)
+    service = "Hunter" if hunter else "FOFA"
+    print(f"[*] {service} 账号: {client.account_name}")
     print_account_status(client)
 
     if args.check:

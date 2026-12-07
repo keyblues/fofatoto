@@ -1152,6 +1152,8 @@ class WebHtmlRenderTest(unittest.TestCase):
             "__GITHUB_URL__",
             "__FIELD_CATEGORIES_JSON__",
             "__DEFAULT_FIELDS_JSON__",
+            "__HUNTER_FIELD_CATEGORIES_JSON__",
+            "__HUNTER_DEFAULT_FIELDS_JSON__",
         ):
             self.assertNotIn(ph, html)
         self.assertIn(f"v{fofatoto.APP_VERSION}", html)
@@ -1772,6 +1774,183 @@ class PreviewCacheContractTest(unittest.TestCase):
         self.assertNotIn("test-official-key", json.dumps(official))
         self.assertNotIn("test-relay-key", json.dumps(relay))
 
+    def test_hunter_account_info_uses_its_own_credential_scope(self):
+        self.path.write_text(
+            'default_account = "Hunter"\n'
+            '[[accounts]]\nname = "FOFA"\nurl = "https://hunter.qianxin.com"\nkey = "test+key/example"\n'
+            '[[accounts]]\nname = "Hunter"\nprovider = "hunter"\nkey = "test+key/example"\n',
+            encoding="utf-8",
+        )
+        fofatoto._reset_account_info_state()
+        self.addCleanup(fofatoto._reset_account_info_state)
+        handler = self._handler()
+        handler._web_auth_check = mock.Mock(return_value=False)
+        responses = [
+            FakeResponse({"remain_api_query": 19}),
+            FakeResponse({"code": 200, "data": {
+                "type": "个人账号", "rest_equity_point": 0, "rest_free_point": 0, "day_free_point": 500,
+                "personal_info": {"username": "测试用户", "phone": "test-phone", "is_charge": False},
+            }}),
+        ]
+        with mock.patch.object(urllib.request, "urlopen", side_effect=responses) as upstream:
+            handler.path = "/api/info?account=FOFA"
+            handler.do_GET()
+            fofa = handler._send_json.call_args.args[0]["data"]
+            handler.path = "/api/info?account=Hunter"
+            handler.do_GET()
+            handler.do_GET()
+            hunter = handler._send_json.call_args.args[0]["data"]
+
+        self.assertEqual(upstream.call_count, 2)
+        self.assertEqual(
+            upstream.call_args.args[0],
+            "https://hunter.qianxin.com/openApi/userInfo?api-key=test%2Bkey%2Fexample",
+        )
+        self.assertEqual(fofa["remain_api_query"], 19)
+        self.assertNotEqual(fofa["cache_scope"], hunter["cache_scope"])
+        self.assertEqual(fofa["default_account_id"], hunter["account_id"])
+        self.assertEqual(hunter["accounts"], fofa["accounts"])
+        self.assertEqual(
+            [(account["provider"], account["cache_scope"]) for account in hunter["accounts"]],
+            [("fofa", fofa["cache_scope"]), ("hunter", hunter["cache_scope"])],
+        )
+        self.assertEqual(hunter["provider"], "hunter")
+        self.assertEqual(hunter["hunter_account_type"], "个人账号")
+        self.assertEqual(hunter["rest_equity_point"], 0)
+        self.assertEqual(hunter["rest_free_point"], 0)
+        self.assertEqual(hunter["day_free_point"], 500)
+        self.assertEqual(hunter["username"], "测试用户")
+        self.assertEqual(hunter["hunter_phone"], "test-phone")
+        self.assertIs(hunter["hunter_is_charge"], False)
+        self.assertNotIn("remain_api_query", hunter)
+        payload = json.dumps(hunter)
+        self.assertNotIn("test+key/example", payload)
+        self.assertNotIn("hunter_phone", fofa)
+
+    def test_hunter_enterprise_info_uses_company_account_and_order_times(self):
+        self.path.write_text(
+            '[[accounts]]\nprovider = "hunter"\nkey = "hunter-test-key"\n', encoding="utf-8",
+        )
+        fofatoto._reset_account_info_state()
+        self.addCleanup(fofatoto._reset_account_info_state)
+        handler = self._handler()
+        handler.path = "/api/info"
+        payload = {"code": 200, "data": {
+            "type": "企业子账号", "rest_equity_point": 9,
+            "enterprise_info": {
+                "account": "team@example.test",
+                "start_time": "2026-01-01 00:00:00",
+                "end_time": "2027-01-01 00:00:00",
+            },
+            "personal_info": {"username": "企业子账号昵称", "phone": "test-subaccount-phone"},
+        }}
+        with mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse(payload)):
+            handler._handle_info()
+        info = handler._send_json.call_args.args[0]["data"]
+        self.assertEqual(info["username"], "team@example.test")
+        self.assertEqual(info["hunter_order_start"], "2026-01-01 00:00:00")
+        self.assertEqual(info["hunter_order_end"], "2027-01-01 00:00:00")
+        self.assertNotIn("hunter_phone", info)
+        self.assertNotIn("hunter_is_charge", info)
+
+    def test_hunter_credentials_are_kept_out_of_fofa_export_routes(self):
+        self.path.write_text(
+            '[[accounts]]\nprovider = "hunter"\nkey = "hunter-test-key"\n', encoding="utf-8",
+        )
+        handler = self._handler()
+        handler._web_auth_check = mock.Mock(return_value=False)
+        handler._read_body = mock.Mock()
+        with mock.patch.object(urllib.request, "urlopen") as upstream:
+            for route in ("export", "batch"):
+                with self.subTest(route=route):
+                    handler.path = f"/api/{route}"
+                    handler.do_POST()
+                    reply = handler._send_json.call_args.args[0]
+                    self.assertFalse(reply["success"])
+                    self.assertIn("Hunter", reply["error"])
+        upstream.assert_not_called()
+        handler._read_body.assert_not_called()
+
+    def test_hunter_preview_uses_the_selected_account_and_native_fields(self):
+        key = "hunter+preview/key"
+        self.path.write_text(
+            self.WORK
+            + '[[accounts]]\nname = "个人 Hunter"\nprovider = "hunter"\nkey = "first-hunter-key"\n'
+            + f'[[accounts]]\nname = "企业 Hunter"\nprovider = "hunter"\nkey = "{key}"\n',
+            encoding="utf-8",
+        )
+        account = self.manager.public_status("企业 Hunter")
+        query = 'domain="example.test" && title="预览"'
+        fields = "ip,port,web_title,component"
+        row = {
+            "ip": "192.0.2.9", "port": 443, "web_title": "预览",
+            "component": [{"name": "Example", "version": "1.0"}],
+        }
+        handler = self._handler()
+        handler.path = "/api/search?" + urllib.parse.urlencode({"account_id": account["account_id"]})
+        handler._web_auth_check = mock.Mock(return_value=False)
+        handler._read_body = mock.Mock(
+            return_value={"query": query, "size": 500, "fields": fields, "full": True},
+        )
+        response = FakeResponse({
+            "code": 200,
+            "data": {"total": 123, "arr": [dict(row, domain="example.test"), dict(row, port=8443)]},
+        })
+        with mock.patch.object(urllib.request, "urlopen", return_value=response) as upstream:
+            handler.do_POST()
+        upstream.assert_called_once()
+        requested = urllib.parse.urlparse(upstream.call_args.args[0])
+        self.assertEqual(requested.path, "/openApi/search")
+        self.assertEqual(requested.netloc, "hunter.qianxin.com")
+        self.assertEqual(
+            urllib.parse.parse_qs(requested.query),
+            {
+                "api-key": [key],
+                "search": [base64.urlsafe_b64encode(query.encode()).decode()],
+                "page": ["1"], "page_size": ["100"], "is_web": ["3"], "fields": [fields],
+            },
+        )
+        payload = handler._send_json.call_args.args[0]
+        self.assertTrue(payload["success"])
+        data = payload["data"]
+        self.assertEqual(data["provider"], "hunter")
+        self.assertEqual(data["account_id"], account["account_id"])
+        self.assertEqual(data["cache_scope"], account["cache_scope"])
+        self.assertEqual(data["columns"], fields.split(","))
+        self.assertEqual(data["total"], 123)
+        self.assertEqual(data["unique_ips"], 1)
+        self.assertEqual(data["results"], [row, dict(row, port=8443)])
+        self.assertNotIn(key, json.dumps(payload))
+
+    def test_hunter_preview_accepts_empty_results_and_uses_default_fields(self):
+        self.path.write_text('[[accounts]]\nprovider = "hunter"\nkey = "hunter-test-key"\n', encoding="utf-8")
+        handler = self._handler()
+        handler._read_body = mock.Mock(return_value={"query": 'ip="192.0.2.9"'})
+        response = FakeResponse({"code": 200, "data": {"total": 0, "arr": None}})
+        with mock.patch.object(urllib.request, "urlopen", return_value=response):
+            handler._handle_search()
+        payload = handler._send_json.call_args.args[0]
+        self.assertTrue(payload["success"])
+        self.assertEqual(payload["data"]["columns"], fofatoto.HUNTER_DEFAULT_FIELD_LIST)
+        self.assertEqual(payload["data"]["results"], [])
+
+    def test_hunter_preview_rejects_fofa_fields_and_redacts_upstream_errors(self):
+        key = "hunter+test/key"
+        client = fofatoto.HunterClient(fofatoto.HUNTER_BASE_URL, key)
+        query = 'domain="example.test"'
+        with mock.patch.object(urllib.request, "urlopen") as upstream:
+            with self.assertRaisesRegex(fofatoto.FofaAPIError, "host"):
+                client.search(query, size=10, fields=["host"])
+            upstream.assert_not_called()
+
+            upstream.return_value = FakeResponse({
+                "code": 400, "message": f"语法错误 ({urllib.parse.quote(key, safe='')})",
+            })
+            with self.assertRaisesRegex(fofatoto.FofaAPIError, r"语法错误 \(\*\*\*\)") as caught:
+                client.search(query, size=10, fields=["ip"])
+            upstream.assert_called_once()
+            self.assertNotIn(key, str(caught.exception))
+
     def test_export_and_batch_bind_client_before_config_hot_reload(self):
         fofatoto._reset_account_info_state()
         self.addCleanup(fofatoto._reset_account_info_state)
@@ -1934,6 +2113,7 @@ class PreviewCacheContractTest(unittest.TestCase):
         handler._handle_search()
         payload = handler._send_json.call_args.args[0]
         self.assertTrue(payload["success"])
+        self.assertEqual(payload["data"]["provider"], "fofa")
         self.assertEqual(payload["data"]["account_name"], "工作号")
         self.assertEqual(payload["data"]["account_id"], "name:工作号")
         scope = payload["data"]["cache_scope"]
@@ -4780,6 +4960,44 @@ class AccountStatusDisplayTest(unittest.TestCase):
         self.assertIn("不限", output)
         self.assertIn("今日剩余", output)
         self.assertNotIn("F 点", output)
+
+    def test_cli_check_displays_hunter_enterprise_points(self):
+        payload = {"code": 200, "data": {
+            "type": "企业子账号", "rest_equity_point": 45000,
+            "enterprise_info": {"account": "private-test-account"},
+        }}
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "hunter.toml"
+            config.write_text('[[accounts]]\nprovider = "hunter"\nkey = "hunter-test-key"\n', encoding="utf-8")
+            with (
+                mock.patch.object(sys, "argv", ["fofatoto.py", "--config", str(config), "-c"]),
+                mock.patch.object(sys, "stdout", output),
+                mock.patch.object(fofatoto, "announce_update"),
+                mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse(payload)),
+            ):
+                fofatoto.main()
+        text = output.getvalue()
+        self.assertIn("Hunter 账号", text)
+        self.assertIn("企业子账号", text)
+        self.assertIn("剩余权益积分", text)
+        self.assertIn("45000", text)
+        self.assertNotIn("免费积分", text)
+        self.assertNotIn("private-test-account", text)
+
+    def test_hunter_rejects_account_errors_and_redacts_its_key(self):
+        client = fofatoto.HunterClient("https://hunter.qianxin.com", "test+key/example")
+        for payload in (
+            {"code": 401, "message": "认证失败: test%2Bkey%2Fexample"},
+            {"code": 200, "data": []},
+        ):
+            with (
+                self.subTest(code=payload["code"]),
+                mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse(payload)),
+                self.assertRaises(fofatoto.FofaAPIError) as error,
+            ):
+                client.get_usage()
+            self.assertNotIn("test%2Bkey%2Fexample", str(error.exception))
 
 
 class AccountInfoCacheTest(unittest.TestCase):

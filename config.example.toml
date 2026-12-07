@@ -18,6 +18,12 @@ key = "your-fofa-key-here"
 # url = "https://backup.example"
 # key = "your-fofa-key-here"
 
+# 可选。取消以下四行的注释并填入 Hunter API Key，可在 Web 账号弹窗选择 Hunter。
+# [[accounts]]
+# name = "Hunter"
+# provider = "hunter"
+# key = "your-hunter-key-here"
+
 # 可选。开启 Web 登录时取消下面三行的注释，并设置自己的访问密钥。
 # [web_auth]
 # enabled = true
