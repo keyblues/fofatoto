@@ -28,3 +28,9 @@ key = "your-fofa-key-here"
 # [web_auth]
 # enabled = true
 # secret = "请换成自己的访问密钥"
+
+# 可选。图标抓取默认在本机回环监听（127.0.0.1）和 CLI 下兼容系统代理与 TUN Fake-IP，
+# 非回环监听（如 --host 0.0.0.0）时默认关闭。可在此显式开关或指定 HTTP(S) 代理。
+# [icon]
+# use_proxy = true
+# proxy = "http://127.0.0.1:7897"
