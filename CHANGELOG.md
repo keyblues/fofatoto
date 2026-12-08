@@ -14,7 +14,7 @@
 
 ### 修复
 
-- 修复本机开启代理软件（如 Clash / Mihomo / sing-box 的系统代理或 TUN Fake-IP `198.18.0.0/15`）时，图标提取（如 `https://github.com`）因 Fake-IP 被拦截且忽略系统代理而统一报「图标抓取失败」的问题：在本机回环监听（`127.0.0.1`）和 CLI `--icon` 下，对公网形态域名自动兼容本机 HTTP(S) 代理与 TUN Fake-IP，同时保持字面量 IP、本地主机名、真实内网/元数据地址及非法协议的严格 SSRF 拦截；非回环监听（如 `--host 0.0.0.0`）默认保持严格直连，可在 `config.toml` 的 `[icon]` 段通过 `use_proxy` / `proxy` 手动覆盖（支持热更新）。
+- 修复本机开启代理软件（如 Clash / Mihomo / sing-box 的系统代理或 TUN Fake-IP `198.18.0.0/15`）时，图标提取（如 `https://github.com`）因 Fake-IP 被拦截且忽略系统代理而统一报「图标抓取失败」的问题：在本机回环监听（`127.0.0.1`）和 CLI `--icon` 下，对公网形态域名自动兼容本机 HTTP(S) 代理与 TUN Fake-IP，同时保持字面量 IP、本地主机名、真实内网/元数据地址及非法协议的严格 SSRF 拦截；非回环监听（如 `--host 0.0.0.0`）默认保持严格直连，仅在已开启 `[web_auth]` 访问鉴权后允许通过 `config.toml` 的 `[icon]` 段（`use_proxy` / `proxy`）显式覆盖（支持热更新；配置校验失败时回退关闭）。
 - 修复 Windows 下双击运行 `fofatoto.exe` 或在原生 `cmd.exe` 启动时因缺少 `WT_SESSION` 等环境变量而退化为无彩色输出的问题：改为通过 Win32 `SetConsoleMode` 主动开启 `ENABLE_VIRTUAL_TERMINAL_PROCESSING`（stdout/stderr），老旧不支持 VT 模式的控制台仍安全回退为纯文本。
 - 修复即时预览未选择 `ip` 字段时独立 IP 统计误显示为 `0`、排序后丢失已知独立 IP 数的问题：无法统计独立 IP 时显示「—」，排序保留已知独立 IP 数，筛选后按可见记录重新统计。
 

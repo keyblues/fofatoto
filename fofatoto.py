@@ -131,7 +131,7 @@ def _enable_windows_ansi() -> bool:
         kernel32.SetConsoleMode.restype = wintypes.BOOL
 
         invalid_handle = wintypes.HANDLE(-1).value
-        enable_vt = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        enable_vt = 0x0001 | 0x0004  # ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
         stdout_ok = False
         for std_id, is_stdout in ((-11, True), (-12, False)):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
             handle = kernel32.GetStdHandle(wintypes.DWORD(std_id))
@@ -140,7 +140,7 @@ def _enable_windows_ansi() -> bool:
             mode = wintypes.DWORD()
             if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
                 continue
-            if (mode.value & enable_vt) or kernel32.SetConsoleMode(handle, mode.value | enable_vt):
+            if (mode.value & enable_vt) == enable_vt or kernel32.SetConsoleMode(handle, mode.value | enable_vt):
                 if is_stdout:
                     stdout_ok = True
         return stdout_ok
@@ -1031,7 +1031,7 @@ function normalizeCacheQuery(query,syntax){
         if(!closed)return text;
         try{val=JSON.parse(text.slice(start,i))}catch(_){return text}
       }else{
-        var bm=text.slice(i).match(/^[\w./:@%+-]+/);
+        var bm=text.slice(i).match(/^[\w./:@%+\p{L}\p{N}\p{M}-]+/u);
         if(!bm)return text;
         val=bm[0];i+=val.length;
       }
@@ -1230,7 +1230,7 @@ function toggleField(f){var i=selectedFields.indexOf(f);if(i>-1)selectedFields.s
 function removeField(f){var i=selectedFields.indexOf(f);if(i>-1){selectedFields.splice(i,1);renderChips();renderFieldPanel()}}
 function filterFields(){var q=document.getElementById("fpSearch").value.trim().toLowerCase();var total=0;document.querySelectorAll("#fpBody .fp-category").forEach(function(cat){var v=0;cat.querySelectorAll(".fp-field").forEach(function(b){var m=!q||b.dataset.field.indexOf(q)>-1;b.classList.toggle("hidden",!m);if(m){v++;total++}});cat.style.display=v>0?"":"none"});var old=document.getElementById("fpEmpty");if(total===0&&q){if(!old){var el=document.createElement("div");el.id="fpEmpty";el.className="fp-empty";el.textContent="无匹配字段";document.getElementById("fpBody").appendChild(el)}}else if(old)old.remove()}
 function getSelectedFields(){return selectedFields.join(",")}
-document.addEventListener("DOMContentLoaded",function(){checkUpdate();initFieldSelector();initPreviewCache();setupAccountPicker();setupModeTabs();setupSearchShortcut();setupQueryDropTarget();setupTableCopy();var sh=document.getElementById("showHistory");if(sh)sh.checked=getShowHistory();updateLayout();startAccountRefresh();document.addEventListener("visibilitychange",onVisibilityChange);window.addEventListener("resize",function(){autoResizeQueryInput();updateLayout();if(previewRendered&&fitToWindow&&currentResults.length){var box=getScrollBox(),avail=Math.max(box&&box.clientWidth?box.clientWidth:0,760);if(avail!==lastTableAvail){colWidthsRef=null;stabilizeColumnWidths()}}renderVirtual()})});
+document.addEventListener("DOMContentLoaded",function(){checkUpdate();initFieldSelector();initPreviewCache();setupAccountPicker();setupModeTabs();setupSearchShortcut();setupQueryDropTarget();setupTableCopy();var sh=document.getElementById("showHistory");if(sh)sh.checked=getShowHistory();updateLayout();startAccountRefresh();document.addEventListener("visibilitychange",onVisibilityChange);window.addEventListener("resize",function(){autoResizeQueryInput();updateLayout();if(previewRendered&&currentResults.length){if(!isResultsTableVisible()){colWidthsRef=null}else if(fitToWindow){var box=getScrollBox(),avail=Math.max(box.clientWidth,760);if(avail!==lastTableAvail){colWidthsRef=null;stabilizeColumnWidths()}}}renderVirtual()})});
 function setupModeTabs(){document.querySelectorAll(".mode-tab").forEach(function(t){t.addEventListener("click",function(){switchMode(this.dataset.mode)})})}
 function modeButtonText(){return currentMode==="instant"?"搜索":(currentMode==="export"?"导出":"批量查询")}
 function refreshModeButton(){var btn=document.getElementById("searchBtn");btn.textContent=modeButtonText();btn.className="btn btn-primary"}
@@ -1359,10 +1359,27 @@ function switchMode(mode){
   if(!document.getElementById("searchBtn").disabled)refreshModeButton();
   syncSearchForm();
   clearMessage();
+  if(mode==="instant"&&previewRendered&&currentView.length){stabilizeColumnWidths();renderVirtual()}
 }
 function syncModeContent(){var results=document.getElementById("resultsArea"),panel=document.getElementById("exportPanel");if(results)results.style.display=currentMode==="instant"&&previewRendered?"block":"none";if(panel)panel.style.display=(currentMode==="export"||currentMode==="batch")&&panel.classList.contains("show")?"":"none"}
 function autoResizeQueryInput(){var el=document.getElementById("queryInput");if(!el)return;el.style.height="auto";var h=el.scrollHeight;var maxH=el===document.activeElement?Math.floor(window.innerHeight-160):200;el.style.height=Math.max(34,Math.min(h,maxH))+"px";var dd=document.getElementById("historyDropdown");if(dd&&dd.classList.contains("show")){dd.style.top=el.getBoundingClientRect().height+4+"px";fitHistoryDropdown()}updateLayout()}
 function setupSearchShortcut(){var input=document.getElementById("queryInput");input.addEventListener("focus",function(){renderHistorySuggestions(true);autoResizeQueryInput()});input.addEventListener("input",function(){renderHistorySuggestions(false);autoResizeQueryInput()});input.addEventListener("blur",function(){input.style.height="calc(1.5em + 18px)";var dd=document.getElementById("historyDropdown");if(dd)dd.style.top="";updateLayout()});input.addEventListener("keydown",function(e){var dd=document.getElementById("historyDropdown"),open=dd&&dd.classList.contains("show");if(e.key==="ArrowDown"){e.preventDefault();if(!open)renderHistorySuggestions(true);moveHistorySelection(1)}else if(e.key==="ArrowUp"){e.preventDefault();if(!open)renderHistorySuggestions(true);moveHistorySelection(-1)}else if(e.key==="Escape"){closeHistorySuggestions()}else if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();if(open&&historyActiveIndex>-1&&pickActiveHistory()){return}closeHistorySuggestions();executeSearch()}})}
+function hasTopLevelOr(query){
+  var depth=0,inQuote=false;
+  for(var i=0;i<query.length;i++){
+    var ch=query[i];
+    if(inQuote){
+      if(ch==="\\"){i++;continue}
+      if(ch==='"')inQuote=false;
+      continue;
+    }
+    if(ch==='"'){inQuote=true;continue}
+    if(ch==="(")depth++;
+    else if(ch===")"&&depth>0)depth--;
+    else if(depth===0&&query.slice(i,i+2)==="||")return true;
+  }
+  return false;
+}
 function dropFieldToQuery(fieldName){
   var input=document.getElementById("queryInput"),base=input.value.replace(/\s+$/,"");
   var isBool=QUERY_BOOL_FIELDS.has(fieldName);
@@ -1378,6 +1395,7 @@ function dropFieldToQuery(fieldName){
       sep=(sameField&&!hasAnd)||(hasOr&&!hasAnd)?" || ":" && ";
     }
   }
+  if(sep===" && "&&hasTopLevelOr(base))base="("+base+")";
   input.value=base+sep+frag;
   var endPos=input.value.length-1,startPos=isBool?(endPos-4):endPos;
   clearMessage();
@@ -1803,10 +1821,12 @@ function executeSearch(forceRefresh){
   else if(currentMode==="export")doDeepExport(q);
   else doBatchSearch(q);
 }
-function openIconModal(){var ov=document.getElementById("iconOverlay"),inp=document.getElementById("iconTargetInput"),title=document.getElementById("iconModalTitle");if(title)title.textContent=searchFormProvider==="aggregate"?"提取 Icon 指纹（FOFA / Hunter 配对）":(queryEditorSyntax==="hunter"?"提取 Icon MD5（Hunter）":"提取 Icon Hash");document.getElementById("iconModalError").style.display="none";inp.value="";inp.onkeydown=function(e){if(e.key==="Enter"){e.preventDefault();submitIconExtract()}else if(e.key==="Escape"){closeIconModal()}};ov.classList.add("show");setTimeout(function(){inp.focus()},50)}
-function closeIconModal(){document.getElementById("iconOverlay").classList.remove("show")}
+var iconExtractRequestId=0,iconExtractPending=false;
+function resetIconExtractBtn(){var btn=document.getElementById("iconExtractBtn");if(btn){btn.disabled=false;btn.textContent="提取并填入"}}
+function openIconModal(){iconExtractRequestId++;iconExtractPending=false;resetIconExtractBtn();var ov=document.getElementById("iconOverlay"),inp=document.getElementById("iconTargetInput"),title=document.getElementById("iconModalTitle");if(title)title.textContent=searchFormProvider==="aggregate"?"提取 Icon 指纹（FOFA / Hunter 配对）":(queryEditorSyntax==="hunter"?"提取 Icon MD5（Hunter）":"提取 Icon Hash");document.getElementById("iconModalError").style.display="none";inp.value="";inp.onkeydown=function(e){if(e.key==="Enter"){e.preventDefault();submitIconExtract()}else if(e.key==="Escape"){closeIconModal()}};ov.classList.add("show");setTimeout(function(){inp.focus()},50)}
+function closeIconModal(){iconExtractRequestId++;iconExtractPending=false;resetIconExtractBtn();document.getElementById("iconOverlay").classList.remove("show")}
 function iconModalError(msg){var el=document.getElementById("iconModalError");el.textContent=msg;el.style.display="block"}
-function submitIconExtract(){var inp=document.getElementById("iconTargetInput"),target=inp.value.trim(),syntax=queryEditorSyntax;if(!target){iconModalError("请输入网站地址");return}var btn=document.getElementById("iconExtractBtn"),oldText=btn.textContent;btn.disabled=true;btn.textContent="提取中...";fetch("/api/icon",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:target})}).then(function(r){return r.json()}).then(function(data){if(!data.success){iconModalError(formatApiError(data,"icon 提取失败"));return}var info=data.data||{},q="";rememberIconPair(info.icon_hash,info.icon_md5);if(syntax==="hunter"){var md5=info.icon_md5;if(!md5){iconModalError("请输入网站地址以提取 Hunter 图标 MD5");return}q='web.icon="'+md5+'"'}else{var hash=info.icon_hash;if(!hash){iconModalError("服务器返回数据缺少 icon_hash，请重试");return}q='icon_hash="'+hash+'"'}if(queryEditorSyntax!==syntax||(searchFormProvider!=="aggregate"&&searchFormProvider!==syntax)){searchForms[syntax].draft=q;closeIconModal();return}var qin=document.getElementById("queryInput");qin.value=q;autoResizeQueryInput();closeIconModal();qin.focus()}).catch(function(e){iconModalError("网络错误: "+e.message)}).finally(function(){btn.disabled=false;btn.textContent=oldText})}
+function submitIconExtract(){var btn=document.getElementById("iconExtractBtn");if(iconExtractPending||(btn&&btn.disabled))return;var inp=document.getElementById("iconTargetInput"),target=inp.value.trim(),syntax=queryEditorSyntax;if(!target){iconModalError("请输入网站地址");return}var requestId=++iconExtractRequestId;iconExtractPending=true;btn.disabled=true;btn.textContent="提取中...";fetch("/api/icon",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:target})}).then(function(r){return r.json()}).then(function(data){if(requestId!==iconExtractRequestId)return;if(!data.success){iconModalError(formatApiError(data,"icon 提取失败"));return}var info=data.data||{},q="";rememberIconPair(info.icon_hash,info.icon_md5);if(syntax==="hunter"){var md5=info.icon_md5;if(!md5){iconModalError("请输入网站地址以提取 Hunter 图标 MD5");return}q='web.icon="'+md5+'"'}else{var hash=info.icon_hash;if(!hash){iconModalError("服务器返回数据缺少 icon_hash，请重试");return}q='icon_hash="'+hash+'"'}if(queryEditorSyntax!==syntax||(searchFormProvider!=="aggregate"&&searchFormProvider!==syntax)){searchForms[syntax].draft=q;closeIconModal();return}var qin=document.getElementById("queryInput");qin.value=q;autoResizeQueryInput();closeIconModal();qin.focus()}).catch(function(e){if(requestId!==iconExtractRequestId)return;iconModalError("网络错误: "+e.message)}).finally(function(){if(requestId!==iconExtractRequestId)return;iconExtractPending=false;resetIconExtractBtn()})}
 function applyInstantResults(data,fromCache){
   clearMessage();
   currentResults=data.data.results||[];
@@ -1836,7 +1856,7 @@ function formatHunterQuotaNote(data){
   return "";
 }
 function pendingPreviewRequestKey(provider,accounts,params){
-  return JSON.stringify([provider,accounts.map(function(account){return account.id}),params.query,params.size,params.fields,params.full,params.syntax||"",params.icon_pairs||null]);
+  return JSON.stringify([provider,accounts.map(function(account){return [account.id,account.scope]}),params.query,params.size,params.fields,params.full,params.syntax||"",params.icon_pairs||null]);
 }
 async function readAccountConfig(force=false){
   var pending=pendingPreview;
@@ -1926,9 +1946,10 @@ async function doInstantSearch(query,forceRefresh,provider){
   if(queryEditorSyntax!==provider)params.syntax=queryEditorSyntax;
   var iconPairs=activeIconPairs(query);
   if(iconPairs&&(aggregate||queryEditorSyntax!==provider))params.icon_pairs=iconPairs;
+  var currentScope=previewAccountScope(provider,accounts);
   var requestKey=pendingPreviewRequestKey(provider,accounts,params);
   var pending=pendingPreview;
-  if(pending&&(forceRefresh||pending.requestKey!==requestKey)){
+  if(pending&&(forceRefresh||pending.requestKey!==requestKey||pending.scope!==currentScope)){
     pending=pendingPreview=null;
   }
   clearResults();showMessage("info",(provider!=="fofa"&&params.size>100)?"查询中...（Hunter 分页拉取中，请稍候）":"查询中...");
@@ -2101,6 +2122,7 @@ function renderResults(data){
   currentView=rows;
   vsLastWindow=null;
   if(rows.length===0){
+    colWidthsRef=null;
     table.style.display="none";
     empty.style.display="block";
     var hasMatches=sources?Object.values(sources).some(function(source){return source.total>0}):data.total>0;
@@ -2133,15 +2155,18 @@ function renderResults(data){
   updateLayout();
   renderVirtual();
 }
-function buildUrl(host,protocol,port){host=host==null?"":String(host);if(!host)return"";if(host.indexOf("http")===0)return host;var hasPort=false,rb=host.lastIndexOf("]"),tail=rb>=0?host.slice(rb+1):host,colon=tail.lastIndexOf(":");if(colon>=0&&(rb>=0||host.indexOf(":")===colon)){var ps=tail.slice(colon+1),n=+ps;hasPort=/^\d+$/.test(ps)&&n<=65535}port=port==null||port===""?"":String(port);protocol=protocol?String(protocol).toLowerCase():(port==="443"||port==="8443"||port==="4443"?"https":"http");if(protocol.indexOf(",")>-1)protocol=protocol.split(",")[0];if(!hasPort&&port){if((protocol==="http"&&port==="80")||(protocol==="https"&&port==="443"))return protocol+"://"+host;return protocol+"://"+host+":"+port}return protocol+"://"+host}
-function buildRowsHtml(pageRows,cols){var html="";pageRows.forEach(function(row){html+="<tr>";cols.forEach(function(col){var val=previewValue(row[col]),isSource=col==="source"&&currentPreviewSources,cls=isSource?"src-cell":((col==="ip"||col==="port"||col==="host")?" mono":"");if(isSource){html+='<td class="src-cell" title="'+escAttr(val)+'">'+sourceCellHtml(val)+"</td>"}else if((col==="host"||col==="url")&&val&&(instantProvider==="fofa"||/^https?:\/\//i.test(val))){var url=instantProvider==="fofa"?buildUrl(val,row.protocol,row.port):val;html+='<td class="'+escAttr(cls)+'" title="'+escAttr(val)+'"><a href="'+escAttr(url)+'" target="_blank" rel="noopener">'+escHtml(val)+"</a></td>"}else html+='<td class="'+escAttr(cls)+'" title="'+escAttr(val)+'">'+escHtml(val)+"</td>"});html+="</tr>"});return html}
+function buildUrl(host,protocol,port){host=host==null?"":String(host);if(!host)return"";if(/^https?:\/\//i.test(host))return host;var hasPort=false,rb=host.lastIndexOf("]"),tail=rb>=0?host.slice(rb+1):host,colon=tail.lastIndexOf(":");if(colon>=0&&(rb>=0||host.indexOf(":")===colon)){var ps=tail.slice(colon+1),n=+ps;hasPort=/^\d+$/.test(ps)&&n<=65535}port=port==null||port===""?"":String(port);protocol=protocol?String(protocol).toLowerCase():(port==="443"||port==="8443"||port==="4443"?"https":"http");if(protocol.indexOf(",")>-1)protocol=protocol.split(",")[0];if(!hasPort&&port){if((protocol==="http"&&port==="80")||(protocol==="https"&&port==="443"))return protocol+"://"+host;return protocol+"://"+host+":"+port}return protocol+"://"+host}
+function buildRowsHtml(pageRows,cols){var html="";pageRows.forEach(function(row){html+="<tr>";cols.forEach(function(col){var val=previewValue(row[col]),isSource=col==="source"&&currentPreviewSources,cls=isSource?"src-cell":((col==="ip"||col==="port"||col==="host")?" mono":"");var linkUrl="";if(!isSource&&(col==="host"||col==="url")&&val){var candidate=instantProvider==="fofa"?buildUrl(val,row.protocol,row.port):val;if(/^https?:\/\//i.test(candidate))linkUrl=candidate}if(isSource){html+='<td class="src-cell" title="'+escAttr(val)+'">'+sourceCellHtml(val)+"</td>"}else if(linkUrl){html+='<td class="'+escAttr(cls)+'" title="'+escAttr(val)+'"><a href="'+escAttr(linkUrl)+'" target="_blank" rel="noopener">'+escHtml(val)+"</a></td>"}else html+='<td class="'+escAttr(cls)+'" title="'+escAttr(val)+'">'+escHtml(val)+"</td>"});html+="</tr>"});return html}
 function getScrollBox(){return document.getElementById("resultsTable").parentElement}
+function isResultsTableVisible(){var area=document.getElementById("resultsArea"),table=document.getElementById("resultsTable"),box=getScrollBox();return !!(area&&area.style.display!=="none"&&table&&table.style.display!=="none"&&box&&box.clientWidth>0)}
 function measureRowHeight(){var cols=currentColumns,probe=currentView[0]||{},tbody=document.querySelector("#resultsTable tbody");var n=Math.min(8,currentView.length||1),rows=[];for(var k=0;k<n;k++)rows.push(probe);tbody.innerHTML=buildRowsHtml(rows,cols);vsLastWindow=null;var h=tbody.offsetHeight;return h>0?h/n:31}
 var colWidthsRef=null,lastTableAvail=0;var fitToWindow=true;function toggleFitToWindow(el){fitToWindow=el.checked;colWidthsRef=null;stabilizeColumnWidths();renderVirtual()}
 var COMPACT_COL_FLOOR={port:70,protocol:96,status_code:82,country:90,ip:128};
 function stabilizeColumnWidths(){
   var table=document.getElementById("resultsTable"),oldCg=table.querySelector("colgroup");
-  if(colWidthsRef===currentResults&&oldCg)return;
+  if(!isResultsTableVisible()){colWidthsRef=null;return}
+  var availBox=getScrollBox(),availWidth=Math.max(availBox&&availBox.clientWidth?availBox.clientWidth:0,760);
+  if(colWidthsRef===currentResults&&oldCg&&(!fitToWindow||availWidth===lastTableAvail))return;
   colWidthsRef=currentResults;
   var cols=currentColumns;
   if(oldCg)oldCg.remove();
@@ -2214,7 +2239,7 @@ function stabilizeColumnWidths(){
   vsLastWindow=null;
 }
 function renderVirtual(){var box=getScrollBox();if(!box)return;var total=currentView.length,tbody=document.querySelector("#resultsTable tbody");if(total===0){if(tbody.childNodes.length)tbody.innerHTML="";vsLastWindow=null;return}if(!rowHeight)rowHeight=measureRowHeight();var cols=currentColumns,vh=Math.max(box.clientHeight||0,parseFloat(box.style.maxHeight)||0);if(vh<=0)return;var st=box.scrollTop;var start=Math.max(0,Math.floor(st/rowHeight)-OVERSCAN);var end=Math.min(total,Math.ceil((st+vh)/rowHeight)+OVERSCAN);if(vsLastWindow&&vsLastWindow[0]===start&&vsLastWindow[1]===end&&vsLastWindow[2]===cols.length)return;if(!vsLastWindow){tbody.innerHTML=""}else if(vsLastWindow[2]!==cols.length){tbody.innerHTML=""}if(!tbody.childNodes.length){tbody.appendChild(document.createElement("tr"));tbody.appendChild(document.createElement("tr"))}var topSpacer=tbody.firstChild,bottomSpacer=tbody.lastChild;var need=2+(end-start);while(tbody.childNodes.length>need)tbody.removeChild(bottomSpacer.previousSibling);while(tbody.childNodes.length<need)tbody.insertBefore(document.createElement("tr"),bottomSpacer);topSpacer.className="vs-spacer";topSpacer.style.display=start>0?"":"none";topSpacer.style.height=(start*rowHeight)+"px";topSpacer.style.padding="0";topSpacer.style.border="0";topSpacer._striped=false;topSpacer._idx=null;var tds=topSpacer.childNodes;while(tds.length>1)topSpacer.removeChild(tds.lastChild);if(!tds.length){var td=document.createElement("td");td.colSpan=cols.length;td.style.padding="0";td.style.border="0";topSpacer.appendChild(td)}else{tds[0].colSpan=cols.length;tds[0].style.padding="0";tds[0].style.border="0";if(tds[0].innerHTML)tds[0].innerHTML=""}bottomSpacer.className="vs-spacer";bottomSpacer.style.display=total>end?"":"none";bottomSpacer.style.height=((total-end)*rowHeight)+"px";bottomSpacer.style.padding="0";bottomSpacer.style.border="0";bottomSpacer._striped=false;bottomSpacer._idx=null;var btds=bottomSpacer.childNodes;while(btds.length>1)bottomSpacer.removeChild(btds.lastChild);if(!btds.length){var btd=document.createElement("td");btd.colSpan=cols.length;btd.style.padding="0";btd.style.border="0";bottomSpacer.appendChild(btd)}else{btds[0].colSpan=cols.length;btds[0].style.padding="0";btds[0].style.border="0";if(btds[0].innerHTML)btds[0].innerHTML=""}var dataNodes=[];for(var k=1;k<tbody.childNodes.length-1;k++)dataNodes.push(tbody.childNodes[k]);var stale=[];for(var k=0;k<dataNodes.length;k++){var n=dataNodes[k];if(n._idx>=start&&n._idx<end){}else{stale.push(n)}}var stalePos=0;for(var i=start;i<end;i++){var match=null;for(var k=0;k<dataNodes.length;k++){var n=dataNodes[k];if(n._idx===i){match=n;break}}if(match){match.classList.toggle("vs-last",i===total-1);tbody.insertBefore(match,bottomSpacer)}else{var reuse=stalePos<stale.length?stale[stalePos++]:null;if(reuse){updateRowNode(reuse,currentView[i],cols,i);reuse._idx=i;tbody.insertBefore(reuse,bottomSpacer)}else{var fresh=document.createElement("tr");updateRowNode(fresh,currentView[i],cols,i);fresh._idx=i;tbody.insertBefore(fresh,bottomSpacer)}}}vsLastWindow=[start,end,cols.length]}
-function updateRowNode(tr,row,cols,rowIndex){if(tr.classList.contains("vs-spacer"))tr.classList.remove("vs-spacer");if(tr.style.height)tr.style.height="";if(tr.style.padding)tr.style.padding="";if(tr.style.border)tr.style.border="";var striped=rowIndex%2===1;if(tr._striped!==striped){tr.classList.toggle("vs-stripe",striped);tr._striped=striped}tr.classList.toggle("vs-last",rowIndex===currentView.length-1);var need=cols.length,cells=tr.childNodes;while(cells.length>need)tr.removeChild(cells.lastChild);for(var c=0;c<need;c++){var col=cols[c],val=previewValue(row[col]),isSource=col==="source"&&!!currentPreviewSources,isLink=!isSource&&(col==="host"||col==="url")&&val&&(instantProvider==="fofa"||/^https?:\/\//i.test(val)),cls=isSource?"src-cell":((col==="ip"||col==="port"||col==="host")?" mono":""),td=cells[c];if(!td){td=document.createElement("td");tr.appendChild(td)}else{if(td.style.padding)td.style.padding="";if(td.style.border)td.style.border="";if(td.style.height)td.style.height="";if(td.colSpan&&td.colSpan!==1)td.colSpan=1}if(td.className!==cls)td.className=cls;if(isSource){if(td.dataset.source!==val){td.innerHTML=sourceCellHtml(val);td.dataset.source=val}if(td.getAttribute("title")!==val)td.setAttribute("title",val)}else if(isLink){delete td.dataset.source;var url=instantProvider==="fofa"?buildUrl(val,row.protocol,row.port):val;var a=td.firstChild;if(!a||a.tagName!=="A"){td.innerHTML="";a=document.createElement("a");a.target="_blank";a.rel="noopener";td.appendChild(a)}if(a.getAttribute("href")!==url)a.setAttribute("href",url);if(a.textContent!==val)a.textContent=val;if(td.getAttribute("title")!==val)td.setAttribute("title",val)}else{delete td.dataset.source;var n=td.firstChild;if(td.childNodes.length!==1||n.nodeType!==3){td.innerHTML="";td.appendChild(document.createTextNode(val))}else if(n.nodeValue!==val){n.nodeValue=val}if(td.getAttribute("title")!==val)td.setAttribute("title",val)}}}
+function updateRowNode(tr,row,cols,rowIndex){if(tr.classList.contains("vs-spacer"))tr.classList.remove("vs-spacer");if(tr.style.height)tr.style.height="";if(tr.style.padding)tr.style.padding="";if(tr.style.border)tr.style.border="";var striped=rowIndex%2===1;if(tr._striped!==striped){tr.classList.toggle("vs-stripe",striped);tr._striped=striped}tr.classList.toggle("vs-last",rowIndex===currentView.length-1);var need=cols.length,cells=tr.childNodes;while(cells.length>need)tr.removeChild(cells.lastChild);for(var c=0;c<need;c++){var col=cols[c],val=previewValue(row[col]),isSource=col==="source"&&!!currentPreviewSources,linkUrl="";if(!isSource&&(col==="host"||col==="url")&&val){var candidate=instantProvider==="fofa"?buildUrl(val,row.protocol,row.port):val;if(/^https?:\/\//i.test(candidate))linkUrl=candidate}var cls=isSource?"src-cell":((col==="ip"||col==="port"||col==="host")?" mono":""),td=cells[c];if(!td){td=document.createElement("td");tr.appendChild(td)}else{if(td.style.padding)td.style.padding="";if(td.style.border)td.style.border="";if(td.style.height)td.style.height="";if(td.colSpan&&td.colSpan!==1)td.colSpan=1}if(td.className!==cls)td.className=cls;if(isSource){if(td.dataset.source!==val){td.innerHTML=sourceCellHtml(val);td.dataset.source=val}if(td.getAttribute("title")!==val)td.setAttribute("title",val)}else if(linkUrl){delete td.dataset.source;var url=linkUrl;var a=td.firstChild;if(!a||a.tagName!=="A"){td.innerHTML="";a=document.createElement("a");a.target="_blank";a.rel="noopener";td.appendChild(a)}if(a.getAttribute("href")!==url)a.setAttribute("href",url);if(a.textContent!==val)a.textContent=val;if(td.getAttribute("title")!==val)td.setAttribute("title",val)}else{delete td.dataset.source;var n=td.firstChild;if(td.childNodes.length!==1||n.nodeType!==3){td.innerHTML="";td.appendChild(document.createTextNode(val))}else if(n.nodeValue!==val){n.nodeValue=val}if(td.getAttribute("title")!==val)td.setAttribute("title",val)}}}
 function setupVirtualScroll(){var box=getScrollBox();if(!box||box._vsBound)return;box._vsBound=true;var tick=false,scrollTimer=null;var table=document.getElementById("resultsTable");box.addEventListener("scroll",function(){if(table)table.classList.add("scrolling");if(scrollTimer)clearTimeout(scrollTimer);scrollTimer=setTimeout(function(){scrollTimer=null;if(table)table.classList.remove("scrolling")},180);if(tick)return;tick=true;requestAnimationFrame(function(){tick=false;renderVirtual()})})}
 function previewTimestamp(){return new Date().toISOString().replace(/[-:]/g,"").replace(/\..+/,"").replace("T","_")}
 function previewColumns(){return currentColumns.length?currentColumns:Object.keys(currentResults[0]||{})}
@@ -2245,7 +2270,7 @@ function filteredPreviewRows(){
 }
 function previewRows(src){var cols=previewColumns();return src.map(function(row){var out={};cols.forEach(function(col){out[col]=row[col]!==undefined&&row[col]!==null?row[col]:""});return out})}
 function csvCell(v){var s=previewValue(v);return /[",\r\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s}
-function previewUrl(row){var val=row.url||row.link||row.host||"";if(!val&&row.ip)val=row.ip;if(val&&row.host&&String(val).indexOf("http")!==0)val=buildUrl(val,row.protocol,row.port);return val}
+function previewUrl(row){var val=row.url||row.link||row.host||"";if(!val&&row.ip)val=row.ip;if(val&&row.host&&!/^https?:\/\//i.test(String(val)))val=buildUrl(val,row.protocol,row.port);return val}
 function downloadPreviewBlob(content,filename,type){var blob=new Blob([content],{type:type}),url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url)},1000)}
 var copyStatusTimer=null;
 function showPreviewStatus(text,title){
@@ -2381,7 +2406,7 @@ function exportPreview(format){
   showPreviewStatus("已导出 "+exportedCount.toLocaleString()+" 条");
 }
 function sortValueCompare(a,b){var na=Number(a),nb=Number(b);if(a!==""&&b!==""&&!isNaN(na)&&!isNaN(nb))return na<nb?-1:(na>nb?1:0);return a<b?-1:(a>b?1:0)}
-function sortBy(col){if(sortColumn===col){sortAsc=!sortAsc}else{sortColumn=col;sortAsc=true}currentResults.sort(function(a,b){var r=sortValueCompare(previewValue(a[col]),previewValue(b[col]));return sortAsc?r:-r});renderCurrentView()}
+function sortBy(col){exitPickMode();if(sortColumn===col){sortAsc=!sortAsc}else{sortColumn=col;sortAsc=true}currentResults.sort(function(a,b){var r=sortValueCompare(previewValue(a[col]),previewValue(b[col]));return sortAsc?r:-r});renderCurrentView()}
 var pickModeActive=false,pickModeAction="query",excludedFilters=[],sourceFilter=null;
 function enterPickMode(mode){if(!currentResults.length){showMessage("error","当前预览没有可选取的结果");return}if(pickModeActive)return;pickModeActive=true;pickModeAction=mode;var t=document.getElementById("resultsTable");t.classList.add("picking");var bId=mode==="filter"?"pickFilterBtn":"pickQueryBtn",b=document.getElementById(bId);if(b)b.classList.add("pick-active");t.addEventListener("click",pickTableClick,true);document.addEventListener("keydown",pickKeyHandler);showPreviewStatus(mode==="filter"?"不看：点击单元格排除该值，Esc 取消":"加入查询：点击单元格选取值加入查询，Esc 取消")}
 function exitPickMode(){if(!pickModeActive)return;pickModeActive=false;var t=document.getElementById("resultsTable");if(t){t.classList.remove("picking");t.removeEventListener("click",pickTableClick,true)}["pickFilterBtn","pickQueryBtn"].forEach(function(id){var b=document.getElementById(id);if(b)b.classList.remove("pick-active")});document.removeEventListener("keydown",pickKeyHandler);showPreviewStatus(activeFilterStatusText(currentView.length))}
@@ -2396,6 +2421,13 @@ function applyQueryPick(field,value){
   }else{
     var qf=mapQueryField(field);
     if(!qf){showPreviewStatus("该列不支持直接加入查询");return}
+    if(searchFormProvider==="aggregate"&&!value){
+      showPreviewStatus("该单元格为空，无法加入跨平台查询");return;
+    }
+    if(/[\r\n]/.test(value)){
+      value=value.split(/\r?\n/).map(function(line){return line.trim()}).find(Boolean)||"";
+    }
+    value=value.replace(/[\x00-\x1f]+/g," ").trim();
     if(searchFormProvider==="aggregate"&&!value){
       showPreviewStatus("该单元格为空，无法加入跨平台查询");return;
     }
@@ -2432,12 +2464,13 @@ function applyQueryPick(field,value){
   var input=document.getElementById("queryInput"),cur=input.value.trim();
   if(!cur)input.value=frag;
   else if(/(&&|\|\|)\s*$/.test(cur))input.value=cur+" "+frag;
-  else input.value=cur+" && "+frag;
+  else if(/\($/.test(cur))input.value=cur+frag;
+  else input.value=(hasTopLevelOr(cur)?"("+cur+")":cur)+" && "+frag;
   autoResizeQueryInput();input.focus();
   if(document.getElementById("instantAutoQuery").checked)executeSearch();
 }
 function addExclusion(field,value){for(var i=0;i<excludedFilters.length;i++){if(excludedFilters[i].field===field&&excludedFilters[i].value===value)return}excludedFilters.push({field:field,value:value});renderCurrentView()}
-function removeExclusion(index){if(index<0||index>=excludedFilters.length)return;excludedFilters.splice(index,1);renderCurrentView()}
+function removeExclusion(index){exitPickMode();if(index<0||index>=excludedFilters.length)return;excludedFilters.splice(index,1);renderCurrentView()}
 function renderExclusionChips(){var c=document.getElementById("exclusionChips");if(!c)return;var h="";excludedFilters.forEach(function(f,i){h+='<span class="exc-chip">不看 '+escHtml(displayColName(f.field))+'="'+escHtml(f.value)+'"<span class="exc-x" onclick="removeExclusion('+i+')">&times;</span></span>'});c.innerHTML=h}
 function renderCurrentView(){
   var view=filteredPreviewRows();
@@ -2785,6 +2818,31 @@ class _ConfigSnapshot:
         }
 
 
+def _validate_icon_proxy_url(raw: str, *, allow_implicit_http: bool = False) -> str:
+    """严格校验 HTTP(S) 代理地址，拒绝畸形端口、空白/控制字符与多余路径/参数。"""
+    if any(ord(ch) < 32 or ch in "\r\n\t\x00" for ch in raw):
+        raise ValueError("invalid proxy characters")
+    candidate = raw.strip()
+    if not candidate:
+        return ""
+    if any(ch.isspace() for ch in candidate) or any(ch in candidate for ch in "?#\\"):
+        raise ValueError("invalid proxy characters")
+    url_to_parse = candidate if ("://" in candidate or not allow_implicit_http) else f"http://{candidate}"
+    parsed = urlparse(url_to_parse)
+    port = parsed.port
+    if (
+        (parsed.scheme or "").lower() not in {"http", "https"}
+        or not parsed.hostname
+        or port == 0
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+    ):
+        raise ValueError("invalid proxy url")
+    return candidate
+
+
 class ConfigManager:
 
     def __init__(self, config_file: Optional[Path] = None):
@@ -2960,33 +3018,31 @@ class ConfigManager:
         return ""
 
     def _load_icon_config(self, data: dict, issues: list[str]) -> tuple[Optional[bool], str]:
-        """校验可选 [icon] 代理配置；格式有误时记录提示并回退默认值。"""
+        """校验可选 [icon] 代理配置；格式有误时记录提示并回退关闭（fail-closed）。"""
         icon_cfg = data.get("icon")
         if icon_cfg is None:
             return None, ""
         if not isinstance(icon_cfg, dict):
             issues.append("icon 需要是配置表")
-            return None, ""
+            return False, ""
         use_proxy = icon_cfg.get("use_proxy")
+        invalid = False
         if use_proxy is not None and not isinstance(use_proxy, bool):
             issues.append("icon.use_proxy 需要填写布尔值 true 或 false")
-            use_proxy = None
+            invalid = True
         raw_proxy = icon_cfg.get("proxy", "")
         proxy_url = ""
         if not isinstance(raw_proxy, str):
             issues.append("icon.proxy 需要填写文本")
+            invalid = True
         else:
-            candidate = raw_proxy.strip()
-            if candidate:
-                try:
-                    parsed = urlparse(candidate)
-                    _ = parsed.port
-                    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-                        raise ValueError
-                except ValueError:
-                    issues.append("icon.proxy 需要填写有效的 http:// 或 https:// 代理地址")
-                else:
-                    proxy_url = candidate
+            try:
+                proxy_url = _validate_icon_proxy_url(raw_proxy)
+            except ValueError:
+                issues.append("icon.proxy 需要填写有效的 http:// 或 https:// 代理地址")
+                invalid = True
+        if invalid or use_proxy is False:
+            return False, ""
         return use_proxy, proxy_url
 
     @property
@@ -3174,6 +3230,12 @@ def fetch_latest_release(timeout: float = UPDATE_CHECK_TIMEOUT) -> Optional[tupl
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = _read_limited(resp, UPDATE_RESPONSE_LIMIT)
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return None
     except Exception:
         return None
     if not raw:
@@ -3923,7 +3985,7 @@ def _api_fields(fields: str) -> str:
 
 def _infer_domain_from_host(host: str) -> str:
     """从 host 或 URL 中提取可用 domain，IP 字面量返回空字符串"""
-    parsed = urlparse(host if host.startswith("http") else f"//{host}")
+    parsed = urlparse(host if re.match(r"^https?://", host, re.I) else f"//{host}")
     hostname = parsed.hostname or host
     try:
         ipaddress.ip_address(hostname)
@@ -3958,7 +4020,6 @@ class IconExtractError(Exception):
     pass
 
 
-_ICON_HASH_RE = re.compile(r"^-?\d+$")
 _FETCH_TIMEOUT = 10
 _MAX_HTML_BYTES = 2 * 1024 * 1024
 _MAX_ICON_BYTES = 5 * 1024 * 1024
@@ -4209,7 +4270,11 @@ def _icon_http_proxies(url: str, *, proxy_url: str = "") -> dict[str, str]:
     if scheme not in ("http", "https") or not host:
         return {}
     if proxy_url:
-        return {scheme: proxy_url}
+        try:
+            validated = _validate_icon_proxy_url(proxy_url)
+        except ValueError:
+            return {}
+        return {scheme: validated} if validated else {}
     hostport = f"{host}:{parts.port}" if parts.port else host
     try:
         if urllib.request.proxy_bypass(hostport):
@@ -4220,17 +4285,11 @@ def _icon_http_proxies(url: str, *, proxy_url: str = "") -> dict[str, str]:
     candidate = proxies.get(scheme) or proxies.get("all") or ""
     if not isinstance(candidate, str):
         return {}
-    candidate = candidate.strip()
-    if not candidate:
-        return {}
     try:
-        parsed_proxy = urlparse(candidate if "://" in candidate else f"http://{candidate}")
-        _ = parsed_proxy.port
+        validated = _validate_icon_proxy_url(candidate, allow_implicit_http=True)
     except ValueError:
         return {}
-    if (parsed_proxy.scheme or "").lower() not in ("http", "https") or not parsed_proxy.hostname:
-        return {}
-    return {scheme: candidate}
+    return {scheme: validated} if validated else {}
 
 
 def _icon_ssl_context() -> ssl.SSLContext:
@@ -4727,7 +4786,7 @@ def resolve_icon(
             "icon_bytes": icon_bytes,
         }
 
-    if _ICON_HASH_RE.match(target):
+    if _ICON_HASH_RE.fullmatch(target):
         return _result(b"", "", "hash", icon_hash=target)
 
     if allow_file:
@@ -4904,7 +4963,12 @@ class HunterClient:
             if code not in (200, "200"):
                 detail = response.get("message") or response.get("msg") or f"状态码 {code if code is not None else '未知'}"
                 redacted = _redact_sensitive(detail, self.key)
-                if attempt < attempts and (code in (429, "429") or _is_retryable_api_error(detail)):
+                retryable_code = (
+                    not isinstance(code, bool)
+                    and code is not None
+                    and str(code).strip() in {"429", "500", "502", "503", "504"}
+                )
+                if attempt < attempts and (retryable_code or _is_retryable_api_error(detail)):
                     time.sleep(min(1.5 * attempt, 4.0))
                     continue
                 raise FofaAPIError(f"{error_prefix}: {redacted}")
@@ -4972,9 +5036,9 @@ class HunterClient:
         partial_error = ""
         pages_fetched = 0
         page = 1
+        page_size = min(target, HUNTER_PAGE_MAX_SIZE)
 
         while len(results) < target:
-            page_size = min(target - len(results), HUNTER_PAGE_MAX_SIZE)
             if page > 1 and page_interval > 0:
                 time.sleep(page_interval)
             try:
@@ -5019,8 +5083,10 @@ class HunterClient:
             if page == 1 or page_total > total:
                 total = page_total
             pages_fetched += 1
-            page_results = [{name: row[name] for name in fields if name in row} for row in rows]
-            for row in rows:
+            remaining = target - len(results)
+            kept_rows = rows[:remaining]
+            page_results = [{name: row[name] for name in fields if name in row} for row in kept_rows]
+            for row in kept_rows:
                 if isinstance(row.get("ip"), str) and row["ip"]:
                     unique_ips.add(row["ip"])
             results.extend(page_results)
@@ -5045,10 +5111,6 @@ class HunterClient:
             if len(rows) < page_size or (total > 0 and len(results) >= total):
                 break
             page += 1
-
-        if len(results) > target:
-            results = results[:target]
-            unique_ips = {row["ip"] for row in results if isinstance(row.get("ip"), str) and row["ip"]}
 
         return SearchStats(
             total=total,
@@ -5134,7 +5196,14 @@ class FofaClient:
                 with urllib.request.urlopen(url, timeout=45) as resp:
                     data = json.loads(resp.read().decode())
             except Exception as e:
-                detail = _redact_sensitive(e, self.key)
+                try:
+                    detail = _redact_sensitive(e, self.key)
+                finally:
+                    if isinstance(e, urllib.error.HTTPError):
+                        try:
+                            e.close()
+                        except Exception:
+                            pass
                 if attempt >= max_retries:
                     raise FofaAPIError(f"请求失败: {detail}") from None
                 if retry_callback:
@@ -5442,7 +5511,7 @@ def build_url(r: FofaResult) -> str:
     """根据 host、protocol、port 组装完整 URL"""
     if not r.host:
         return ""
-    if r.host.startswith("http"):
+    if re.match(r"^https?://", r.host, re.I):
         return r.host
 
     parsed = urlparse(f"//{r.host}")
@@ -5493,6 +5562,7 @@ def _preview_search(
 
 def _aggregate_provider_fields(provider: str, columns: list[str]) -> str:
     index = AGGREGATE_PROVIDERS.index(provider)
+    col_set = set(columns)
     fields = dict.fromkeys(
         AGGREGATE_FIELD_MAP[column][index]
         for column in (*_AGGREGATE_ENDPOINT_FIELDS, *columns)
@@ -5500,6 +5570,17 @@ def _aggregate_provider_fields(provider: str, columns: list[str]) -> str:
     )
     if provider == "hunter":
         fields["domain"] = None
+        if "country" in col_set:
+            fields["province"] = None
+            fields["city"] = None
+        if "city" in col_set:
+            fields["country"] = None
+    elif provider == "fofa":
+        if "server" in col_set:
+            fields["header"] = None
+        if "country" in col_set:
+            fields["region"] = None
+            fields["city"] = None
     return ",".join(fields)
 
 
@@ -5535,7 +5616,7 @@ def _aggregate_origin(address: str) -> tuple[str, Optional[int], str]:
         return "", None, ""
 
 
-_HTTP_STATUS_LINE_RE = re.compile(r"(?:^|\r?\n\r?\n)\s*HTTP/\d+(?:\.\d+)?\s+([1-5]\d{2})(?:\s|$)", re.IGNORECASE)
+_HTTP_STATUS_LINE_RE = re.compile(r"(?:^|\r?\n\r?\n)[ \t]*HTTP/\d+(?:\.\d+)?\s+([1-5]\d{2})(?:\s|$)", re.IGNORECASE)
 _HTTP_SERVER_HEADER_RE = re.compile(r"(?:^|\r?\n)server\s*:\s*([^\r\n]+)", re.IGNORECASE)
 _ISO_DATETIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$")
 _REGION_SUFFIX_RE = re.compile(r"(?:壮族|回族|维吾尔)?自治区$|特别行政区$|[省市]$")
@@ -5605,7 +5686,8 @@ def _normalize_aggregate_region(value: object) -> str:
     text = _config_text(value)
     if not text or text in {"-", "—", "未知"} or text.lower() in {"unknown", "none", "n/a"}:
         return ""
-    lower = re.sub(r"\s+(?:province|municipality|autonomous region|sheng|shi)$", "", text.lower()).strip()
+    collapsed = re.sub(r"\s+", " ", text.lower())
+    lower = re.sub(r" (?:province|municipality|autonomous region|sheng|shi)$", "", collapsed).strip()
     if lower in _REGION_EN_TO_ZH:
         return _REGION_EN_TO_ZH[lower]
     if any("\u4e00" <= ch <= "\u9fff" for ch in text):
@@ -5621,12 +5703,17 @@ def _normalize_aggregate_city(value: object, country: str = "") -> str:
         return ""
     if country and country not in {"中国香港", "中国澳门", "新加坡"} and _normalize_aggregate_country(text) == country:
         return ""
-    lower = re.sub(r"\s+(?:city|shi)$", "", text.lower()).strip()
+    collapsed = re.sub(r"\s+", " ", text.lower())
+    if collapsed in _CITY_EN_TO_ZH:
+        return _CITY_EN_TO_ZH[collapsed]
+    lower = re.sub(r" (?:city|shi)$", "", collapsed).strip()
     if lower in _CITY_EN_TO_ZH:
         return _CITY_EN_TO_ZH[lower]
     if any("\u4e00" <= ch <= "\u9fff" for ch in text):
         cleaned = re.sub(r"^中国(?=(?:香港|澳门|台湾))", "", text)
         cleaned = re.sub(r"特别行政区$", "", cleaned)
+        if cleaned in _CITY_ZH_TO_EN:
+            return cleaned
         if len(cleaned) > 2 and cleaned.endswith("市"):
             cleaned = cleaned[:-1]
         return cleaned or text
@@ -5643,9 +5730,7 @@ def _aggregate_record(record: dict, provider: str, columns: list[str]) -> tuple[
     }
     ip = _aggregate_ip(row["ip"])
     address = _config_text(row["url"])
-    domain = _config_text(record.get("domain")) if provider == "hunter" else ""
-    if domain in {"-", "—"}:
-        domain = ""
+    domain = _clean_aggregate_text(record.get("domain"), drop_placeholders=True) if provider == "hunter" else ""
     url_host, url_port, scheme = _aggregate_origin(address or domain or ip)
     host = url_host
     host_ip = _aggregate_ip(host)
@@ -6515,7 +6600,7 @@ class ExportTask:
     account_name: str = ""
 
 
-def _redact_sensitive(text: object, *secrets: str) -> str:
+def _redact_sensitive(text: object, *secrets: str, redact_key_param: bool = True) -> str:
     safe_text = str(text)
     values = sorted(
         {value for value in secrets if isinstance(value, str) and value},
@@ -6538,7 +6623,9 @@ def _redact_sensitive(text: object, *secrets: str) -> str:
                 encoded += r"|%(?:25)*2B"
             parts.append(f"(?:(?i:{encoded})|{literal})")
         safe_text = re.sub("".join(parts), "***", safe_text)
-    return re.sub(r"(key=)[^&\s]+", r"\1***", safe_text, flags=re.IGNORECASE)
+    if redact_key_param:
+        return re.sub(r"(key=)[^&\s]+", r"\1***", safe_text, flags=re.IGNORECASE)
+    return safe_text
 
 
 def _make_task_cancel_check(task_id: str):
@@ -7595,7 +7682,9 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                 except Exception as e:
                     source["error"] = _redact_sensitive(e, account.key, self._request_web_secret()) or "查询失败"
                     continue
-                source["query"] = _redact_sensitive(provider_query, account.key, self._request_web_secret())
+                source["query"] = _redact_sensitive(
+                    provider_query, account.key, self._request_web_secret(), redact_key_param=False,
+                )
                 fields = _aggregate_provider_fields(provider, columns)
                 pending[provider] = pool.submit(_preview_search, client, provider_query, fields, size), client
 
@@ -7646,8 +7735,12 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             if isinstance(server_addr, tuple) and server_addr
             else getattr(self, "listen_host", "127.0.0.1")
         )
+        is_loopback = _is_loopback_host(str(host))
+        auth_active = bool(config and config.web_auth_enabled and config.web_auth_secret)
+        if not is_loopback and not auth_active:
+            return False, ""
         return _effective_icon_proxy_policy(
-            icon_use_proxy, icon_proxy, default_allow=_is_loopback_host(str(host))
+            icon_use_proxy, icon_proxy, default_allow=is_loopback
         )
 
     def _handle_icon(self, parsed=None):
@@ -8145,8 +8238,11 @@ class FofaWebServer:
         if is_wildcard:
             for ip in _lan_ips():
                 print(f"[*] 局域网访问: {CYAN}http://{ip}:{self.port}{RESET}")
-        enabled, secret, startup_error = self.config_manager.web_auth_settings()
+        snap = self.config_manager.snapshot()
+        enabled, secret, startup_error = snap.web_auth_settings()
+        icon_use_proxy, icon_proxy = snap.icon_settings()
         auth_active = enabled and bool(secret)
+        is_loopback = _is_loopback_host(self.host)
         if startup_error:
             print(f"{YELLOW}[!] 请修复配置文件后再访问 Web UI{RESET}")
         elif enabled:
@@ -8159,11 +8255,21 @@ class FofaWebServer:
                     f"{YELLOW}[!] web_auth 已开启但未设置密钥（web_auth.secret 为空），"
                     f"任何访问密钥都无法登录，请先补充配置{RESET}"
                 )
-        if self.host not in ("127.0.0.1", "localhost", "::1") and not enabled and not startup_error:
+        if not is_loopback and not enabled and not startup_error:
             print(
                 f"{YELLOW}[!] 监听地址为非回环地址且访问鉴权未生效，"
                 f"局域网内任何人可访问并使用你的 FOFA 配额；"
                 f"建议在配置文件中开启 web_auth 访问鉴权{RESET}"
+            )
+        if not is_loopback and not auth_active and (icon_use_proxy is True or bool(icon_proxy)):
+            print(
+                f"{YELLOW}[!] 非回环监听且访问鉴权未生效，已禁用 [icon] 代理兼容；"
+                f"如需开启请先配置并启用 web_auth 访问鉴权{RESET}"
+            )
+        elif not is_loopback and auth_active and (icon_use_proxy is True or bool(icon_proxy)):
+            print(
+                f"{YELLOW}[!] 非回环监听已启用 [icon] 代理：目标域名将由代理端解析，"
+                f"请确保代理已拦截内网/元数据地址并妥善保管 web_auth.secret{RESET}"
             )
         print(f"[*] 按 {RED}Ctrl+C{RESET} 停止服务器\n")
 

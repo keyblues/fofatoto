@@ -9,6 +9,7 @@ monkeypatch urlopen 模拟。）
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import ipaddress
 import json
@@ -77,6 +78,43 @@ class FieldConstantsTest(unittest.TestCase):
         finally:
             fofatoto.WEB_FIELD_CATEGORIES[:] = saved
 
+    def test_aggregate_field_validation_catches_drift(self):
+        import copy
+
+        saved_cats = copy.deepcopy(fofatoto.AGGREGATE_FIELD_CATEGORIES)
+        saved_map = dict(fofatoto.AGGREGATE_FIELD_MAP)
+        try:
+            fofatoto.AGGREGATE_FIELD_CATEGORIES.append({"name": "x", "fields": ["bogus"]})
+            with self.assertRaises(ValueError):
+                fofatoto._validate_web_field_categories()
+            fofatoto.AGGREGATE_FIELD_CATEGORIES[:] = saved_cats
+
+            fofatoto.AGGREGATE_FIELD_MAP["bogus"] = ("ip", "ip")
+            with self.assertRaises(ValueError):
+                fofatoto._validate_web_field_categories()
+            fofatoto.AGGREGATE_FIELD_MAP.clear()
+            fofatoto.AGGREGATE_FIELD_MAP.update(saved_map)
+
+            fofatoto.AGGREGATE_FIELD_MAP["ip"] = ("", "")
+            with self.assertRaises(ValueError):
+                fofatoto._validate_web_field_categories()
+            fofatoto.AGGREGATE_FIELD_MAP.clear()
+            fofatoto.AGGREGATE_FIELD_MAP.update(saved_map)
+
+            fofatoto.AGGREGATE_FIELD_MAP["ip"] = ("not_a_fofa_field", "ip")
+            with self.assertRaises(ValueError):
+                fofatoto._validate_web_field_categories()
+            fofatoto.AGGREGATE_FIELD_MAP.clear()
+            fofatoto.AGGREGATE_FIELD_MAP.update(saved_map)
+
+            fofatoto.AGGREGATE_FIELD_MAP["ip"] = ("ip", "not_a_hunter_field")
+            with self.assertRaises(ValueError):
+                fofatoto._validate_web_field_categories()
+        finally:
+            fofatoto.AGGREGATE_FIELD_CATEGORIES[:] = saved_cats
+            fofatoto.AGGREGATE_FIELD_MAP.clear()
+            fofatoto.AGGREGATE_FIELD_MAP.update(saved_map)
+
 
 class FieldHelpersTest(unittest.TestCase):
     def test_field_names(self):
@@ -109,6 +147,7 @@ class FieldHelpersTest(unittest.TestCase):
         self.assertEqual(fofatoto._infer_domain_from_host("https://x.y.com/path"), "x.y.com")
         self.assertEqual(fofatoto._infer_domain_from_host("1.2.3.4"), "")
         self.assertEqual(fofatoto._infer_domain_from_host("1.2.3.4:443"), "")
+        self.assertEqual(fofatoto._infer_domain_from_host("httpbin.org:8443"), "httpbin.org")
 
 
 class RelayDetectTest(unittest.TestCase):
@@ -139,6 +178,13 @@ class BuildUrlTest(unittest.TestCase):
     def test_http_prefix_passthrough(self):
         self.assertEqual(
             fofatoto.build_url(make_result(host="http://x.com")), "http://x.com"
+        )
+        self.assertEqual(
+            fofatoto.build_url(make_result(host="HTTPS://x.com")), "HTTPS://x.com"
+        )
+        self.assertEqual(
+            fofatoto.build_url(make_result(host="httpbin.org", port="443")),
+            "https://httpbin.org",
         )
 
     def test_default_port_omitted(self):
@@ -490,6 +536,9 @@ class QueryConversionTest(unittest.TestCase):
             ("hunter", 'ip.city="中国香港"', 'city="Hong Kong"'),
             ("fofa", 'city="San Jose"', 'ip.city="圣何塞"'),
             ("hunter", 'ip.city="圣何塞"', 'city="San Jose"'),
+            ("fofa", 'city="Ho Chi Minh City"', 'ip.city="胡志明市"'),
+            ("hunter", 'ip.city="胡志明市"', 'city="Ho Chi Minh City"'),
+            ("hunter", 'ip.city="Ho Chi Minh City"', 'city="Ho Chi Minh City"'),
             ("fofa", 'is_ipv6=true', 'is_ipv6="true"'),
             ("hunter", 'is_ipv6="false"', 'is_ipv6=false'),
         )
@@ -550,6 +599,15 @@ class QueryConversionTest(unittest.TestCase):
             fofatoto.convert_query_syntax('icon_hash="999"', "fofa", "hunter", icon_pairs=pairs)
         with self.assertRaisesRegex(fofatoto.QueryConversionError, "图标指纹映射格式无效"):
             fofatoto.convert_query_syntax('title="A"', "fofa", "hunter", icon_pairs=["bad"])
+        # 超长数字和 Unicode 非 ASCII 数字不得通过 _ICON_HASH_RE 校验
+        with self.assertRaisesRegex(fofatoto.QueryConversionError, "图标指纹"):
+            fofatoto.convert_query_syntax(
+                'icon_hash="1234567890123"', "fofa", "hunter", icon_pairs={"1234567890123": md5},
+            )
+        with self.assertRaisesRegex(fofatoto.QueryConversionError, "图标指纹"):
+            fofatoto.convert_query_syntax(
+                'icon_hash="١٢٣"', "fofa", "hunter", icon_pairs={"١٢٣": md5},
+            )
 
     def test_editor_draft_allows_empty_equals_placeholders_only_when_opted_in(self):
         self.assertEqual(
@@ -627,6 +685,22 @@ class SearchRetryTest(unittest.TestCase):
             with self.assertRaises(fofatoto.FofaAPIError) as ctx:
                 client.search("q", fields="ip", max_retries=1)
         self.assertNotIn("SECRETKEY", str(ctx.exception))
+
+    def test_fofa_search_closes_http_error(self):
+        body = io.BytesIO(b"rate limited")
+        err = urllib.error.HTTPError("https://fofa.info/api", 429, "Too Many", {}, body)
+        client = fofatoto.FofaClient("https://fofa.info", "test-key")
+        with (
+            mock.patch.object(
+                urllib.request,
+                "urlopen",
+                side_effect=[err, FakeResponse({"error": False, "size": 0, "results": []})],
+            ),
+            mock.patch.object(fofatoto, "_sleep_interruptible"),
+        ):
+            stats = client.search("q", fields="ip")
+        self.assertEqual(stats.total, 0)
+        self.assertTrue(body.closed)
 
     def test_network_and_api_retry_details_redact_raw_and_encoded_key(self):
         key = "test-secret +/=123"
@@ -1434,10 +1508,31 @@ class WebHtmlRenderTest(unittest.TestCase):
         self.assertNotIn("buildRowsHtml(", updater)
         self.assertEqual(src.count("buildUrl(val,row.protocol,row.port)"), 3)
         self.assertIn("else values=src.map(previewUrl)", src)
+        self.assertIn("if(/^https?:\\/\\//i.test(host))return host;", helper)
+        self.assertNotIn('host.indexOf("http")===0', src)
+        self.assertNotIn('String(val).indexOf("http")!==0', src)
+        self.assertIn("if(/^https?:\\/\\//i.test(candidate))linkUrl=candidate", src)
         self.assertNotIn('"http://"+val', src)
         self.assertNotIn('String(row.port)==="443"?"https":"http"', src)
         self.assertEqual(src.count("8443"), 1)
         self.assertEqual(src.count("4443"), 1)
+
+    def test_web_ui_bugfix_markers(self):
+        src = fofatoto.WEB_HTML_TEMPLATE
+        self.assertIn(r"/^[\w./:@%+\p{L}\p{N}\p{M}-]+/u", src)
+        self.assertIn("function isResultsTableVisible()", src)
+        self.assertIn("if(!isResultsTableVisible()){colWidthsRef=null;return}", src)
+        self.assertIn('if(mode==="instant"&&previewRendered&&currentView.length){stabilizeColumnWidths();renderVirtual()}', src)
+        self.assertIn("function hasTopLevelOr(query)", src)
+        self.assertIn('(hasTopLevelOr(cur)?"("+cur+")":cur)+" && "+frag', src)
+        self.assertIn("var iconExtractRequestId=0,iconExtractPending=false;", src)
+        self.assertIn("if(requestId!==iconExtractRequestId)return;", src)
+        self.assertIn("accounts.map(function(account){return [account.id,account.scope]})", src)
+        self.assertIn("pending.scope!==currentScope", src)
+        sort_at = src.index("function sortBy(col){")
+        self.assertIn("exitPickMode();", src[sort_at:sort_at + 80])
+        rem_at = src.index("function removeExclusion(index){")
+        self.assertIn("exitPickMode();", src[rem_at:rem_at + 80])
 
     def test_table_hover_and_toolbar_overflow_tooltips(self):
         html = fofatoto.render_web_html()
@@ -1758,6 +1853,18 @@ class ConfigFileOptionTest(unittest.TestCase):
             self.assertTrue(issue.startswith(field), issue)
         self.assertIn("注释整个 [[accounts]] 段", issues[3])
         self.assertIn("已使用「团队」", issues[-1])
+
+    def test_hunter_placeholder_key_rejected(self):
+        path = self.folder / "hunter_placeholder.toml"
+        path.write_text(
+            '[[accounts]]\nname = "Hunter"\nprovider = "hunter"\nkey = "your-hunter-key-here"\n',
+            encoding="utf-8",
+        )
+        manager = fofatoto.ConfigManager(path)
+        status = manager.public_status()
+        self.assertFalse(status["configured"])
+        self.assertIsNone(manager.get_client())
+        self.assertTrue(any("Hunter API Key" in issue for issue in status["config_issues"]))
         self.assertNotIn("private-test-key", json.dumps(status))
         self.assertNotIn("private-web-test-secret", json.dumps(status))
 
@@ -2093,6 +2200,61 @@ class AggregateRecordsTest(unittest.TestCase):
         self.assertEqual(ws_row["status_code"], 101)
         self.assertEqual(iso_row["domain"], "iso.example.test")
         self.assertEqual(iso_row["updated_at"], "2026-12-07 08:09:10")
+
+    def test_aggregate_auxiliary_fields_placeholders_and_redos_guard(self):
+        # 1. _aggregate_provider_fields 附带辅助字段，确保默认聚合港澳台对齐、city==country 清洗和 FOFA Server 回退生效
+        hunter_country = fofatoto._aggregate_provider_fields("hunter", ["source", "country"]).split(",")
+        self.assertIn("province", hunter_country)
+        self.assertIn("city", hunter_country)
+        hunter_city = fofatoto._aggregate_provider_fields("hunter", ["source", "city"]).split(",")
+        self.assertIn("country", hunter_city)
+        fofa_server = fofatoto._aggregate_provider_fields("fofa", ["source", "server"]).split(",")
+        self.assertIn("header", fofa_server)
+
+        rows_country = fofatoto._merge_aggregate_records(
+            {"hunter": [{"url": "https://hk.test", "ip": "192.0.2.21", "port": 443, "protocol": "https", "base_protocol": "tcp", "country": "中国", "province": "香港"}]},
+            ["source", "country"],
+        )
+        self.assertEqual(rows_country[0]["country"], "中国香港")
+        self.assertNotIn("region", rows_country[0])
+
+        rows_city = fofatoto._merge_aggregate_records(
+            {"hunter": [{"url": "https://cn.test", "ip": "192.0.2.22", "port": 443, "protocol": "https", "base_protocol": "tcp", "country": "中国", "city": "中国"}]},
+            ["source", "city"],
+        )
+        self.assertEqual(rows_city[0]["city"], "")
+        self.assertNotIn("country", rows_city[0])
+
+        rows_server = fofatoto._merge_aggregate_records(
+            {"fofa": [{"host": "https://srv.test", "ip": "192.0.2.23", "port": "443", "protocol": "https", "base_protocol": "tcp", "server": "-", "header": "HTTP/1.1 200 OK\r\nServer: Caddy\r\n"}]},
+            ["source", "server"],
+        )
+        self.assertEqual(rows_server[0]["server"], "Caddy")
+        self.assertNotIn("header", rows_server[0])
+
+        # 2. Hunter domain 占位符（none/unknown/无）在端点提取前清洗，不改写 display_url 且能合并 FOFA
+        for placeholder in ("none", "unknown", "无", "N/A"):
+            with self.subTest(placeholder=placeholder):
+                merged = fofatoto._merge_aggregate_records(
+                    {
+                        "fofa": [{"host": "https://192.0.2.30:8443", "ip": "192.0.2.30", "port": "8443", "protocol": "https", "base_protocol": "tcp"}],
+                        "hunter": [{"url": "https://192.0.2.30:8443", "ip": "192.0.2.30", "port": 8443, "protocol": "https", "base_protocol": "tcp", "domain": placeholder}],
+                    },
+                    ["source", "url", "domain"],
+                )
+                self.assertEqual(len(merged), 1)
+                self.assertEqual(merged[0]["source"], "FOFA / Hunter")
+                self.assertEqual(merged[0]["url"], "https://192.0.2.30:8443")
+                self.assertEqual(merged[0]["domain"], "")
+
+        # 3. Ho Chi Minh City / 胡志明市 归一化与 ReDoS 线性时间保护
+        self.assertEqual(fofatoto._normalize_aggregate_city("Ho Chi Minh City"), "胡志明市")
+        self.assertEqual(fofatoto._normalize_aggregate_city("胡志明市"), "胡志明市")
+        evil_spaces = "a" + " " * 50000 + "x"
+        t0 = time.monotonic()
+        self.assertEqual(fofatoto._normalize_aggregate_region(evil_spaces), evil_spaces)
+        self.assertEqual(fofatoto._normalize_aggregate_city(evil_spaces), evil_spaces)
+        self.assertLess(time.monotonic() - t0, 0.5)
 
 
 class PreviewCacheContractTest(unittest.TestCase):
@@ -2794,6 +2956,28 @@ class PreviewCacheContractTest(unittest.TestCase):
         self.assertEqual(payload["data"]["sources"]["fofa"]["query"], fofa_seen[0])
         self.assertEqual(payload["data"]["sources"]["hunter"]["query"], hunter_seen[0])
 
+        # 聚合响应保留查询语句中的 key= 字面量（不破坏缓存键和 tooltip），但仍脱敏真实凭据
+        handler._read_body = mock.Mock(return_value={
+            "query": 'header="api_key=demo" && banner="key=123"',
+            "syntax": "fofa",
+            "accounts": {"fofa": "name:工作号", "hunter": "name:Hunter"},
+        })
+        with (
+            mock.patch.object(fofatoto.FofaClient, "search", autospec=True, side_effect=fake_fofa),
+            mock.patch.object(fofatoto.HunterClient, "search", autospec=True, side_effect=fake_hunter),
+        ):
+            handler.do_POST()
+        key_payload = handler._send_json.call_args.args[0]
+        self.assertTrue(key_payload["success"])
+        self.assertEqual(
+            key_payload["data"]["sources"]["fofa"]["query"],
+            'header="api_key=demo" && banner="key=123"',
+        )
+        self.assertEqual(
+            key_payload["data"]["sources"]["hunter"]["query"],
+            'header="api_key=demo" && protocol.banner="key=123"',
+        )
+
         handler._read_body = mock.Mock(return_value={
             "query": 'port="443"', "syntax": "fofa", "icon_pairs": "bad",
             "accounts": {"fofa": "name:工作号", "hunter": "name:Hunter"},
@@ -2983,11 +3167,73 @@ class PreviewCacheContractTest(unittest.TestCase):
         self.assertFalse(stats.partial)
         self.assertEqual(stats.consume_quota, 135)
 
+        # 3b. size=150 固定 page_size=100 避免第 2 页偏移错位，且不丢弃未选 ip 列时的 unique_ips
+        p1_rows = [{"ip": f"192.0.2.{i + 1}", "port": 100 + i} for i in range(100)]
+        p2_rows = [{"ip": f"198.51.100.{i + 1}", "port": 200 + i} for i in range(100)]
+        with (
+            mock.patch.object(
+                urllib.request, "urlopen",
+                side_effect=[
+                    FakeResponse({"code": 200, "data": {"total": 500, "arr": p1_rows, "consume_quota": "消耗积分：100", "rest_quota": "今日剩余积分：400"}}),
+                    FakeResponse({"code": 200, "data": {"total": 500, "arr": p2_rows, "consume_quota": "消耗积分：100", "rest_quota": "今日剩余积分：300"}}),
+                ],
+            ) as upstream,
+            mock.patch.object(fofatoto.time, "sleep"),
+        ):
+            stats = client.search('ip.port="80"', size=150, fields=["port"])
+        req_sizes = [urllib.parse.parse_qs(urllib.parse.urlparse(c.args[0]).query)["page_size"][0] for c in upstream.call_args_list]
+        self.assertEqual(req_sizes, ["100", "100"])
+        self.assertEqual([r["port"] for r in stats.results], list(range(100, 250)))
+        self.assertEqual(stats.unique_ips, 150)
+
+        # 3c. 第 2 页返回 arr: null / [] 时提前结束并标为部分结果
+        with (
+            mock.patch.object(
+                urllib.request, "urlopen",
+                side_effect=[
+                    FakeResponse({"code": 200, "data": {"total": 500, "arr": page1_rows}}),
+                    FakeResponse({"code": 200, "data": {"total": 500, "arr": None}}),
+                ],
+            ) as upstream,
+            mock.patch.object(fofatoto.time, "sleep"),
+        ):
+            stats = client.search('ip.port="80"', size=200, fields=["ip", "port"])
+        self.assertEqual(upstream.call_count, 2)
+        self.assertEqual(len(stats.results), 100)
+        self.assertTrue(stats.partial)
+
         # 4. Page 2 error preserves page 1 rows as partial (single search + aggregate)
         self.path.write_text(
             self.WORK + f'[[accounts]]\nname = "Hunter"\nprovider = "hunter"\nkey = "{key}"\n',
             encoding="utf-8",
         )
+        single_handler = self._handler()
+        single_handler.path = "/api/search?account=" + urllib.parse.quote("Hunter")
+        single_handler._read_body = mock.Mock(return_value={
+            "query": 'ip.port="443"', "syntax": "hunter", "size": 200, "fields": "ip,port",
+        })
+        hunter_p1_single = FakeResponse({
+            "code": 200,
+            "data": {"total": 500, "arr": [{"ip": "198.51.100.9", "port": 443}] * 100, "consume_quota": "消耗积分：100", "rest_quota": "今日剩余积分：0"},
+        })
+        hunter_p2_err_single = FakeResponse({"code": 400, "message": f"积分不足 {key}"})
+        with (
+            mock.patch.object(
+                urllib.request, "urlopen",
+                side_effect=[hunter_p1_single, hunter_p2_err_single],
+            ),
+            mock.patch.object(fofatoto.time, "sleep"),
+        ):
+            single_handler.do_POST()
+        single_payload = single_handler._send_json.call_args.args[0]
+        self.assertTrue(single_payload["success"])
+        single_data = single_payload["data"]
+        self.assertTrue(single_data["partial"])
+        self.assertEqual(len(single_data["results"]), 100)
+        self.assertIn("积分不足", single_data["partial_error"])
+        self.assertNotIn(key, single_data["partial_error"])
+        self.assertEqual(single_data["consume_quota"], 100)
+
         handler = self._handler()
         handler.path = "/api/search/aggregate"
         handler._read_body = mock.Mock(return_value={
@@ -3032,6 +3278,22 @@ class PreviewCacheContractTest(unittest.TestCase):
         self.assertEqual(usage["rest_equity_point"], 88)
         self.assertEqual(upstream.call_count, 2)
         sleep.assert_called_once()
+
+        # JSON 级 5xx（500/502/503/504）自动重试
+        for code in (500, "502", 503, 504):
+            with (
+                self.subTest(json_code=code),
+                mock.patch.object(
+                    urllib.request,
+                    "urlopen",
+                    side_effect=[FakeResponse({"code": code, "message": "upstream err"}), ok_usage],
+                ) as upstream,
+                mock.patch.object(fofatoto.time, "sleep") as sleep,
+            ):
+                usage = client.get_usage()
+            self.assertEqual(usage["rest_equity_point"], 88)
+            self.assertEqual(upstream.call_count, 2)
+            sleep.assert_called_once()
 
     def test_aggregate_accepts_null_fields_using_defaults(self):
         self.path.write_text(
@@ -3584,9 +3846,15 @@ class ResolveIconTest(unittest.TestCase):
         calls = []
         info = self._run("-247388550", {}, calls=calls)
         self.assertEqual(info["icon_hash"], "-247388550")
+        self.assertEqual(info["icon_md5"], "")
         self.assertEqual(info["source"], "hash")
         self.assertEqual(info["icon_bytes"], b"")
         self.assertEqual(calls, [])
+        # 超长数字、非 ASCII 数字或带后缀字符串不得走 hash 直通
+        for bad_hash in ("1234567890123", "١٢٣", "-123abc"):
+            with self.subTest(bad_hash=bad_hash):
+                with self.assertRaises(fofatoto.IconExtractError):
+                    self._run(bad_hash, {}, allow_file=False)
 
     def test_local_file(self):
         with tempfile.NamedTemporaryFile(suffix=".ico", delete=False) as fh:
@@ -3596,6 +3864,7 @@ class ResolveIconTest(unittest.TestCase):
             info = self._run(path, {}, calls=[])
             self.assertEqual(info["source"], "file")
             self.assertEqual(info["icon_hash"], fofatoto.favicon_hash(self.ICO))
+            self.assertEqual(info["icon_md5"], hashlib.md5(self.ICO).hexdigest())
             self.assertEqual(info["icon_size"], len(self.ICO))
         finally:
             os.unlink(path)
@@ -4203,6 +4472,7 @@ class IconFetchGuardTest(unittest.TestCase):
         ):
             info = fofatoto.resolve_icon("https://example.com/logo.png", allow_file=False)
         self.assertEqual(info["icon_bytes"], self.PNG)
+        self.assertEqual(info["icon_md5"], hashlib.md5(self.PNG).hexdigest())
         self.assertEqual(info["source"], "url")
         self.assertEqual(seen["url"], "https://example.com/logo.png")
         self.assertIsNotNone(seen["context"])
@@ -4665,9 +4935,22 @@ class ApiIconEndpointTest(unittest.TestCase):
             self.assertEqual(make_handler("0.0.0.0")._icon_proxy_policy(), (False, ""))
             self.assertEqual(make_handler("192.168.1.20")._icon_proxy_policy(), (False, ""))
 
-            # config.toml [icon] 可显式开启/指定代理并热更新覆盖默认策略
+            # 非回环监听未开启 web_auth 时禁止通过 [icon] 启用代理（防裂脑/DNS重绑定 SSRF）
             cfg.write_text(
                 '[[accounts]]\nurl = "https://fofa.info"\nkey = "icon-policy-test-key"\n'
+                '[icon]\nuse_proxy = true\nproxy = "http://127.0.0.1:7897"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(make_handler("0.0.0.0")._icon_proxy_policy(), (False, ""))
+            self.assertEqual(
+                make_handler("127.0.0.1")._icon_proxy_policy(),
+                (True, "http://127.0.0.1:7897"),
+            )
+
+            # 开启 web_auth 后，非回环监听才允许 [icon] 代理生效
+            cfg.write_text(
+                '[[accounts]]\nurl = "https://fofa.info"\nkey = "icon-policy-test-key"\n'
+                '[web_auth]\nenabled = true\nsecret = "icon-proxy-auth-secret"\n'
                 '[icon]\nuse_proxy = true\nproxy = "http://127.0.0.1:7897"\n',
                 encoding="utf-8",
             )
@@ -4684,17 +4967,47 @@ class ApiIconEndpointTest(unittest.TestCase):
             )
             self.assertEqual(make_handler("127.0.0.1")._icon_proxy_policy(), (False, ""))
 
-            # 无效 [icon] 配置只产生 config_issues，不影响有效账号
-            cfg.write_text(
-                '[[accounts]]\nurl = "https://fofa.info"\nkey = "icon-policy-test-key"\n'
-                '[icon]\nuse_proxy = "yes"\nproxy = "socks5://127.0.0.1:7890"\n',
-                encoding="utf-8",
+            # 无效 [icon] 配置 fail-closed 回退关闭（不启用代理也不回退系统代理），同时保留有效账号
+            fail_closed_cases = (
+                ('', '[icon]\nuse_proxy = "yes"\nproxy = "socks5://127.0.0.1:7890"\n', ("icon.use_proxy", "icon.proxy")),
+                ('', '[icon]\nuse_proxy = "false"\nproxy = "http://127.0.0.1:7897"\n', ("icon.use_proxy",)),
+                ('', '[icon]\nuse_proxy = true\nproxy = "http://127.0.0.1:0"\n', ("icon.proxy",)),
+                ('', '[icon]\nuse_proxy = true\nproxy = "http://127.0.0.1:7897/path"\n', ("icon.proxy",)),
+                ('', '[icon]\nuse_proxy = true\nproxy = "http://127.0.0.1:7897?a=1"\n', ("icon.proxy",)),
+                ('', '[icon]\nuse_proxy = true\nproxy = "http://127.0.0.1:7897\\r\\n"\n', ("icon.proxy",)),
+                ('', '[icon]\nuse_proxy = true\nproxy = "http://127.0.0.1: 7897"\n', ("icon.proxy",)),
+                ('icon = "bad"\n', '', ("icon 需要是配置表",)),
             )
-            snap = cm.snapshot(force=True)
-            self.assertTrue(bool(snap.accounts))
-            self.assertEqual(snap.icon_settings(), (None, ""))
-            self.assertTrue(any("icon.use_proxy" in issue for issue in snap.issues))
-            self.assertTrue(any("icon.proxy" in issue for issue in snap.issues))
+            for top_snippet, tail_snippet, expected_issues in fail_closed_cases:
+                with self.subTest(snippet=top_snippet + tail_snippet):
+                    cfg.write_text(
+                        top_snippet
+                        + '[[accounts]]\nurl = "https://fofa.info"\nkey = "icon-policy-test-key"\n'
+                        '[web_auth]\nenabled = true\nsecret = "icon-proxy-auth-secret"\n'
+                        + tail_snippet,
+                        encoding="utf-8",
+                    )
+                    snap = cm.snapshot(force=True)
+                    self.assertTrue(bool(snap.accounts))
+                    self.assertEqual(snap.icon_settings(), (False, ""))
+                    self.assertEqual(make_handler("0.0.0.0")._icon_proxy_policy(), (False, ""))
+                    self.assertEqual(make_handler("127.0.0.1")._icon_proxy_policy(), (False, ""))
+                    for needle in expected_issues:
+                        self.assertTrue(any(needle in issue for issue in snap.issues), snap.issues)
+
+            # _icon_http_proxies 同样拒绝畸形环境变量代理
+            for bad_env_proxy in (
+                "http://127.0.0.1:0",
+                "http://127.0.0.1:7897/path",
+                "http://127.0.0.1:7897?k=v",
+                "http://127.0.0.1:7897\r\nHost: evil",
+            ):
+                with (
+                    self.subTest(bad_env_proxy=bad_env_proxy),
+                    mock.patch.object(urllib.request, "proxy_bypass", return_value=False),
+                    mock.patch.object(urllib.request, "getproxies", return_value={"https": bad_env_proxy}),
+                ):
+                    self.assertEqual(fofatoto._icon_http_proxies("https://github.com/"), {})
 
 
 class MainIconModeTest(unittest.TestCase):
@@ -6326,6 +6639,24 @@ class AccountStatusDisplayTest(unittest.TestCase):
                 client.get_usage()
             self.assertNotIn("test%2Bkey%2Fexample", str(error.exception))
 
+    def test_cli_rejects_hunter_non_check_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "hunter.toml"
+            config.write_text('[[accounts]]\nprovider = "hunter"\nkey = "hunter-test-key"\n', encoding="utf-8")
+            for extra in (["ip=1.1.1.1"], ["--icon", "example.com"], ["-b", "targets.txt"]):
+                stderr = io.StringIO()
+                with (
+                    self.subTest(extra=extra),
+                    mock.patch.object(sys, "argv", ["fofatoto.py", "--no-update-check", "--config", str(config), *extra]),
+                    mock.patch.object(sys, "stdout", io.StringIO()),
+                    mock.patch.object(sys, "stderr", stderr),
+                    mock.patch.object(fofatoto, "announce_update"),
+                ):
+                    with self.assertRaises(SystemExit) as cm:
+                        fofatoto.main()
+                self.assertEqual(cm.exception.code, 1)
+                self.assertIn("普通查询请使用 Web 即时预览", stderr.getvalue())
+
 
 class AccountInfoCacheTest(unittest.TestCase):
     """/api/info 缓存与本地计次：命中缓存不打真实接口，中转站余额本地扣减，
@@ -6990,6 +7321,34 @@ class TerminalColorTest(unittest.TestCase):
                 env={}, interactive=True, os_name="posix", enable_windows_ansi=fake_enable,
             )
         )
+
+    def test_enable_windows_ansi_ensures_processed_output_and_vt(self):
+        set_modes = []
+
+        class FakeKernel32:
+            def __init__(self):
+                self.GetStdHandle = mock.Mock(side_effect=[101, 102])
+                self.GetConsoleMode = mock.Mock(side_effect=self._get_mode)
+                self.SetConsoleMode = mock.Mock(side_effect=self._set_mode)
+
+            @staticmethod
+            def _get_mode(_handle, mode_ptr):
+                # 模拟仅开启 ENABLE_VIRTUAL_TERMINAL_PROCESSING 而缺少 ENABLE_PROCESSED_OUTPUT 的控制台
+                mode_ptr._obj.value = 0x0004
+                return 1
+
+            @staticmethod
+            def _set_mode(handle, mode):
+                set_modes.append((handle, mode))
+                return 1
+
+        fake_k32 = FakeKernel32()
+        with (
+            mock.patch.object(fofatoto.os, "name", "nt"),
+            mock.patch("ctypes.WinDLL", return_value=fake_k32, create=True),
+        ):
+            self.assertTrue(fofatoto._enable_windows_ansi())
+        self.assertEqual(set_modes, [(101, 0x0001 | 0x0004), (102, 0x0001 | 0x0004)])
 
 
 if __name__ == "__main__":
