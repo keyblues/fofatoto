@@ -2128,6 +2128,20 @@ class PreviewCacheContractTest(unittest.TestCase):
         self._write_config(config)
         return config
 
+    def test_config_revisions_identify_the_server_after_its_clock_restarts(self):
+        self._write_accounts()
+        with mock.patch.object(fofatoto.time, "monotonic_ns", return_value=10_000_000):
+            first = self.manager.public_status()
+            next_read = self.manager.public_status("团队 + 中转")
+        self.assertTrue(first["config_instance"])
+        self.assertEqual(first["config_instance"], next_read["config_instance"])
+        self.assertGreater(next_read["config_revision"], first["config_revision"])
+
+        with mock.patch.object(fofatoto.time, "monotonic_ns", return_value=1_000):
+            restarted = fofatoto.ConfigManager(self.path).public_status()
+        self.assertNotEqual(restarted["config_instance"], first["config_instance"])
+        self.assertLess(restarted["config_revision"], first["config_revision"])
+
     def test_account_list_and_cache_scope_follow_the_requested_account(self):
         self._write_accounts()
         default = self.manager.public_status()
@@ -5652,6 +5666,7 @@ class WebAuthGateTest(unittest.TestCase):
             'web_auth = false\n' + accounts,
             accounts + auth.replace("enabled = true", 'enabled = "false"'),
             accounts + auth.replace('secret = "toml-test-secret"', "secret = 123"),
+            accounts + '[web_auth]\nenabled = true\n',
         )
         for index, config in enumerate(edits):
             with self.subTest(edit=index):
@@ -5665,8 +5680,23 @@ class WebAuthGateTest(unittest.TestCase):
                 self.assertTrue(status["config_issues"])
                 self.assertNotIn("toml-test-secret", json.dumps(status))
 
+        self.assertIn("web_auth.secret", self.cm.config_issues[0])
+        path.write_text(accounts + '[web_auth]\nenabled = true\nsecret = ""\n', encoding="utf-8")
+        self.assertTrue(authed._web_auth_check("/api/config"))
+        self.assertEqual(self.cm.web_auth_settings()[:2], (True, ""))
         path.write_text(accounts + "[web_auth]\nenabled = false\n", encoding="utf-8")
         self.assertFalse(handler._web_auth_check("/api/config"))
+
+    def test_legacy_json_retains_an_existing_secret_when_omitted(self):
+        self._write_config(True, "working-secret")
+        self.cm.load()
+        config = json.loads(self.cm.config_file.read_text(encoding="utf-8"))
+        del config["web_auth"]["secret"]
+        self.cm.config_file.write_text(json.dumps(config), encoding="utf-8")
+        self.assertEqual(self.cm.web_auth_settings()[:2], (True, "working-secret"))
+        self.assertIn("web_auth.secret", self.cm.config_issues[0])
+        fresh = fofatoto.ConfigManager(self.cm.config_file)
+        self.assertEqual(fresh.web_auth_settings()[:2], (True, ""))
 
     def test_malformed_web_auth_at_startup_blocks_access(self):
         self.cm.config_file.write_text(

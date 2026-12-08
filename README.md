@@ -1,6 +1,6 @@
 # fofatoto
 
-[![Stars](https://img.shields.io/github/stars/keyblues/fofatoto?style=flat&logo=github&label=Stars)](https://github.com/keyblues/fofatoto/stargazers)
+[![Stars](https://img.shields.io/github/stars/keyblues/fofatoto?style=flat&logo=github&label=Stars)](https://github.com/keyblues/fofatoto)
 [![Release](https://img.shields.io/github/v/release/keyblues/fofatoto?label=Release)](https://github.com/keyblues/fofatoto/releases/latest)
 [![Total Downloads](https://img.shields.io/github/downloads/keyblues/fofatoto/total?label=Downloads)](https://github.com/keyblues/fofatoto/releases)
 [![License](https://img.shields.io/github/license/keyblues/fofatoto?label=License)](LICENSE)
@@ -35,7 +35,7 @@
 
 ## 功能展示
 
-以下截图来自当前版本的 Web UI，使用演示账号、`example.com` / `example.org` / `example.net` 和文档示例 IP 展示操作，不代表真实资产搜索结果。点击各项可展开查看完整截图。
+以下截图使用 v1.10.0 的演示账号和示例数据。点击各项可展开查看。v1.11.0 新增的顶栏账号菜单见下文的[多账号配置说明](#配置和切换多个账号)。
 
 <details>
 <summary><strong>字段选择：分类查找、增删字段与拖拽排序</strong></summary>
@@ -104,18 +104,24 @@
 | Linux | arm64 | `fofatoto_arm64` |
 | macOS | arm64（M 系列） | `fofatoto_mac_arm64` |
 
-**Windows 用户**：下载后双击运行即可启动本地 Web UI。首次运行会自动在程序所在目录创建 `config.toml`，页面会提示需要填写的配置文件路径。
+**Windows 用户**可双击 `fofatoto.exe` 启动本地 Web UI。首次运行且没有已有配置时，程序会在可执行文件旁创建 `config.toml`，页面会提示配置文件路径。
 
-**Linux / macOS 用户**：赋予执行权限后运行：
+**Linux 和 macOS 用户**按下载的文件名赋予执行权限并查看帮助。下文命令以 Linux amd64 为例，其他平台请替换为对应文件名。
 
 ```bash
-chmod +x fofatoto
-./fofatoto --help
+# Linux amd64
+chmod +x fofatoto && ./fofatoto --help
+
+# Linux arm64
+chmod +x fofatoto_arm64 && ./fofatoto_arm64 --help
+
+# macOS arm64
+chmod +x fofatoto_mac_arm64 && ./fofatoto_mac_arm64 --help
 ```
 
 ### 2. 配置
 
-首次运行会自动生成以下 `config.toml`。**把 `key` 换成自己的 FOFA API Key 即可查询。**
+全新安装会生成以下 `config.toml`。**把 `key` 换成自己的 FOFA API Key 即可查询。**
 
 ```toml
 # 可选。填写某个账号的 name，省略时使用第一个可用账号。
@@ -144,18 +150,20 @@ secret = ""
 
 - 可在第一个 `[[accounts]]` 前设置 `default_account = "工作号"`，值对应某个账号填写的 `name`。CLI 选用该账号，省略时选用第一个可用账号。Web 新标签页在该账号所属的服务中优先选择它，其他服务选择各自的第一个可用账号。显式指定无效名称时会显示配置提示。
 - 从 Web 顶栏的账号按钮打开弹窗，可分别选择 FOFA 和 Hunter 账号。每个标签页会记住两个选择。两组并排显示所选账号的详情，窄窗口可在框内按服务切换，较矮窗口可点「查看详情」。同时选中两种账号时，顶栏显示 Hunter 的剩余权益积分和 FOFA 的剩余查询次数，FOFA 的剩余查询数量和过期时间可在弹窗查看；仅配置 Hunter 账号时，顶栏直接显示 Hunter 账号名称、服务状态和积分。即时预览按来源使用对应账号，聚合使用两边的选择。深度导出和批量查询使用 FOFA 账号，已提交的任务使用提交时的配置。
-- 保存后可在账号弹窗或「设置」点击「重新读取账号配置」。选中的账号被注释、删除或改名时，页面会提示重新选择。有本地名称的账号更换 Key 或服务地址时会保留选择，重新读取该账号的名称和额度，并清空使用旧凭据的预览。无本地名称的账号更换 Key 或服务地址后需要重新选择。
+- 保存后可在账号弹窗或配置提示条点击「重新读取账号配置」。选中的账号被注释、删除或改名时，页面会提示重新选择。有本地名称的账号更换 Key 或服务地址时会保留选择，重新读取该账号的名称和额度，并清空使用旧凭据的预览。无本地名称的账号更换 Key 或服务地址后需要重新选择。
 - Web 登录由可选的 `[web_auth]` 配置控制。将其中的 `enabled` 设为 `true` 并填写 `secret` 即可开启，详见下方「访问鉴权」。
 
 #### 选择配置文件与旧版兼容
 
 CLI 和 Web 默认优先读取脚本或可执行文件旁的 `config.toml`，其次读取旧版 `config.json`。两者都不存在时生成带注释的 TOML。旧版 JSON 可继续使用顶层的 `url`、`key` 和可选的 `web_auth`，读取和热更新会保留原文件内容及权限。 [旧版 JSON 示例](config.example.json)
 
+如果试用过开发版，且 JSON 已含 `accounts` 数组，请在 `config.toml` 中为每个要启用的账号写一个 `[[accounts]]` 段，复制原有的 `url` 和 `key`。要保留别名，可填入 `name`。指定默认账号时，将 `default_account` 设为对应的 `name`。原来开启了 Web 登录的，请同时将 `enabled` 和 `secret` 复制到 `[web_auth]` 段。
+
 `--config FILE` 可直接指定配置。相对路径按当前工作目录解析，`.toml` 按 TOML 读取，旧版 JSON 可使用 `.json`、其他后缀或无后缀。进程启动后只重新读取本次选中的文件。运行时新建另一份配置后，重启程序或显式指定路径即可使用。
 
 ```bash
 ./fofatoto -w --config ./accounts.toml
-./fofatoto -c --config ./legacy.json
+./fofatoto --check --config ./legacy.json
 ```
 
 仓库会忽略示例中的私有 `accounts.toml`、默认配置及其 `.bak` 备份。使用其他自定义文件名时，可以将真实配置放在仓库目录之外。
@@ -204,6 +212,8 @@ Web UI 提供三种模式：
 
 即时预览默认启用浏览器查询缓存，刷新页面后仍可复用。缓存按平台、账号凭据、接口地址、实际执行的查询语句（经语法转换后的等价写法共享同一缓存，并规范化裸值引号与空白）、字段及顺序、数量和适用的「全部数据」选项区分。聚合缓存绑定两个已选账号，并在两边查询都成功时写入。命中时直接展示缓存结果并显示「缓存已命中，命中率 xx%」。点击「重新查询」会使用所选账号的额度并更新缓存。成功的空结果也会缓存。
 
+如果查询已成功，但随后读取账号配置失败，请保留当前标签页。点击「重新读取账号配置」或再次提交相同查询，账号和凭据核对通过后就会显示已取回的结果，这次复核只读取本地配置。
+
 设置中显示「缓存命中 x 次，命中率 xx%」。命中率按命中次数除以普通缓存查询次数计算，保留最多一位小数；主动「重新查询」、关闭缓存后的查询以及深度/批量导出不计入。统计保存在当前浏览器中，刷新页面继续累计；「清空查询缓存」只删除结果缓存，保留累计命中次数和命中率。
 
 清空缓存后仅更新设置里的条数和占用，不显示成功提示。查询进行时在结果区下方的原位置显示蓝色「查询中...」提示框，结束后自动收起；错误在输入框附近以文字显示，底部不显示缓存清理等操作的成功消息。
@@ -247,11 +257,11 @@ secret = "你的访问密钥"
 开启后的行为：
 
 - 浏览器打开 Web UI 先看到内嵌的中文登录页，输入 `secret` 中的访问密钥登录；登录成功签发 HMAC-SHA256 签名的 `HttpOnly` Cookie，有效期 30 天，无需服务端会话存储。
-- 所有页面与 API（含导出下载）在鉴权开启时均需有效 Cookie，未认证的 API 请求返回 401；浏览器内同源请求自动携带 Cookie，前端无需额外配置。
+- 鉴权开启后，首页会向未登录的浏览器显示登录页。查询、账号信息、导出下载等 API 都要求有效 Cookie，未登录时返回 401。
 - 登录失败有全局限流保护（防在线爆破）：60 秒窗口内累计 5 次失败后进入 60 秒冷却，冷却期间登录请求快速返回 429、不再逐请求延时——并行连接既无法绕过限流，也不会占住服务线程。登录成功后失败计数立即清零。访问日志会记录每次登录的成功与失败（含 429）。
 - Web UI 仅支持 HTTP（明文传输）：在不可信网络（公网映射、共享 Wi-Fi 等）下，鉴权 Cookie 存在被同网段嗅探后重放的可能。请仅在可信环境使用，并建议设置较长的随机访问密钥；若怀疑登录态泄露，修改 `web_auth.secret` 即可立即吊销全部已登录会话。
 - 普通 Web 请求使用开始时读取的配置。手动重读先验证当前登录，读盘后再用新配置验证权限。修改 `web_auth.secret` 后，后续请求需要重新登录。已启用 Web 登录时，省略或误填鉴权字段会沿用当前登录设置。需要关闭登录时，显式将 `web_auth.enabled` 设为 `false`。
-- `enabled` 为 `true` 但 `secret` 为空时为失败封闭：任何密钥都无法登录，登录页会提示先补配置，启动横幅同步警告。
+- 首次启用登录时缺少密钥，或显式设置 `secret = ""` 时，所有登录都会被拒绝，登录页会提示补齐配置。已有有效密钥时，热更新中遗漏 `secret` 会提示字段缺失并保留当前登录。
 
 ### CLI 基本用法
 
@@ -259,7 +269,7 @@ secret = "你的访问密钥"
 ./fofatoto "FOFA 查询语法" [选项]
 ```
 
-> 查询语法参考 [FOFA 官方文档](https://fofa.info/help/doc)。
+> 查询语法见 [FOFA 官方搜索入门指南](https://github.com/FofaInfo/Awesome-FOFA/blob/main/Get%20Started%20with%20FOFA/FOF%E5%85%A5%E9%97%A8%E6%8C%87%E5%8D%97_ZH/%E8%BD%BB%E6%9D%BE%E6%8E%8C%E6%8F%A1%E6%90%9C%E7%B4%A2%E6%8A%80%E5%B7%A7%E5%92%8C%E7%89%B9%E8%89%B2%E5%8A%9F%E8%83%BD.md)。
 
 ```bash
 # 查询百度域名资产（默认 100 条，输出 CSV）
@@ -286,10 +296,10 @@ secret = "你的访问密钥"
 **在账户查询／数据额度内，深度导出不消耗 F 点**；每次请求仍计入查询次数和获取数据量。额度用尽后，继续查询或导出可能使用 F 点，详见 [FOFA 官方说明](https://fofa.info/vip)。
 
 ```bash
-# 导出前 50000 条
+# 最多导出 50000 条
 ./fofatoto "domain=baidu.com" -l 50000 -o partial.csv
 
-# 导出全部匹配 - 默认 80% 覆盖率
+# 以匹配总量的 80% 为目标，使用默认覆盖率
 ./fofatoto "domain=baidu.com" -l max -o all.csv
 
 # 覆盖 90% 的数据
@@ -426,10 +436,11 @@ TXT 模式根据查询字段自动决定输出内容：
 
 ### 账户状态检测
 
-`-c` / `--check` 快速检测账户：仅显示 Banner 与账户状态（VIP 等级、剩余查询、过期时间等）后退出，不执行查询：
+`--check` 显示账号状态，包括 VIP 等级、剩余额度和过期时间。单独执行 `-c` 也可检查账号。发布包以 `-c` 开头且后面还有参数时，Nuitka 会提前退出。与其他选项组合时，请用 `--check`，或将 `-c` 放在命令末尾。
 
 ```bash
 ./fofatoto -c
+./fofatoto --check --config ./accounts.toml
 ```
 
 #### Hunter 账号额度
@@ -449,7 +460,7 @@ CLI 的 `-c` 可查看账号类型和积分。可在 TOML 顶层设置 `default_
 
 ### 更新检查
 
-每次启动会向 GitHub 查询最新 Release（超时 3 秒）。发现新版本时，命令行在 Banner 下方打印下载地址；Web UI 在顶栏版本号旁显示「新版本 vx.y.z」，点击打开对应发布页。
+启动时会检查 GitHub 最新 Release，有效缓存可直接复用。网络请求超时为 3 秒。发现新版本时，命令行在 Banner 下方打印下载地址，Web UI 顶栏的「新版本 vx.y.z」可打开对应发布页。
 
 离线、超时或 GitHub 不可达时静默跳过，不中断查询或 Web 启动。成功结果缓存 12 小时，失败缓存 1 小时，避免每次启动都访问网络。
 
@@ -553,7 +564,7 @@ uv run --python 3.12 fofatoto.py "ip=1.1.1.1" -l 5
 +-----------------+
 ```
 
-Web UI 由 `http.server` 提供，默认监听 `127.0.0.1`，可用 `--host` 变更。前端为内联 HTML/CSS/JS（无外部资源），通过 `/api/search`、`/api/icon`、`/api/export`、`/api/batch`、`/api/progress`、`/api/info` 等接口与后端交互，多线程处理请求。即时预览使用浏览器 IndexedDB 缓存，`GET /api/config` 仅读取本地配置并返回账号缓存标识。配置开启 `web_auth` 后，登录接口 `/api/auth/login` 签发 HMAC 签名 Cookie，用于认证页面和 API 请求。通过 `/api/auth/logout` 登出。
+Web UI 由 `http.server` 提供，默认监听 `127.0.0.1`，可用 `--host` 变更。页面、样式和脚本均内嵌在程序中。账号头像可使用接口提供的图片地址，加载失败时显示内置头像。服务端以多线程处理查询、导出和进度请求。即时预览使用浏览器 IndexedDB 缓存。`GET /api/config` 仅读取本地配置，返回可选账号和当前账号的缓存标识。开启 `web_auth` 后，`/api/auth/login` 签发用于页面和 API 认证的 HMAC 签名 Cookie，`/api/auth/logout` 用于登出。
 
 ## 构建指南
 

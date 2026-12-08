@@ -44,7 +44,7 @@ from urllib.parse import parse_qs, quote, unquote_to_bytes, urlencode, urljoin, 
 
 # ============ Banner ============
 
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.11.0"
 GITHUB_URL = "https://github.com/keyblues/fofatoto"
 _API_KEY_PLACEHOLDER = "your-fofa-key-here"
 HUNTER_BASE_URL = "https://hunter.qianxin.com"
@@ -966,6 +966,7 @@ var instantProvider="fofa",searchFormProvider="fofa",queryEditorSyntax="fofa";
 var currentMode="instant",currentResults=[],currentTotal=0,currentColumns=[],currentView=[],rowHeight=0,OVERSCAN=10,previewRendered=false,exportTaskId=null,exportPollTimer=null,sortColumn=null,sortAsc=true,historyActiveIndex=-1,historyVisibleItems=[],vsLastWindow=null;
 var currentPreviewSources=null,currentUniqueIps=null,currentPreviewCached=false;
 var instantSearchRequestId=0;
+var pendingPreview=null;
 var ACCOUNT_CONFIG_INTERVAL=5000,ACCOUNT_REFRESH_INTERVAL=180000;
 var accountRefreshTimer=null,accountConfig=null,legacyAccountId="";
 var accountSelections={fofa:makeAccountSelection("fofa","FOFA"),hunter:makeAccountSelection("hunter","Hunter")};
@@ -1301,6 +1302,7 @@ function setInstantProvider(provider){
   if(provider==="aggregate"&&!searchForms.aggregate.inputSyntax)searchForms.aggregate.inputSyntax=queryEditorSyntax;
   instantProvider=provider;
   document.getElementById("instantProvider").value=provider;
+  pendingPreview=null;
   instantSearchRequestId++;
   clearResults();
   if(currentMode==="instant")clearMessage();
@@ -1311,6 +1313,7 @@ function setInstantSyntax(syntax){
   var previous=inputQuerySyntax();
   searchForms[instantProvider].inputSyntax=syntax;
   if(inputQuerySyntax()!==previous){
+    pendingPreview=null;
     instantSearchRequestId++;
     clearResults();
     clearMessage();
@@ -1347,7 +1350,7 @@ async function convertPreviewQuery(){
 }
 function switchMode(mode){
   if(exportPollTimer&&currentMode!==mode){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}
-  if(currentMode==="instant"&&mode!=="instant")instantSearchRequestId++;
+  if(currentMode==="instant"&&mode!=="instant"){pendingPreview=null;instantSearchRequestId++}
   currentMode=mode;
   document.querySelectorAll(".mode-tab").forEach(function(t){t.classList.toggle("active",t.dataset.mode===mode)});
   document.getElementById("instantOptions").style.display=mode==="instant"?"":"none";
@@ -1653,7 +1656,8 @@ function refreshAccountSelection(state){
   return changed;
 }
 function clearAccountPreview(configChanged){
-  var pending=!document.getElementById("queryLoading").hidden;
+  if(!configChanged)pendingPreview=null;
+  var pending=!document.getElementById("queryLoading").hidden||!!pendingPreview;
   instantSearchRequestId++;
   clearResults();
   if(currentMode!=="instant")return;
@@ -1671,10 +1675,16 @@ function refreshAccountInfo(state){
     return loadAccountInfo(state);
   }
 }
-function syncAccountConfig(d){
-  if(!d||!Array.isArray(d.accounts)||!Number.isSafeInteger(d.config_revision))return;
+function currentConfigInstance(){return accountConfig&&accountConfig.config_instance}
+function syncAccountConfig(d,requestInstance){
+  if(!d||!Array.isArray(d.accounts)||!Number.isSafeInteger(d.config_revision))return false;
   // 各接口返回的是同一配置快照中的账号列表。只接受更新的快照，保留各服务的选择。
-  if(accountConfig&&d.config_revision<=accountConfig.config_revision)return;
+  if(accountConfig){
+    var current=currentConfigInstance();
+    // 版本只在同一服务实例内有序。跨越实例切换的在途响应交给新请求确认。
+    if(d.config_instance!==current&&requestInstance!==current)return false;
+    if(d.config_instance===current&&d.config_revision<=accountConfig.config_revision)return true;
+  }
   var hadAccounts=!!accountConfig?.accounts.length,previewChanged=false;
   accountConfig=d;
   for(var state of Object.values(accountSelections)){
@@ -1700,6 +1710,7 @@ function syncAccountConfig(d){
   if(refreshes.length)Promise.allSettled(refreshes).then(loadAccountProfileNames);
   else loadAccountProfileNames();
   updateLayout();
+  return true;
 }
 function chooseAccount(state,id){
   if(id!==state.id&&state.accounts.some(function(account){return account.id===id})){
@@ -1743,12 +1754,12 @@ async function loadAccountInfo(state=fofaAccount){
   if(!state.id||!state.scope)return;
   clearTimeout(state.repoll);state.repoll=null;
   if(!accountInfoVisible(state)){state.lastRefresh=0;return}
-  var id=state.id,requestId=++state.infoRequestId;
+  var id=state.id,requestId=++state.infoRequestId,instance=currentConfigInstance();
   var error=state.view.error;
   state.lastRefresh=Date.now();
   try{
     var data=await(await fetch(accountUrl("/api/info",id))).json();
-    if(data.success)syncAccountConfig(data.data);
+    if(data.success&&!syncAccountConfig(data.data,instance))return;
     if(requestId!==state.infoRequestId)return;
     if(!data.success)throw new Error(formatApiError(data,"账户信息不可用"));
     var d=data.data;
@@ -1824,10 +1835,71 @@ function formatHunterQuotaNote(data){
   if(data.provider==="hunter")return formatHunterQuota(data,"");
   return "";
 }
+function pendingPreviewRequestKey(provider,accounts,params){
+  return JSON.stringify([provider,accounts.map(function(account){return account.id}),params.query,params.size,params.fields,params.full,params.syntax||"",params.icon_pairs||null]);
+}
 async function readAccountConfig(force=false){
-  var result=await(await fetch(force?"/api/config?reload=1":"/api/config")).json();
-  if(!result.success)throw new Error(formatApiError(result,"无法读取配置"));
-  syncAccountConfig(result.data);
+  var pending=pendingPreview;
+  var url=force?"/api/config?reload=1":"/api/config";
+  for(var attempt=0;attempt<2;attempt++){
+    var instance=currentConfigInstance();
+    var result=await(await fetch(url)).json();
+    if(!result.success)throw new Error(formatApiError(result,"无法读取配置"));
+    if(syncAccountConfig(result.data,instance)){
+      // 只有在收到查询结果后发起的配置请求才能确认这份结果。
+      if(pending&&pending===pendingPreview)finishPendingPreview(pending);
+      return;
+    }
+  }
+  throw new Error("配置已变化，请重新读取账号配置");
+}
+function finishPendingPreview(pending){
+  pendingPreview=null;
+  pending.finished=true;
+  var data=pending.result,provider=pending.provider,accounts=pending.accounts,aggregate=provider==="aggregate";
+  if(!aggregate&&!previewAccountScope(provider,accounts)){
+    showMessage("error",missingAccountMessage(accounts[0]));return;
+  }
+  if(data.data.provider!==provider||!accounts.every(function(account){return previewSourceForAccount(data.data,account)})){
+    showMessage("error","账号配置已更新，请重新查询");return;
+  }
+  if(data.success)refreshPreviewAccounts(data.data,accounts);
+  applyInstantResults(data,false);
+  var quotaNote=formatHunterQuotaNote(data.data);
+  var liveLabel=quotaNote?"实时查询 · "+quotaNote:"实时查询";
+  if(!data.success)return;
+  var hunterEmpty=data.data.provider==="aggregate"&&data.data.sources?.hunter&&!data.data.sources.hunter.error&&data.data.sources.hunter.total>0&&!data.data.sources.hunter.returned;
+  var emptyWithMatches=(data.data.provider==="hunter"&&data.data.total>0&&!(data.data.results&&data.data.results.length))||hunterEmpty;
+  if(data.data.partial||emptyWithMatches){
+    if(data.data.provider==="hunter"&&data.data.partial){
+      var partialMsg=data.data.partial_error?"部分结果（"+data.data.partial_error+"），未缓存":"部分结果，未缓存";
+      setPreviewCacheSource(liveLabel+" · "+partialMsg);
+    }else if(quotaNote)setPreviewCacheSource(liveLabel);
+    return;
+  }
+  setPreviewCacheSource(liveLabel);
+  var responseScope=previewAccountScope(provider,accounts);
+  if(!responseScope||!previewCacheEnabled||pending.generation!==previewCacheGeneration)return;
+  var requestId=instantSearchRequestId,writeKey=pending.resolvedCacheKey;
+  if(data.data.provider==="aggregate"&&data.data.sources?.fofa?.query&&data.data.sources?.hunter?.query){
+    writeKey=previewCacheKey(responseScope,{
+      canonicalQueries:[
+        normalizeCacheQuery(data.data.sources.fofa.query,"fofa"),
+        normalizeCacheQuery(data.data.sources.hunter.query,"hunter")
+      ],
+      fields:pending.params.fields,size:pending.params.size,full:pending.params.full
+    });
+  }else if(!writeKey||responseScope!==pending.scope){
+    writeKey=resolvePreviewCacheKey(provider,responseScope,pending.params,requestId);
+  }
+  Promise.resolve(writeKey).then(function(key){
+    if(!key||requestId!==instantSearchRequestId||!previewRendered||previewAccountScope(provider,accounts)!==responseScope)return;
+    return writePreviewCache(key,data.data,pending.generation);
+  }).then(function(status){
+    if(status&&requestId===instantSearchRequestId&&previewRendered&&previewAccountScope(provider,accounts)===responseScope){
+      setPreviewCacheSource(status==="stored"?liveLabel+" · 已缓存":status==="too_large"?liveLabel+" · 结果超过 5 MiB，未缓存":status==="unavailable"?liveLabel+" · 浏览器缓存不可用":liveLabel);
+    }
+  });
 }
 function previewAccountScope(provider,accounts){
   if(provider!=="aggregate")return accounts[0].scope;
@@ -1854,10 +1926,15 @@ async function doInstantSearch(query,forceRefresh,provider){
   if(queryEditorSyntax!==provider)params.syntax=queryEditorSyntax;
   var iconPairs=activeIconPairs(query);
   if(iconPairs&&(aggregate||queryEditorSyntax!==provider))params.icon_pairs=iconPairs;
+  var requestKey=pendingPreviewRequestKey(provider,accounts,params);
+  var pending=pendingPreview;
+  if(pending&&(forceRefresh||pending.requestKey!==requestKey)){
+    pending=pendingPreview=null;
+  }
   clearResults();showMessage("info",(provider!=="fofa"&&params.size>100)?"查询中...（Hunter 分页拉取中，请稍候）":"查询中...");
   try{
     await readAccountConfig();
-    if(requestId!==instantSearchRequestId)return;
+    if(requestId!==instantSearchRequestId||pending)return;
     var scope=previewAccountScope(provider,accounts);
     if(!aggregate&&!scope){showMessage("error",missingAccountMessage(accounts[0]));return}
     if(aggregate){
@@ -1885,61 +1962,34 @@ async function doInstantSearch(query,forceRefresh,provider){
       }
     }
     if(requestId!==instantSearchRequestId)return;
+    var instance=currentConfigInstance();
     var data=await(await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)})).json();
-    if(!data.success)syncAccountConfig(data.data);
-    if(requestId!==instantSearchRequestId){
-      if(data.success)refreshPreviewAccounts(data.data,accounts);
-      return;
-    }
-    await readAccountConfig();
+    if(!data.success)syncAccountConfig(data.data,instance);
     if(requestId!==instantSearchRequestId){
       if(data.success)refreshPreviewAccounts(data.data,accounts);
       return;
     }
     var aggregateReport=aggregate&&data.data?.provider==="aggregate";
-    if(!data.success&&!aggregateReport){
-      showMessage("error",formatApiError(data,"搜索失败"));return;
+    if(data.success||aggregateReport){
+      pending={result:data,provider:provider,accounts:accounts,params:params,scope:scope,resolvedCacheKey:resolvedCacheKey,generation:generation,requestKey:requestKey};
+      pendingPreview=pending;
     }
-    if(data.data.provider!==provider||!accounts.every(function(account){return previewSourceForAccount(data.data,account)})){
-      showMessage("error","账号配置已更新，请重新查询");return;
-    }
-    if(data.success)refreshPreviewAccounts(data.data,accounts);
-    applyInstantResults(data,false);
-    var quotaNote=formatHunterQuotaNote(data.data);
-    var liveLabel=quotaNote?"实时查询 · "+quotaNote:"实时查询";
-    if(!data.success)return;
-    var hunterEmpty=data.data.provider==="aggregate"&&data.data.sources?.hunter&&!data.data.sources.hunter.error&&data.data.sources.hunter.total>0&&!data.data.sources.hunter.returned;
-    var emptyWithMatches=(data.data.provider==="hunter"&&data.data.total>0&&!(data.data.results&&data.data.results.length))||hunterEmpty;
-    if(data.data.partial||emptyWithMatches){
-      if(data.data.provider==="hunter"&&data.data.partial){
-        var partialMsg=data.data.partial_error?"部分结果（"+data.data.partial_error+"），未缓存":"部分结果，未缓存";
-        setPreviewCacheSource(liveLabel+" · "+partialMsg);
-      }else if(quotaNote)setPreviewCacheSource(liveLabel);
+    await readAccountConfig();
+    if(requestId!==instantSearchRequestId){
+      if(data.success&&(!pending||!pending.finished))refreshPreviewAccounts(data.data,accounts);
       return;
     }
-    setPreviewCacheSource(liveLabel);
-    var responseScope=previewAccountScope(provider,accounts);
-    if(!responseScope||!previewCacheEnabled||generation!==previewCacheGeneration)return;
-    var writeKey=resolvedCacheKey;
-    if(data.data.provider==="aggregate"&&data.data.sources?.fofa?.query&&data.data.sources?.hunter?.query){
-      writeKey=previewCacheKey(responseScope,{
-        canonicalQueries:[
-          normalizeCacheQuery(data.data.sources.fofa.query,"fofa"),
-          normalizeCacheQuery(data.data.sources.hunter.query,"hunter")
-        ],
-        fields:params.fields,size:params.size,full:params.full
-      });
-    }else if(!writeKey||responseScope!==scope){
-      writeKey=await resolvePreviewCacheKey(provider,responseScope,params,requestId);
-      if(requestId!==instantSearchRequestId)return;
+    if(pending)return;
+    if(!aggregate&&!previewAccountScope(provider,accounts)){showMessage("error",missingAccountMessage(accounts[0]));return}
+    if(previewAccountScope(provider,accounts)!==scope){showMessage("error","账号配置已更新，请重新查询");return}
+    showMessage("error",formatApiError(data,"搜索失败"));
+  }catch(e){
+    if(requestId!==instantSearchRequestId)return;
+    if(!pending)showMessage("error","请求失败: "+e.message);
+    else if(pending===pendingPreview){
+      showMessage("error","已收到查询结果，等待重新核对账号配置："+e.message);
     }
-    var saved=writePreviewCache(writeKey,data.data,generation);
-    saved.then(function(status){
-      if(requestId===instantSearchRequestId&&previewRendered&&previewAccountScope(provider,accounts)===responseScope){
-        setPreviewCacheSource(status==="stored"?liveLabel+" · 已缓存":status==="too_large"?liveLabel+" · 结果超过 5 MiB，未缓存":status==="unavailable"?liveLabel+" · 浏览器缓存不可用":liveLabel);
-      }
-    });
-  }catch(e){if(requestId===instantSearchRequestId)showMessage("error","请求失败: "+e.message)}
+  }
 }
 function doDeepExport(query){var fill=parseFloat(document.getElementById("exportFill").value),maxSize=parseInt(document.getElementById("exportMaxSize").value)||0,fields=getSelectedFields(),full=document.getElementById("exportFull").checked;if(isNaN(fill))fill=0.8;if(fill<=0||fill>1){showMessage("error","覆盖率必须在 0 到 1 之间");return}if(maxSize<0){showMessage("error","上限不能小于 0");return}if(exportPollTimer){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}exportTaskId=null;clearMessage();showExportPanelStart(query,fill,maxSize,full);setSearchBusy(true,"导出中...");fetch(accountUrl("/api/export"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:query,fill_percent:fill,max_size:maxSize,fields:fields,full:full})}).then(function(r){return r.json()}).then(function(data){handleExportSubmission(data,"导出失败")}).catch(function(e){setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})}
 function doBatchSearch(baseQuery){var ph=document.getElementById("batchPlaceholder").value||"{}",targets=document.getElementById("batchTargets").value.trim(),fill=parseFloat(document.getElementById("batchFill").value)||0.8,maxSize=parseInt(document.getElementById("batchMaxSize").value)||0,fields=getSelectedFields();if(!targets){showMessage("error","请输入批量目标");return}if(baseQuery.indexOf(ph)===-1){showMessage("error","基础查询必须包含占位符: "+ph);return}if(maxSize<0){showMessage("error","每目标上限不能小于 0");return}if(exportPollTimer){showMessage("error","已有任务正在运行，请先取消或等待完成");return}var targetLines=targets.replace(/\r/g,"").split("\n").map(function(l){return l.trim()}).filter(function(l){return l&&l.charAt(0)!=="#"});if(!targetLines.length){showMessage("error","请输入批量目标");return}exportTaskId=null;clearMessage();showBatchPanelStart(baseQuery,targetLines.length,ph,fill,maxSize);setSearchBusy(true,"批量查询中...");fetch(accountUrl("/api/batch"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({base_query:baseQuery,targets:targetLines,placeholder:ph,fill_percent:fill,max_size:maxSize,fields:fields})}).then(function(r){return r.json()}).then(function(data){handleExportSubmission(data,"批量导出失败")}).catch(function(e){setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})}
@@ -2680,6 +2730,7 @@ class _ConfigSnapshot:
     web_auth_enabled: bool
     web_auth_secret: str = field(repr=False)
     web_auth_error: str
+    instance_id: str
     revision: int
     icon_use_proxy: Optional[bool] = None
     icon_proxy: str = field(default="", repr=False)
@@ -2727,6 +2778,7 @@ class _ConfigSnapshot:
             "config_path": str(self.config_file),
             "config_format": self.config_format,
             "config_template": self.config_template,
+            "config_instance": self.instance_id,
             "config_revision": self.revision,
             "web_auth_enabled": self.web_auth_enabled,
             "cache_scope": account.cache_scope if account else "",
@@ -2753,6 +2805,7 @@ class ConfigManager:
         # None 表示尚未成功读取；文件身份也参与比较，识别原子替换。
         self._cache_key: Optional[tuple] = None
         self._load_lock = threading.Lock()
+        self._instance_id = uuid.uuid4().hex
         self._snapshot_revision = 0
 
     @property
@@ -2789,7 +2842,7 @@ class ConfigManager:
         """在同一次加锁读取中绑定账号、诊断和鉴权。"""
         with self._load_lock:
             self._reload(force)
-            # 微秒可由 JavaScript 精确表示。单调时钟也允许浏览器跨进程重启比较。
+            # 同一实例内按加锁读取顺序编号；微秒可由 JavaScript 精确表示。
             self._snapshot_revision = max(self._snapshot_revision + 1, time.monotonic_ns() // 1000)
             auth_error = self._web_auth_error
             if self._cache_key is None:
@@ -2804,6 +2857,7 @@ class ConfigManager:
                 self.web_auth_enabled,
                 self.web_auth_secret,
                 auth_error,
+                self._instance_id,
                 self._snapshot_revision,
                 self._icon_use_proxy,
                 self._icon_proxy,
@@ -2896,6 +2950,8 @@ class ConfigManager:
             return "web_auth.enabled 需要填写布尔值 true 或 false"
         if self.web_auth_enabled and "enabled" not in web_auth:
             return "关闭 Web 登录请显式设置 web_auth.enabled = false"
+        if self.web_auth_enabled and enabled and "secret" not in web_auth:
+            return "已开启 Web 登录，缺少 web_auth.secret"
         secret = web_auth.get("secret", "")
         if not isinstance(secret, str):
             return "web_auth.secret 需要填写文本"
