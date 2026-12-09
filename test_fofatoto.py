@@ -1853,11 +1853,14 @@ class ConfigFileOptionTest(unittest.TestCase):
             self.assertTrue(issue.startswith(field), issue)
         self.assertIn("注释整个 [[accounts]] 段", issues[3])
         self.assertIn("已使用「团队」", issues[-1])
+        self.assertNotIn("private-test-key", json.dumps(status))
+        self.assertNotIn("private-web-test-secret", json.dumps(status))
 
-    def test_hunter_placeholder_key_rejected(self):
+    def test_hunter_placeholder_key_and_invalid_provider_rejected(self):
         path = self.folder / "hunter_placeholder.toml"
         path.write_text(
-            '[[accounts]]\nname = "Hunter"\nprovider = "hunter"\nkey = "your-hunter-key-here"\n',
+            '[[accounts]]\nname = "Hunter"\nprovider = "hunter"\nkey = "your-hunter-key-here"\n'
+            '[[accounts]]\nname = "Unknown"\nprovider = "shodan"\nkey = "private-unknown-key"\n',
             encoding="utf-8",
         )
         manager = fofatoto.ConfigManager(path)
@@ -1865,8 +1868,8 @@ class ConfigFileOptionTest(unittest.TestCase):
         self.assertFalse(status["configured"])
         self.assertIsNone(manager.get_client())
         self.assertTrue(any("Hunter API Key" in issue for issue in status["config_issues"]))
-        self.assertNotIn("private-test-key", json.dumps(status))
-        self.assertNotIn("private-web-test-secret", json.dumps(status))
+        self.assertTrue(any('accounts[1].provider 需要填写 "fofa" 或 "hunter"' == issue for issue in status["config_issues"]))
+        self.assertNotIn("private-unknown-key", json.dumps(status))
 
     def test_json_diagnostics_keep_last_working_account_and_clear_after_edit(self):
         path = self.folder / "accounts.json"
