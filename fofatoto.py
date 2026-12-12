@@ -17,6 +17,7 @@ import http.cookies
 import http.server
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -4857,6 +4858,9 @@ def resolve_icon_cached(
     return info
 
 
+_HTTP_ERROR_BODY_LIMIT = 64 * 1024
+
+
 def _http_error_detail(error: urllib.error.HTTPError, key: str) -> tuple[str, bool]:
     """提取 HTTPError 中的服务端提示并判断状态码是否值得重试。"""
     status = getattr(error, "code", None)
@@ -4864,9 +4868,10 @@ def _http_error_detail(error: urllib.error.HTTPError, key: str) -> tuple[str, bo
     detail = ""
     if getattr(error, "fp", None) is not None:
         try:
-            raw = error.read().decode("utf-8", errors="replace").strip()
-            if raw:
-                parsed = json.loads(raw)
+            # 超限时只报告 HTTP 状态，避免把截断的密钥或半段 JSON 作为提示。
+            raw = error.read(_HTTP_ERROR_BODY_LIMIT + 1)
+            if raw and len(raw) <= _HTTP_ERROR_BODY_LIMIT:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
                 if isinstance(parsed, dict):
                     detail = str(parsed.get("message") or parsed.get("msg") or parsed.get("errmsg") or "").strip()
         except Exception:
@@ -6269,50 +6274,54 @@ def build_parser():
     return parser
 
 
-def print_account_status(client: FofaClient | HunterClient):
-    """检查并打印账号状态"""
+def print_account_status(client: FofaClient | HunterClient) -> bool:
+    """打印账号状态，返回是否成功取得账号信息。"""
     try:
-        user_info = client.get_usage()
-        if user_info:
-            if isinstance(client, HunterClient):
-                print(highlight("[*] 类型", user_info.get("hunter_account_type") or "—"))
-                for name, label in _HUNTER_POINT_LABELS.items():
-                    if name in user_info:
-                        value = user_info[name]
-                        print(highlight(f"[*] {label}", "—" if value in (None, -1) else str(value)))
-            elif user_info.get("relay"):
-                valid = user_info.get("isvip", False)
-                status = f"{GREEN}有效{RESET}" if valid else f"{RED}无效{RESET}"
-                print(highlight("[*] 类型", "中转站"))
-                print(highlight("[*] Key状态", status))
-                print(highlight("[*] 剩余查询", user_info.get("remain_api_query", "N/A")))
-                if user_info.get("today_remaining") is not None:
-                    print(highlight("[*] 今日剩余", user_info["today_remaining"]))
-                print(highlight("[*] 过期时间", user_info.get("expiration", "N/A")))
-                if user_info.get("first_used"):
-                    print(highlight("[*] 首次使用", user_info["first_used"]))
-            else:
-                is_vip = user_info.get("isvip", False)
-                vip_status = f"{GREEN}正常{RESET}" if is_vip else f"{RED}无效{RESET}"
-                server_status = (
-                    f"{GREEN}正常{RESET}"
-                    if user_info.get("fofa_server")
-                    else f"{RED}异常{RESET}"
-                )
-                print(highlight("[*] 服务器", server_status))
-                print(highlight("[*] Key状态", vip_status))
-                for name, label in (
-                    ("remain_api_query", "剩余查询次数"),
-                    ("remain_api_data", "剩余查询数量"),
-                ):
-                    value = user_info.get(name)
-                    text = "" if value is None else str(value).strip()
-                    print(highlight(f"[*] {label}", "—" if text in ("", "-1") else text))
-                print(highlight("[*] 过期时间", user_info.get("expiration", "N/A")))
-                print(highlight("[*] VIP等级", user_info.get("vip_level", "N/A")))
-            print()
+        user_info = _account_display_info(client.get_usage(), client.key)
+        if not user_info:
+            raise FofaAPIError("账户接口没有返回可用的账号信息")
     except FofaAPIError as e:
-        print(f"[!] 用量检查失败: {_redact_sensitive(e, client.key)}", file=sys.stderr)
+        print(f"[!] 用量检查失败: {_account_display_text(e, client.key)}", file=sys.stderr)
+        return False
+
+    if isinstance(client, HunterClient):
+        print(highlight("[*] 类型", user_info.get("hunter_account_type") or "—"))
+        for name, label in _HUNTER_POINT_LABELS.items():
+            if name in user_info:
+                value = user_info[name]
+                print(highlight(f"[*] {label}", "—" if value in (None, -1) else str(value)))
+    elif user_info.get("relay"):
+        valid = user_info.get("isvip", False)
+        status = f"{GREEN}有效{RESET}" if valid else f"{RED}无效{RESET}"
+        print(highlight("[*] 类型", "中转站"))
+        print(highlight("[*] Key状态", status))
+        print(highlight("[*] 剩余查询", user_info.get("remain_api_query", "N/A")))
+        if user_info.get("today_remaining") is not None:
+            print(highlight("[*] 今日剩余", user_info["today_remaining"]))
+        print(highlight("[*] 过期时间", user_info.get("expiration", "N/A")))
+        if user_info.get("first_used"):
+            print(highlight("[*] 首次使用", user_info["first_used"]))
+    else:
+        is_vip = user_info.get("isvip", False)
+        vip_status = f"{GREEN}正常{RESET}" if is_vip else f"{RED}无效{RESET}"
+        server_status = (
+            f"{GREEN}正常{RESET}"
+            if user_info.get("fofa_server")
+            else f"{RED}异常{RESET}"
+        )
+        print(highlight("[*] 服务器", server_status))
+        print(highlight("[*] Key状态", vip_status))
+        for name, label in (
+            ("remain_api_query", "剩余查询次数"),
+            ("remain_api_data", "剩余查询数量"),
+        ):
+            value = user_info.get(name)
+            text = "" if value is None else str(value).strip()
+            print(highlight(f"[*] {label}", "—" if text in ("", "-1") else text))
+        print(highlight("[*] 过期时间", user_info.get("expiration", "N/A")))
+        print(highlight("[*] VIP等级", user_info.get("vip_level", "N/A")))
+    print()
+    return True
 
 
 def determine_output_filename(args, prefix="fofa_results"):
@@ -6946,6 +6955,27 @@ _ACCOUNT_INFO_FIELDS = (
 _account_info_lock = threading.Lock()
 
 
+def _account_display_text(value: object, key: str) -> str:
+    """避免控制字符干扰终端输出，孤立的代理码位也无法编码为 UTF-8。"""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", " ", _redact_sensitive(value, key))
+
+
+def _account_display_info(info: dict, key: str) -> dict:
+    """CLI 和 Web 只展示已知的标量字段，成功响应也可能回显凭据。"""
+    fields = {}
+    for name in _ACCOUNT_INFO_FIELDS:
+        if name not in info:
+            continue
+        value = info[name]
+        if isinstance(value, str):
+            value = _account_display_text(value, key)
+        elif isinstance(value, float) and not math.isfinite(value):
+            continue
+        if value is None or isinstance(value, (str, int, float)):
+            fields[name] = value
+    return fields
+
+
 @dataclass
 class _AccountInfo:
     data: Optional[dict] = None
@@ -6990,19 +7020,11 @@ def _fetch_account_info(client: FofaClient | HunterClient, state: _AccountInfo) 
     payload = None
     error = ""
     try:
-        info = client.get_usage()
-        payload = {"server_ok": True}
-        for name in _ACCOUNT_INFO_FIELDS:
-            if name not in info:
-                continue
-            value = info[name]
-            if isinstance(value, str):
-                value = _redact_sensitive(value, client.key)
-            if value is None or isinstance(value, (str, int, float)):
-                payload[name] = value
+        info = _account_display_info(client.get_usage(), client.key)
+        payload = {"server_ok": True, **info}
         return payload
     except FofaAPIError as e:
-        error = _redact_sensitive(str(e), client.key) or "账户信息获取失败"
+        error = _account_display_text(e, client.key) or "账户信息获取失败"
         return {"server_ok": False, "error": error}
     finally:
         with _account_info_lock:
@@ -8355,9 +8377,11 @@ def main():
         sys.exit(1)
     service = "Hunter" if hunter else "FOFA"
     print(f"[*] {service} 账号: {client.account_name}")
-    print_account_status(client)
+    status_ok = print_account_status(client)
 
     if args.check:
+        if not status_ok:
+            sys.exit(1)
         return
 
     if args.fill <= 0 or args.fill > 1:

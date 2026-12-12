@@ -5074,6 +5074,7 @@ class UpdateCheckTest(unittest.TestCase):
     """GitHub Releases 版本检查：比较、缓存、失败静默、Web 载荷。不发真实请求。"""
 
     def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ, {"FOFATOTO_NO_UPDATE_CHECK": ""}))
         self._tmpdir = tempfile.TemporaryDirectory()
         self.cache_path = Path(self._tmpdir.name) / "update.json"
         self._cache_patch = mock.patch.object(
@@ -6559,6 +6560,70 @@ class WebAuthLoginTemplateTest(unittest.TestCase):
 
 
 class AccountStatusDisplayTest(unittest.TestCase):
+    def test_cli_redacts_keys_in_successful_account_responses(self):
+        key = "status-test+/key"
+        encoded = urllib.parse.quote(key, safe="")
+        nested = urllib.parse.quote(encoded, safe="")
+        for info_api, payload in (
+            ("", {"expiration": f"到期 {key}\n下一行", "vip_level": encoded, "remain_api_data": nested}),
+            ("https://relay.example/info", {
+                "valid": True, "expireTime": f"到期 {encoded}", "totalRemaining": key,
+                "todayRemaining": nested, "firstUsedAt": {"unexpected": "private-detail"},
+            }),
+        ):
+            client = fofatoto.FofaClient("https://example.test", key, info_api)
+            with (
+                self.subTest(info_api=info_api),
+                mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse(payload)),
+                mock.patch.object(sys, "stdout", io.StringIO()) as output,
+            ):
+                fofatoto.print_account_status(client)
+                text = output.getvalue()
+                self.assertIn("到期 ***", text)
+                for secret in (key, encoded, nested, "private-detail", "\n下一行"):
+                    self.assertNotIn(secret, text)
+
+    def test_check_distinguishes_empty_responses_from_zero_quota(self):
+        client = fofatoto.FofaClient("https://example.test", "status-test-key")
+        for payload, expected in (({}, False), ({"remain_api_query": 0, "isvip": False}, True)):
+            with (
+                self.subTest(payload=payload),
+                mock.patch.object(client, "get_usage", return_value=payload),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(sys, "stderr", io.StringIO()),
+            ):
+                self.assertIs(fofatoto.print_account_status(client), expected)
+
+    def test_check_reports_lookup_failure_without_blocking_other_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "account.toml"
+            config.write_text(
+                '[[accounts]]\nurl = "https://example.test"\nkey = "status-test-key"\n',
+                encoding="utf-8",
+            )
+            for arg in ("--check", "-c", "sample"):
+                with (
+                    self.subTest(arg=arg),
+                    mock.patch.object(sys, "argv", ["fofatoto.py", "--config", str(config), arg]),
+                    mock.patch.object(sys, "stdout", io.StringIO()),
+                    mock.patch.object(sys, "stderr", io.StringIO()) as errors,
+                    mock.patch.object(fofatoto, "announce_update"),
+                    mock.patch.object(fofatoto, "handle_single_mode") as single,
+                    mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse(
+                        {"error": True, "errmsg": "denied status-test-key"}
+                    )),
+                ):
+                    if arg == "sample":
+                        fofatoto.main()
+                        single.assert_called_once()
+                    else:
+                        with self.assertRaises(SystemExit) as exit_status:
+                            fofatoto.main()
+                        self.assertEqual(exit_status.exception.code, 1)
+                        single.assert_not_called()
+                    self.assertIn("denied ***", errors.getvalue())
+                    self.assertNotIn("status-test-key", errors.getvalue())
+
     def _output(self, info):
         client = mock.Mock()
         client.get_usage.return_value = info
@@ -6627,6 +6692,39 @@ class AccountStatusDisplayTest(unittest.TestCase):
         self.assertIn("45000", text)
         self.assertNotIn("免费积分", text)
         self.assertNotIn("private-test-account", text)
+
+    def test_http_error_body_is_bounded_and_closed(self):
+        limit = 64 * 1024
+        for size in (limit, limit + 1, limit * 4):
+            with self.subTest(size=size):
+                data = b'{"message":"denied test-token"}'.ljust(size)
+                body = io.BytesIO(data)
+                error = urllib.error.HTTPError("https://example.test", 503, "Unavailable", {}, body)
+                with mock.patch.object(error, "read", wraps=error.read) as read:
+                    message, retryable = fofatoto._http_error_detail(error, "test-token")
+                read.assert_called_once_with(limit + 1)
+                self.assertTrue(body.closed)
+                self.assertTrue(retryable)
+                self.assertEqual(message, "denied ***" if size == limit else "HTTP Error 503: Unavailable")
+
+    def test_hunter_check_fails_on_rejected_account(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "hunter.toml"
+            config.write_text('[[accounts]]\nprovider = "hunter"\nkey = "hunter-test-key"\n', encoding="utf-8")
+            with (
+                mock.patch.object(sys, "argv", ["fofatoto.py", "--check", "--config", str(config)]),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(sys, "stderr", io.StringIO()) as errors,
+                mock.patch.object(fofatoto, "announce_update"),
+                mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse(
+                    {"code": 401, "message": "denied hunter-test-key"}
+                )),
+                self.assertRaises(SystemExit) as exit_status,
+            ):
+                fofatoto.main()
+            self.assertEqual(exit_status.exception.code, 1)
+            self.assertIn("denied ***", errors.getvalue())
+            self.assertNotIn("hunter-test-key", errors.getvalue())
 
     def test_hunter_rejects_account_errors_and_redacts_its_key(self):
         client = fofatoto.HunterClient("https://hunter.qianxin.com", "test+key/example")
@@ -6764,6 +6862,30 @@ class AccountInfoCacheTest(unittest.TestCase):
             self.assertFalse(snapshot["pending_refresh"])
             self.assertEqual(upstream.call_count, 2)
             self.assertEqual(info.call_count, 3)
+
+    def test_account_fields_are_safe_for_json_and_cache(self):
+        client, calls = self._client([{
+            "username": "demo status-test-key", "remain_api_query": 0,
+            "nickname": "demo\ud800name",
+            "vip_level": float("nan"), "expiration": float("inf"), "avatar": ["private"],
+        }], key="status-test-key")
+        handler = self._handler(client)
+        for _ in range(2):
+            handler._handle_info()
+            data = self._served(handler)
+            self.assertEqual(data["username"], "demo ***")
+            self.assertEqual(data["nickname"], "demo name")
+            self.assertEqual(data["remain_api_query"], 0)
+            for name in ("vip_level", "expiration", "avatar"):
+                self.assertNotIn(name, data)
+            json.dumps(data, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        self.assertEqual(len(calls), 1)
+
+    def test_failed_account_message_is_safe_to_display(self):
+        client, _ = self._client(["denied\nstatus-test-key\ud800!"], key="status-test-key")
+        handler = self._handler(client)
+        handler._handle_info()
+        self.assertEqual(self._served(handler)["error"], "denied *** !")
 
     def test_platform_info_preserves_daily_remaining_including_zero(self):
         client, _ = self._client(
