@@ -4619,14 +4619,13 @@ class IconFetchGuardTest(unittest.TestCase):
         self.assertTrue(fofatoto._is_loopback_host("::1"))
         self.assertFalse(fofatoto._is_loopback_host("0.0.0.0"))
         self.assertFalse(fofatoto._is_loopback_host("192.168.1.10"))
-        self.assertEqual(fofatoto._effective_icon_proxy_policy(None, "", default_allow=True), (True, ""))
-        self.assertEqual(fofatoto._effective_icon_proxy_policy(None, "", default_allow=False), (False, ""))
-        self.assertEqual(fofatoto._effective_icon_proxy_policy(True, "", default_allow=False), (True, ""))
-        self.assertEqual(fofatoto._effective_icon_proxy_policy(False, "http://127.0.0.1:7897", default_allow=True), (False, ""))
-        self.assertEqual(
-            fofatoto._effective_icon_proxy_policy(None, "http://127.0.0.1:7897", default_allow=False),
-            (True, "http://127.0.0.1:7897"),
-        )
+        policy = fofatoto._effective_icon_proxy_policy
+        self.assertEqual(policy(None, "", local_only=True), (True, ""))
+        self.assertEqual(policy(False, "http://127.0.0.1:7897", local_only=True), (False, ""))
+        for mode in (True, False, None):
+            for proxy in ("", "http://127.0.0.1:7897"):
+                with self.subTest(mode=mode, proxy=proxy):
+                    self.assertEqual(policy(mode, proxy, local_only=False), (False, ""))
 
     def test_allow_proxy_permits_domain_fake_ip_but_still_blocks_literal_and_private(self):
         # 公网形态域名解析到 Clash/Mihomo TUN Fake-IP (198.18.0.0/15 或 fdfe:dcba:9876::/48) 时，
@@ -4950,17 +4949,18 @@ class ApiIconEndpointTest(unittest.TestCase):
                 (True, "http://127.0.0.1:7897"),
             )
 
-            # 开启 web_auth 后，非回环监听才允许 [icon] 代理生效
+            # 登录不改变网络边界，必须按实际绑定地址判断。
             cfg.write_text(
                 '[[accounts]]\nurl = "https://fofa.info"\nkey = "icon-policy-test-key"\n'
                 '[web_auth]\nenabled = true\nsecret = "icon-proxy-auth-secret"\n'
                 '[icon]\nuse_proxy = true\nproxy = "http://127.0.0.1:7897"\n',
                 encoding="utf-8",
             )
-            self.assertEqual(
-                make_handler("0.0.0.0")._icon_proxy_policy(),
-                (True, "http://127.0.0.1:7897"),
-            )
+            for host in ("0.0.0.0", "192.168.1.20", "::"):
+                handler = make_handler(host)
+                handler.listen_host = "localhost"
+                self.assertEqual(handler._icon_proxy_policy(), (False, ""))
+            self.assertEqual(make_handler("127.0.0.1")._icon_proxy_policy(), (True, "http://127.0.0.1:7897"))
 
             # 显式关闭即使在回环监听下也禁用代理
             cfg.write_text(

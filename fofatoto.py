@@ -4223,15 +4223,12 @@ def _effective_icon_proxy_policy(
     use_proxy: Optional[bool],
     proxy_url: str,
     *,
-    default_allow: bool,
+    local_only: bool,
 ) -> tuple[bool, str]:
-    if use_proxy is False:
+    """代理会自行解析域名，只有 CLI 和仅监听回环地址的 Web 服务可以启用。"""
+    if not local_only or use_proxy is False:
         return False, ""
-    if use_proxy is True:
-        return True, proxy_url
-    if proxy_url:
-        return True, proxy_url
-    return bool(default_allow), ""
+    return True, proxy_url
 
 
 def _is_icon_fake_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -6390,7 +6387,7 @@ def handle_icon_mode(
         config_manager.icon_settings() if config_manager is not None else (None, "")
     )
     allow_proxy, proxy_url = _effective_icon_proxy_policy(
-        icon_use_proxy, icon_proxy, default_allow=True
+        icon_use_proxy, icon_proxy, local_only=True
     )
     try:
         info = resolve_icon(args.icon, allow_proxy=allow_proxy, proxy_url=proxy_url)
@@ -7757,12 +7754,8 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             if isinstance(server_addr, tuple) and server_addr
             else getattr(self, "listen_host", "127.0.0.1")
         )
-        is_loopback = _is_loopback_host(str(host))
-        auth_active = bool(config and config.web_auth_enabled and config.web_auth_secret)
-        if not is_loopback and not auth_active:
-            return False, ""
         return _effective_icon_proxy_policy(
-            icon_use_proxy, icon_proxy, default_allow=is_loopback
+            icon_use_proxy, icon_proxy, local_only=_is_loopback_host(str(host))
         )
 
     def _handle_icon(self, parsed=None):
@@ -8264,7 +8257,7 @@ class FofaWebServer:
         enabled, secret, startup_error = snap.web_auth_settings()
         icon_use_proxy, icon_proxy = snap.icon_settings()
         auth_active = enabled and bool(secret)
-        is_loopback = _is_loopback_host(self.host)
+        is_loopback = _is_loopback_host(self.httpd.server_address[0])
         if startup_error:
             print(f"{YELLOW}[!] 请修复配置文件后再访问 Web UI{RESET}")
         elif enabled:
@@ -8280,18 +8273,12 @@ class FofaWebServer:
         if not is_loopback and not enabled and not startup_error:
             print(
                 f"{YELLOW}[!] 监听地址为非回环地址且访问鉴权未生效，"
-                f"局域网内任何人可访问并使用你的 FOFA 配额；"
+                f"局域网内其他人可以访问账号信息并使用查询额度，"
                 f"建议在配置文件中开启 web_auth 访问鉴权{RESET}"
             )
-        if not is_loopback and not auth_active and (icon_use_proxy is True or bool(icon_proxy)):
+        if not is_loopback and (icon_use_proxy is True or icon_proxy):
             print(
-                f"{YELLOW}[!] 非回环监听且访问鉴权未生效，已禁用 [icon] 代理兼容；"
-                f"如需开启请先配置并启用 web_auth 访问鉴权{RESET}"
-            )
-        elif not is_loopback and auth_active and (icon_use_proxy is True or bool(icon_proxy)):
-            print(
-                f"{YELLOW}[!] 非回环监听已启用 [icon] 代理：目标域名将由代理端解析，"
-                f"请确保代理已拦截内网/元数据地址并妥善保管 web_auth.secret{RESET}"
+                f"{YELLOW}[!] 非回环监听已禁用 [icon] 代理，仅直连已校验的公网地址{RESET}"
             )
         print(f"[*] 按 {RED}Ctrl+C{RESET} 停止服务器\n")
 
