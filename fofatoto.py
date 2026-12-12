@@ -45,7 +45,7 @@ from urllib.parse import parse_qs, quote, unquote_to_bytes, urlencode, urljoin, 
 
 # ============ Banner ============
 
-APP_VERSION = "1.11.0"
+APP_VERSION = "1.12.0"
 GITHUB_URL = "https://github.com/keyblues/fofatoto"
 _API_KEY_PLACEHOLDER = "your-fofa-key-here"
 HUNTER_BASE_URL = "https://hunter.qianxin.com"
@@ -2844,11 +2844,25 @@ def _validate_icon_proxy_url(raw: str, *, allow_implicit_http: bool = False) -> 
     return candidate
 
 
-def _load_local_json(source: str):
-    """旧版配置和 Web 请求必须能往返 UTF-8，拒绝 JSON 转义中的孤立代理码位。"""
+def _load_local_json(source: str) -> object:
+    """旧版配置和 Web 请求共用显式嵌套限制，避免依赖各版本解码器的递归上限。"""
+    def validate(value, depth=0):
+        if depth > 64:
+            raise ValueError("JSON nesting too deep")
+        if isinstance(value, str):
+            value.encode("utf-8")  # 拒绝转义序列产生的孤立代理码位
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                key.encode("utf-8")
+                validate(item, depth + 1)
+        elif isinstance(value, list):
+            for item in value:
+                validate(item, depth + 1)
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("Unexpected non-finite number")
+
     data = json.loads(source)
-    if "\\u" in source:
-        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    validate(data)
     return data
 
 
@@ -6203,6 +6217,7 @@ def build_parser():
   %(prog)s -w --config official.toml              # 指定配置文件启动 Web UI
         """,
     )
+    parser.add_argument("--version", action="version", version=f"fofatoto {APP_VERSION}", help="显示当前版本并退出")
     parser.add_argument("query", nargs="?", help="FOFA 查询语句，如: domain=baidu.com（--icon 模式下作为附加过滤条件）")
     parser.add_argument(
         "--config",

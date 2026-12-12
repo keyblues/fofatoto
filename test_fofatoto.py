@@ -3523,13 +3523,20 @@ class RequestBodyLimitTest(unittest.TestCase):
         for payload, missing in (
             (b'{}', 1),
             (b'{"secret":"\\ud800"}', 0),
-            (b'{"count":' + b'9' * 6000 + b'}', 0),
+            (b'{"count":1e999}', 0),
+            (b'{"values":' + b'[' * 64 + b'0' + b']' * 64 + b'}', 0),
             (b'{"values":' + b'[' * 2000 + b']' * 2000 + b'}', 0),
         ):
             with self.subTest(size=len(payload)), self.assertRaises(fofatoto.FofaAPIError):
                 handler.headers = {"Content-Length": str(len(payload) + missing)}
                 handler.rfile = io.BytesIO(payload)
                 handler._read_body()
+
+    def test_local_json_accepts_normal_nested_values_and_unicode_pairs(self):
+        self.assertEqual(
+            fofatoto._load_local_json(r'{"name":"\ud83d\ude03","values":[0, {"ok":true}]}'),
+            {"name": "😃", "values": [0, {"ok": True}]},
+        )
 
     def test_dynamic_responses_disable_http_caching(self):
         handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
@@ -3666,14 +3673,25 @@ class VersionSyncTest(unittest.TestCase):
 
     def test_versions_in_sync(self):
         root = Path(__file__).parent
-        pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
-        lock = (root / "uv.lock").read_text(encoding="utf-8")
-        m_py = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
-        m_lock = re.search(r'^version\s*=\s*"([^"]+)"', lock, re.M)
-        self.assertIsNotNone(m_py)
-        self.assertIsNotNone(m_lock)
-        self.assertEqual(fofatoto.APP_VERSION, m_py.group(1))
-        self.assertEqual(fofatoto.APP_VERSION, m_lock.group(1))
+        project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+        versions = [pkg["version"] for pkg in lock["package"] if pkg["name"] == project["name"]]
+        self.assertEqual(project["version"], fofatoto.APP_VERSION)
+        self.assertEqual(versions, [fofatoto.APP_VERSION])
+
+    def test_version_exits_before_config_or_update_check(self):
+        with (
+            mock.patch.object(sys, "argv", ["fofatoto.py", "--version"]),
+            mock.patch.object(sys, "stdout", io.StringIO()) as stdout,
+            mock.patch.object(fofatoto, "ConfigManager") as config,
+            mock.patch.object(fofatoto, "announce_update") as update,
+            self.assertRaises(SystemExit) as result,
+        ):
+            fofatoto.main()
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(stdout.getvalue().strip(), f"fofatoto {fofatoto.APP_VERSION}")
+        config.assert_not_called()
+        update.assert_not_called()
 
 
 def _fake_icon_getaddrinfo(dns="public"):

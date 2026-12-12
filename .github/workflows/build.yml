@@ -1,10 +1,15 @@
 name: Build
 
 on:
+  pull_request:
+    branches: [main]
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   check:
@@ -18,19 +23,14 @@ jobs:
         run: python -m py_compile fofatoto.py
       - name: Unit tests
         run: python -m unittest test_fofatoto -v
-      - name: Tag matches version
+      - name: Check release tag and changelog
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          APP_V=$(python - <<'EOF'
-          import re
-          src = open('fofatoto.py', encoding='utf-8').read()
-          print(re.search(r'APP_VERSION\s*=\s*"([^"]+)"', src).group(1))
-          EOF
-          )
-          echo "tag=$GITHUB_REF_NAME APP_VERSION=$APP_V"
-          test "v$APP_V" = "$GITHUB_REF_NAME"
+          test "$(python fofatoto.py --version)" = "fofatoto ${GITHUB_REF_NAME#v}"
+          test "$(awk -v tag="$GITHUB_REF_NAME" '$1 == "##" && $2 == tag {n++} END {print n+0}' CHANGELOG.md)" = 1
 
   build-windows:
+    if: github.event_name != 'pull_request'
     needs: check
     runs-on: windows-latest
     steps:
@@ -44,12 +44,20 @@ jobs:
       - name: Build
         run: python -m nuitka --onefile --lto=yes --remove-output --assume-yes-for-downloads --python-flag=no_site,no_docstrings --noinclude-default-mode=nofollow --output-dir=dist --output-filename=fofatoto.exe fofatoto.py
 
+      - name: Verify Windows executable
+        run: |
+          $expected = python fofatoto.py --version
+          $actual = & .\dist\fofatoto.exe --version
+          if ($LASTEXITCODE -ne 0 -or !$expected -or $actual -ne $expected) { throw "Unexpected version $actual" }
+          Write-Output $actual
+
       - uses: actions/upload-artifact@v4
         with:
           name: fofatoto-windows_amd64
           path: dist/fofatoto.exe
 
   build-linux:
+    if: github.event_name != 'pull_request'
     needs: check
     strategy:
       fail-fast: false
@@ -93,6 +101,12 @@ jobs:
       - name: Build
         run: python3 -m nuitka --onefile --lto=yes --static-libpython=yes --remove-output --assume-yes-for-downloads --python-flag=no_site,no_docstrings --noinclude-default-mode=nofollow --output-dir=dist --output-filename=fofatoto fofatoto.py
 
+      - name: Verify Linux executable
+        run: |
+          actual=$(./dist/fofatoto --version)
+          echo "$actual"
+          test "$actual" = "$(python3 fofatoto.py --version)"
+
       - name: Copy artifact
         run: cp dist/fofatoto /tmp/fofatoto
 
@@ -102,6 +116,7 @@ jobs:
           path: /tmp/fofatoto
 
   build-macos:
+    if: github.event_name != 'pull_request'
     needs: check
     # 只发布 Apple Silicon（M 系列）。macos-latest 是 arm64；
     # 下面的断言避免 runner 标签漂移后静默编出别的架构。
@@ -120,6 +135,12 @@ jobs:
       - name: Build
         run: python -m nuitka --onefile --lto=yes --static-libpython=yes --remove-output --assume-yes-for-downloads --python-flag=no_site,no_docstrings --noinclude-default-mode=nofollow --output-dir=dist --output-filename=fofatoto fofatoto.py
 
+      - name: Verify macOS executable
+        run: |
+          actual=$(./dist/fofatoto --version)
+          echo "$actual"
+          test "$actual" = "$(python fofatoto.py --version)"
+
       - uses: actions/upload-artifact@v4
         with:
           name: fofatoto-macos_arm64
@@ -137,17 +158,12 @@ jobs:
 
       - name: Extract changelog for release notes
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          awk -v ver="## v$VERSION" '
-            index($0, ver)==1 { found=1; next }
-            found && /^## v/ { exit }
+          awk -v tag="$GITHUB_REF_NAME" '
+            $1 == "##" && $2 == tag { found=1; next }
+            found && $1 == "##" { exit }
             found { print }
           ' CHANGELOG.md > release_notes.md
-          if [ ! -s release_notes.md ]; then
-            printf '请查看提交记录获取更新详情。\n' > release_notes.md
-          fi
-          echo "===== release notes ====="
-          cat release_notes.md
+          grep -q '[^[:space:]]' release_notes.md
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
@@ -162,14 +178,18 @@ jobs:
           mv fofatoto-linux_arm64/fofatoto ../fofatoto_arm64
           mv fofatoto-macos_arm64/fofatoto ../fofatoto_mac_arm64
           cd ..
-          rm -rf artifacts
-          ls -la
+          {
+            printf '\n### SHA-256\n\n```text\n'
+            sha256sum fofatoto.exe fofatoto fofatoto_arm64 fofatoto_mac_arm64
+            printf '```\n'
+          } >> release_notes.md
 
       - name: Create Release
         uses: softprops/action-gh-release@v1
         with:
           name: fofatoto ${{ github.ref_name }}
           body_path: release_notes.md
+          fail_on_unmatched_files: true
           files: |
             fofatoto.exe
             fofatoto

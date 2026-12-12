@@ -1,7 +1,7 @@
 [project]
 name = "fofatoto"
-version = "1.11.0"
-description = "Zero-dependency FOFA query and export tool with CLI and local Web UI"
+version = "1.12.0"
+description = "Zero-dependency FOFA and Hunter client with a CLI and local Web UI"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

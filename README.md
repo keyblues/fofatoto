@@ -104,6 +104,8 @@
 | Linux | arm64 | `fofatoto_arm64` |
 | macOS | arm64（M 系列） | `fofatoto_mac_arm64` |
 
+从 v1.12.0 起，发布页会列出每个文件的 SHA-256。Windows 可用 `Get-FileHash .\fofatoto.exe -Algorithm SHA256`，Linux 可用 `sha256sum fofatoto`，macOS 可用 `shasum -a 256 fofatoto_mac_arm64` 核对下载文件。升级时保留原来的配置文件，替换对应平台的程序即可。
+
 **Windows 用户**可双击 `fofatoto.exe` 启动本地 Web UI。首次运行且没有已有配置时，程序会在可执行文件旁创建 `config.toml`，页面会提示配置文件路径。
 
 **Linux 和 macOS 用户**按下载的文件名赋予执行权限并查看帮助。下文命令以 Linux amd64 为例，其他平台请替换为对应文件名。
@@ -500,6 +502,7 @@ CLI 的 `-c` 可查看账号类型和积分。可在 TOML 顶层设置 `default_
 | `--port` | 值 | 自动 | Web UI 端口号，默认从 17380 自动探测 |
 | `--host` | 值 | `127.0.0.1` | Web UI 监听地址；`0.0.0.0` 监听所有网卡；指定后不再自动打开浏览器 |
 | `-c, --check` | 标志 | 否 | 快速检测：仅显示账户信息后退出 |
+| `--version` | 标志 | 否 | 打印版本并退出，不读写配置，不联网 |
 | `--no-update-check` | 标志 | 否 | 跳过启动时的 GitHub 版本检查 |
 | `-h, --help` | 标志 | - | 显示帮助信息 |
 
