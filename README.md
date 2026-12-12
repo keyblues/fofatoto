@@ -12,6 +12,10 @@
 
 [下载最新版](https://github.com/keyblues/fofatoto/releases/latest) · [快速开始](#快速开始) · [账号配置](#账号配置) · [Web UI](#web-ui-模式) · [命令行](#cli-基本用法) · [参数表](#命令行参数) · [截图](#功能展示) · [常见问题](#常见问题) · [从源码运行](#从源码运行) · [更新日志](CHANGELOG.md)
 
+![fofatoto v1.12.3 双源聚合预览，表格中以蓝色、绿色和紫色标注不同来源](docs/images/overview.png)
+
+*图中为演示数据。FOFA 和 Hunter 各返回 10 条，其中 6 条重合，合并后共 14 条。*
+
 ## 特性
 
 | 功能 | FOFA | Hunter |
@@ -379,61 +383,105 @@ FOFA 的「全部数据」选项对应 CLI 的 `--full`，影响请求的数据�
 
 ## 功能展示
 
-以下功能截图使用 v1.10.0 的演示账号和示例数据。新版增加了双平台账号菜单、来源选择和聚合统计。点击标题展开或收起截图。
+以下截图均来自 v1.12.3 的 Web 界面。账号、额度、查询结果和任务进度均为本地模拟数据。点击标题可展开或收起截图。
 
 <details open>
-<summary>即时预览与账号状态</summary>
+<summary>双平台账号菜单</summary>
 
-![fofatoto v1.10.0 即时预览中的字段、账号状态和结果表格](https://github.com/user-attachments/assets/caab6885-c7da-48e1-b6e3-fe3cd5a92cfa)
+在顶栏打开账号菜单，左右两栏分别显示所选账号的额度、状态与有效期。修改配置后，可在右下角重新读取。
+
+![FOFA 和 Hunter 账号并排展示，底部提供重新读取账号配置按钮](docs/images/accounts.png)
+
+</details>
+
+<details>
+<summary>Hunter 即时预览</summary>
+
+单独选择 Hunter 时，结果上方显示本次消耗和剩余积分。
+
+![Hunter 预览中的字段选择、积分提示与结果表格](docs/images/hunter.png)
+
+</details>
+
+<details>
+<summary>按来源筛选与复制单元格</summary>
+
+点击「双源」后，表格只显示两个平台都返回的 6 条记录。双击「示例门户」后，单元格和复制提示会短暂高亮。
+
+![双源筛选已选中，6 条记录的来源均为双源，右上角显示复制反馈](docs/images/source-filter.png)
+
+</details>
+
+<details>
+<summary>语法转换与缓存命中</summary>
+
+首页示例使用 FOFA 语法。切换为等价的 Hunter 语法后，同一份聚合结果可以命中缓存。此时可点「重新查询」，也可在「设置」中查看缓存占用和命中率。
+
+![转换后的 Hunter 语法、转为 FOFA 按钮、缓存命中提示和设置面板](docs/images/cache.png)
 
 </details>
 
 <details>
 <summary>字段选择与排序</summary>
 
-![字段选取器按核心、服务、位置、网络和证书分组展示字段，已选项高亮](https://github.com/user-attachments/assets/1f429a22-2091-42c2-835d-9055addba80e)
+点击字段行的「+」展开选取器，蓝色表示已选。拖动上方的字段标签可以调整列顺序。
+
+![聚合预览按核心、服务、归属、证书和时间分组的字段选取器](docs/images/fields.png)
 
 </details>
 
 <details>
-<summary>缓存命中与重新查询</summary>
+<summary>本地排除与结果统计</summary>
 
-![查询缓存命中提示、重新查询按钮，以及设置中的缓存开关、占用、命中率和清空入口](https://github.com/user-attachments/assets/85c05558-9d7d-43b1-9cb2-d6806c82b410)
+用「不看」排除一个值后，当前表格从 10 条变为 7 条，平台总计仍为 10。点击红色标签上的「×」可以恢复。
+
+![FOFA 预览中筛选后的可见条数、独立 IP 和原始总计](docs/images/exclude.png)
 
 </details>
 
 <details>
-<summary>本地筛选和结果统计</summary>
+<summary>窄屏预览与账号切换</summary>
 
-![点选 server 生成查询条件，同时用不看 chip 排除 HTTP 结果，表格显示过滤后的统计](https://github.com/user-attachments/assets/53ec3aa4-8207-4da9-8641-32f42671f7cf)
+窄屏下，顶栏和表格操作会分行显示，账号菜单改用 FOFA 和 Hunter 两个标签页。
+
+<p align="center">
+  <img src="docs/images/mobile.png" width="350" alt="窄屏下的聚合预览、来源筛选和结果表格">
+  <img src="docs/images/mobile-accounts.png" width="350" alt="窄屏账号菜单切换至 Hunter，展示账号详情和积分">
+</p>
 
 </details>
 
 <details>
 <summary>后台导出进度</summary>
 
-![深度导出面板显示进度、目标、额度和取消入口](https://github.com/user-attachments/assets/ac39fbd7-b175-4b50-b3b3-061258b30d86)
+进度按导出目标计算。图中总匹配为 1,000 条，目标为 800 条，已获取 500 条，进度为 62.5%。
+
+![深度导出面板显示进度、已获取数量、目标、总匹配与取消按钮](docs/images/progress.png)
 
 </details>
 
 <details>
-<summary>批量任务下载</summary>
+<summary>批量任务完成与下载</summary>
 
-![三个示例域名的批量任务已完成，展示每目标上限、累计结果及 CSV、JSON、TXT 下载按钮](https://github.com/user-attachments/assets/55c40044-d9e6-4ab3-836f-a8417cd8b568)
+任务完成后，面板显示累计条数、失败数和耗时，并提供 CSV、JSON、TXT 三种下载格式。
+
+![三个演示目标均已完成，面板显示累计 30 条和三种格式的下载按钮](docs/images/batch.png)
 
 </details>
 
 <details>
 <summary>图标提取窗口</summary>
 
-![图标提取窗口及输入框](https://github.com/user-attachments/assets/0578da5c-a0f6-4925-aba2-4c20a80c757b)
+![双平台聚合预览中的图标提取对话框](docs/images/icon.png)
 
 </details>
 
 <details>
 <summary>Web 登录页</summary>
 
-![开启 web_auth 后的中文登录页](https://github.com/user-attachments/assets/13802d76-2cda-4bd0-9046-9d791c4f6391)
+<p align="center">
+  <img src="docs/images/login.png" width="560" alt="启用访问鉴权后的 Web 登录页，访问密钥输入框为空">
+</p>
 
 </details>
 
