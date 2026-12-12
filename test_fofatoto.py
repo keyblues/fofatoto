@@ -18,6 +18,7 @@ import re
 import socket
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -3692,6 +3693,42 @@ class VersionSyncTest(unittest.TestCase):
         self.assertEqual(stdout.getvalue().strip(), f"fofatoto {fofatoto.APP_VERSION}")
         config.assert_not_called()
         update.assert_not_called()
+
+
+class CliSmokeTest(unittest.TestCase):
+    """CI 复用同一组离线命令检查打包后的入口和参数解析。"""
+
+    def setUp(self):
+        binary = os.environ.get("FOFATOTO_TEST_BINARY")
+        self.command = (
+            [str(Path(binary).resolve(strict=True))] if binary
+            else [sys.executable, str(Path(fofatoto.__file__).resolve())]
+        )
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.cwd = Path(directory.name)
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [*self.command, *args], cwd=self.cwd, capture_output=True, timeout=30,
+            env={**os.environ, "FOFATOTO_NO_UPDATE_CHECK": "1"},
+        )
+
+    def test_version(self):
+        result = self.run_cli("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), f"fofatoto {fofatoto.APP_VERSION}".encode())
+
+    def test_check_first_with_config(self):
+        # 空配置预期由程序返回 1，旧版 Nuitka 在进入程序前拦截 -c 并返回 2。
+        config = self.cwd / "offline.toml"
+        config.write_text("accounts = []\n", encoding="utf-8")
+        for flag in ("-c", "--check"):
+            with self.subTest(flag=flag):
+                result = self.run_cli(flag, "--config", str(config), "--no-update-check")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(b"offline.toml", result.stdout)
+                self.assertNotIn(b"Traceback", result.stderr)
 
 
 def _fake_icon_getaddrinfo(dns="public"):

@@ -107,7 +107,8 @@ Account quota units remain distinct: `_AccountInfo.rows` (`quota_mark`) tracks r
 ## CI/CD
 
 `.github/workflows/build.yml` runs checks on pull requests targeting `main`. Tag pushes (`v*`) and manual dispatches also build the binaries:
-- `check` job runs first: `py_compile` + `test_fofatoto` unittest suite (asserts `APP_VERSION` = `pyproject.toml` = `uv.lock`); on tag pushes it also verifies the tag matches `v$APP_VERSION` and a unique CHANGELOG heading. Every build executes the native binary with `--version` before upload. Release notes include SHA-256 digests for all four files. All build jobs `needs: check`.
+- `check` runs `py_compile` and the `test_fofatoto` unittest suite, including version sync. Tag pushes also verify the tag and a unique CHANGELOG heading. Every build runs `CliSmokeTest` against the native program via `FOFATOTO_TEST_BINARY` before upload. It checks `--version`, `-c --config` and `--check --config` offline. Release notes include SHA-256 digests for all four files. All build jobs `needs: check`.
+- The Nuitka project directive in `fofatoto.py` lets the application handle its own `-c` option. Reassess this setting before introducing multiprocessing or launching subprocesses via `sys.executable`.
 - Windows amd64; Linux amd64 (`ubuntu-latest`) and arm64 (`ubuntu-24.04-arm`), both inside a Debian bookworm container so the image follows the runner architecture; macOS arm64 only (Apple Silicon / M 系列, `macos-latest`, job asserts `platform.machine()=="arm64"`)
 - All built via Nuitka `--onefile --lto=yes`
 - Release job runs only on tag push (`v*`). It attaches GitHub Release assets named `fofatoto.exe`, `fofatoto`, `fofatoto_arm64`, and `fofatoto_mac_arm64`. Manual dispatch still builds and uploads Actions artifacts (`fofatoto-windows_amd64`, `fofatoto-linux_amd64`, `fofatoto-linux_arm64`, `fofatoto-macos_arm64`) and does not create a tag or Release assets.

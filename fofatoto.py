@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# -c 是检查账号的选项。程序不会通过 sys.executable 启动 Python 子进程。
+# nuitka-project: --no-deployment-flag=self-execution
 """
 FOFA 查询工具 - 单文件
 """
@@ -45,7 +47,7 @@ from urllib.parse import parse_qs, quote, unquote_to_bytes, urlencode, urljoin, 
 
 # ============ Banner ============
 
-APP_VERSION = "1.12.1"
+APP_VERSION = "1.12.2"
 GITHUB_URL = "https://github.com/keyblues/fofatoto"
 _API_KEY_PLACEHOLDER = "your-fofa-key-here"
 HUNTER_BASE_URL = "https://hunter.qianxin.com"

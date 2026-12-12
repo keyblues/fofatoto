@@ -45,11 +45,9 @@ jobs:
         run: python -m nuitka --onefile --lto=yes --remove-output --assume-yes-for-downloads --python-flag=no_site,no_docstrings --noinclude-default-mode=nofollow --output-dir=dist --output-filename=fofatoto.exe fofatoto.py
 
       - name: Verify Windows executable
-        run: |
-          $expected = python fofatoto.py --version
-          $actual = & .\dist\fofatoto.exe --version
-          if ($LASTEXITCODE -ne 0 -or !$expected -or $actual -ne $expected) { throw "Unexpected version $actual" }
-          Write-Output $actual
+        env:
+          FOFATOTO_TEST_BINARY: dist/fofatoto.exe
+        run: python -m unittest test_fofatoto.CliSmokeTest -v
 
       - uses: actions/upload-artifact@v4
         with:
@@ -102,10 +100,9 @@ jobs:
         run: python3 -m nuitka --onefile --lto=yes --static-libpython=yes --remove-output --assume-yes-for-downloads --python-flag=no_site,no_docstrings --noinclude-default-mode=nofollow --output-dir=dist --output-filename=fofatoto fofatoto.py
 
       - name: Verify Linux executable
-        run: |
-          actual=$(./dist/fofatoto --version)
-          echo "$actual"
-          test "$actual" = "$(python3 fofatoto.py --version)"
+        env:
+          FOFATOTO_TEST_BINARY: dist/fofatoto
+        run: python3 -m unittest test_fofatoto.CliSmokeTest -v
 
       - name: Copy artifact
         run: cp dist/fofatoto /tmp/fofatoto
@@ -136,10 +133,9 @@ jobs:
         run: python -m nuitka --onefile --lto=yes --static-libpython=yes --remove-output --assume-yes-for-downloads --python-flag=no_site,no_docstrings --noinclude-default-mode=nofollow --output-dir=dist --output-filename=fofatoto fofatoto.py
 
       - name: Verify macOS executable
-        run: |
-          actual=$(./dist/fofatoto --version)
-          echo "$actual"
-          test "$actual" = "$(python fofatoto.py --version)"
+        env:
+          FOFATOTO_TEST_BINARY: dist/fofatoto
+        run: python -m unittest test_fofatoto.CliSmokeTest -v
 
       - uses: actions/upload-artifact@v4
         with:
