@@ -45,7 +45,7 @@ from urllib.parse import parse_qs, quote, unquote_to_bytes, urlencode, urljoin, 
 
 # ============ Banner ============
 
-APP_VERSION = "1.12.0"
+APP_VERSION = "1.12.1"
 GITHUB_URL = "https://github.com/keyblues/fofatoto"
 _API_KEY_PLACEHOLDER = "your-fofa-key-here"
 HUNTER_BASE_URL = "https://hunter.qianxin.com"

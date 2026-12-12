@@ -7555,10 +7555,12 @@ class TerminalColorTest(unittest.TestCase):
                 return 1
 
         fake_k32 = FakeKernel32()
+        # 仅替换被测模块的引用，全局改写 os.name 会让 Linux 的 ctypes 加载 Windows 符号。
         with (
-            mock.patch.object(fofatoto.os, "name", "nt"),
+            mock.patch.object(fofatoto, "os") as platform_os,
             mock.patch("ctypes.WinDLL", return_value=fake_k32, create=True),
         ):
+            platform_os.name = "nt"
             self.assertTrue(fofatoto._enable_windows_ansi())
         self.assertEqual(set_modes, [(101, 0x0001 | 0x0004), (102, 0x0001 | 0x0004)])
 

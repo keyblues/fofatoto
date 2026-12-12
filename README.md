@@ -104,7 +104,7 @@
 | Linux | arm64 | `fofatoto_arm64` |
 | macOS | arm64（M 系列） | `fofatoto_mac_arm64` |
 
-从 v1.12.0 起，发布页会列出每个文件的 SHA-256。Windows 可用 `Get-FileHash .\fofatoto.exe -Algorithm SHA256`，Linux 可用 `sha256sum fofatoto`，macOS 可用 `shasum -a 256 fofatoto_mac_arm64` 核对下载文件。升级时保留原来的配置文件，替换对应平台的程序即可。
+从 v1.12.1 起，发布页会列出每个文件的 SHA-256。Windows 可用 `Get-FileHash .\fofatoto.exe -Algorithm SHA256`，Linux 可用 `sha256sum fofatoto`，macOS 可用 `shasum -a 256 fofatoto_mac_arm64` 核对下载文件。升级时保留原来的配置文件，替换对应平台的程序即可。
 
 **Windows 用户**可双击 `fofatoto.exe` 启动本地 Web UI。首次运行且没有已有配置时，程序会在可执行文件旁创建 `config.toml`，页面会提示配置文件路径。
 
