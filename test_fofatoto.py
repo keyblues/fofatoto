@@ -3695,6 +3695,16 @@ class VersionSyncTest(unittest.TestCase):
         update.assert_not_called()
 
 
+class OutputStreamTest(unittest.TestCase):
+    def test_redirect_preserves_chinese_encoding_and_escapes_unavailable_characters(self):
+        buf = io.BytesIO()
+        with io.TextIOWrapper(buf, encoding="gbk") as stream:
+            fofatoto._configure_output_stream(stream)
+            self.assertTrue(stream.line_buffering)
+            print("配置文件\U0001f600", file=stream)
+            self.assertEqual(buf.getvalue().decode("gbk").strip(), r"配置文件\U0001f600")
+
+
 class CliSmokeTest(unittest.TestCase):
     """CI 复用同一组离线命令检查打包后的入口和参数解析。"""
 
@@ -3708,10 +3718,10 @@ class CliSmokeTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.cwd = Path(directory.name)
 
-    def run_cli(self, *args):
+    def run_cli(self, *args, **env):
         return subprocess.run(
             [*self.command, *args], cwd=self.cwd, capture_output=True, timeout=30,
-            env={**os.environ, "FOFATOTO_NO_UPDATE_CHECK": "1"},
+            env={**os.environ, "FOFATOTO_NO_UPDATE_CHECK": "1", **env},
         )
 
     def test_version(self):
@@ -3727,8 +3737,19 @@ class CliSmokeTest(unittest.TestCase):
             with self.subTest(flag=flag):
                 result = self.run_cli(flag, "--config", str(config), "--no-update-check")
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(b"offline.toml", result.stdout)
                 self.assertNotIn(b"Traceback", result.stderr)
+                self.assertIn(b"offline.toml", result.stdout)
+
+    def test_redirected_output_with_western_code_page(self):
+        (self.cwd / "offline.toml").write_text("accounts = []\n", encoding="utf-8")
+        result = self.run_cli(
+            "-c", "--config", "offline.toml", "--no-update-check",
+            PYTHONIOENCODING="cp1252", PYTHONUTF8="0",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertIn("配置文件", result.stdout.decode("utf-8"))
+        self.assertIn("未找到有效的 API 凭证", result.stderr.decode("utf-8"))
 
 
 def _fake_icon_getaddrinfo(dns="public"):

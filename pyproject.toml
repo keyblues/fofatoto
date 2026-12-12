@@ -1,6 +1,6 @@
 [project]
 name = "fofatoto"
-version = "1.12.2"
+version = "1.12.3"
 description = "Zero-dependency FOFA and Hunter client with a CLI and local Web UI"
 readme = "README.md"
 requires-python = ">=3.11"

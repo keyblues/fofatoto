@@ -47,7 +47,7 @@ from urllib.parse import parse_qs, quote, unquote_to_bytes, urlencode, urljoin, 
 
 # ============ Banner ============
 
-APP_VERSION = "1.12.2"
+APP_VERSION = "1.12.3"
 GITHUB_URL = "https://github.com/keyblues/fofatoto"
 _API_KEY_PLACEHOLDER = "your-fofa-key-here"
 HUNTER_BASE_URL = "https://hunter.qianxin.com"
@@ -8333,15 +8333,21 @@ class FofaWebServer:
 # ============ 主函数 ============
 
 
+def _configure_output_stream(stream):
+    """重定向时逐行写日志，当前编码无法表示中文时改用 UTF-8。"""
+    if not hasattr(stream, "reconfigure") or stream.isatty():
+        return
+    try:
+        "配置文件".encode(stream.encoding)
+        encoding = None  # 保留能显示中文的现有编码，例如 Windows 上的 GBK。
+    except (UnicodeEncodeError, LookupError):
+        encoding = "utf-8"
+    stream.reconfigure(encoding=encoding, errors="backslashreplace", line_buffering=True)
+
+
 def main():
-    # stdout 非 TTY 时 Python 默认块缓冲：docker logs / 重定向下，横幅和
-    # Web 启动信息滞留在缓冲区，只能看到 stderr 的访问日志（stdout 缓冲
-    # 在进程退出前都不落盘）。改为行缓冲，stdout 与 stderr 按时间顺序出现。
-    if not INTERACTIVE_OUTPUT:
-        try:
-            sys.stdout.reconfigure(line_buffering=True)
-        except Exception:
-            pass
+    _configure_output_stream(sys.stdout)
+    _configure_output_stream(sys.stderr)
     parser = build_parser()
     args = parser.parse_args()
     if args.no_update_check:
