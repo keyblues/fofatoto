@@ -1760,6 +1760,8 @@ class ConfigFileOptionTest(unittest.TestCase):
                 cm = fofatoto.ConfigManager(path)
                 self.assertFalse(cm.ensure_exists())
                 self.assertEqual(parser(path.read_text(encoding="utf-8")), parser(cm.config_template))
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o077, 0)
                 self.assertIsNone(cm.get_client())
         self.assertFalse((self.folder / "config.toml").exists())
 
@@ -3386,7 +3388,6 @@ class PreviewCacheContractTest(unittest.TestCase):
         payload = handler._send_json.call_args.args[0]
         self.assertTrue(payload["success"])
         self.assertTrue(payload["data"]["cache_scope"])
-        self.assertIn(("Cache-Control", "no-store"), handler._send_json.call_args.kwargs["extra_headers"])
 
     def test_config_route_remains_behind_auth_gate(self):
         self.path.write_text(
@@ -3517,6 +3518,31 @@ class PlaceholderKeyTest(unittest.TestCase):
 
 
 class RequestBodyLimitTest(unittest.TestCase):
+    def test_incomplete_and_malformed_json_are_reported_as_request_errors(self):
+        handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
+        for payload, missing in (
+            (b'{}', 1),
+            (b'{"secret":"\\ud800"}', 0),
+            (b'{"count":' + b'9' * 6000 + b'}', 0),
+            (b'{"values":' + b'[' * 2000 + b']' * 2000 + b'}', 0),
+        ):
+            with self.subTest(size=len(payload)), self.assertRaises(fofatoto.FofaAPIError):
+                handler.headers = {"Content-Length": str(len(payload) + missing)}
+                handler.rfile = io.BytesIO(payload)
+                handler._read_body()
+
+    def test_dynamic_responses_disable_http_caching(self):
+        handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
+        handler.send_response = mock.Mock()
+        handler.end_headers = mock.Mock()
+        for send, body in ((handler._send_html, "测试"), (handler._send_json, {"name": "测试"})):
+            handler.wfile = io.BytesIO()
+            handler.send_header = mock.Mock()
+            send(body)
+            headers = [c.args for c in handler.send_header.call_args_list if c.args[0] == "Cache-Control"]
+            self.assertEqual(headers, [("Cache-Control", "no-store")])
+            self.assertIn("测试", handler.wfile.getvalue().decode())
+
     def test_missing_and_zero(self):
         self.assertEqual(fofatoto._request_body_length(None), 0)
         self.assertEqual(fofatoto._request_body_length(""), 0)
@@ -5097,6 +5123,7 @@ class UpdateCheckTest(unittest.TestCase):
 
     def test_parse_and_compare_versions(self):
         self.assertEqual(fofatoto.parse_version("v1.2.3"), (1, 2, 3))
+        self.assertIsNone(fofatoto.parse_version("v" + "9" * 6000))
         self.assertEqual(fofatoto.parse_version("1.2"), (1, 2))
         self.assertIsNone(fofatoto.parse_version("1.2.3-beta"))
         self.assertIsNone(fofatoto.parse_version("v1.2.3-rc1"))
@@ -5277,6 +5304,27 @@ class UpdateCheckTest(unittest.TestCase):
         self.assertTrue(fofatoto.update_check_disabled())
         args = fofatoto.build_parser().parse_args(["--no-update-check"])
         self.assertTrue(args.no_update_check)
+
+    def test_failed_worker_start_allows_another_update_attempt(self):
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")):
+            fofatoto.announce_update(blocking=False)
+            self.assertFalse(fofatoto.snapshot_update()["pending"])
+        self.assertFalse(fofatoto._update_inflight)
+        self.assertFalse(fofatoto._update_announce)
+        with (
+            mock.patch.object(threading.Thread, "start", autospec=True, side_effect=lambda thread: thread.run()),
+            mock.patch.object(fofatoto, "fetch_latest_release", return_value=None) as fetch,
+        ):
+            fofatoto.snapshot_update()
+            fetch.assert_called_once()
+            self.assertFalse(fofatoto.snapshot_update()["pending"])
+
+    def test_invalid_timestamp_cannot_hide_updates(self):
+        for timestamp in (float("nan"), float("inf"), 10 ** 500):
+            with self.subTest(timestamp=timestamp):
+                self.assertIsNone(fofatoto._status_from_mapping(
+                    {"ok": True, "checked_at": timestamp, "latest": "1.0.0"}, time.time()
+                ))
 
     def test_snapshot_pending_then_ready(self):
         started = threading.Event()
@@ -5651,6 +5699,8 @@ class WebAuthTokenTest(unittest.TestCase):
         now = 1700000000
         with mock.patch.object(fofatoto.time, "time", return_value=now):
             token = fofatoto.generate_web_auth_token("sec")
+        with mock.patch.object(fofatoto.time, "time", return_value=now - 1):
+            self.assertFalse(fofatoto.verify_web_auth_token(token, "sec"))
         with mock.patch.object(
             fofatoto.time, "time", return_value=now + fofatoto.WEB_AUTH_TOKEN_TTL - 1
         ):
@@ -5709,6 +5759,25 @@ class WebAuthConfigTest(unittest.TestCase):
         cm = self._load({"url": "https://fofa.info", "key": "k"})
         self.assertFalse(cm.web_auth_enabled)
         self.assertEqual(cm.web_auth_secret, "")
+
+    def test_example_secrets_are_rejected_and_do_not_replace_active_login(self):
+        for value in ("   ", "你的访问密钥", "请换成自己的访问密钥"):
+            with self.subTest(value=value):
+                invalid = {"web_auth": {"enabled": True, "secret": value}}
+                self.assertIn("web_auth.secret", self._load(invalid).web_auth_settings()[2])
+                cm = self._load({"web_auth": {"enabled": True, "secret": "existing-secret"}})
+                self.file.write_text(json.dumps(invalid), encoding="utf-8")
+                snap = cm.snapshot(force=True)
+                self.assertEqual(snap.web_auth_settings(), (True, "existing-secret", ""))
+                self.assertTrue(any("web_auth.secret" in issue for issue in snap.issues))
+
+    def test_invalid_unicode_in_legacy_config_keeps_last_snapshot(self):
+        cm = self._load({"url": "https://example.test", "key": "test-account-key"})
+        self.file.write_text(json.dumps({"url": "https://example.test", "key": "\ud800"}), encoding="utf-8")
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            snap = cm.snapshot(force=True)
+        self.assertIn("沿用上一次", snap.issues[0])
+        self.assertEqual(snap.accounts[snap.default_account_id].key, "test-account-key")
 
     def test_web_auth_parsed(self):
         cm = self._load(

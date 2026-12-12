@@ -252,6 +252,8 @@ enabled = true
 secret = "你的访问密钥"
 ```
 
+请将示例密钥换成自己的随机密钥。程序拒绝纯空白、本页的示例密钥和 `config.example.toml` 中的示例密钥。首次启用时配置有误会阻止访问，在服务运行期间误填则沿用已生效的登录设置。
+
 ![开启 web_auth 后的中文登录页：输入配置中的访问密钥登录 Web UI](https://github.com/user-attachments/assets/13802d76-2cda-4bd0-9046-9d791c4f6391)
 
 开启后的行为：

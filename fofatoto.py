@@ -2844,6 +2844,14 @@ def _validate_icon_proxy_url(raw: str, *, allow_implicit_http: bool = False) -> 
     return candidate
 
 
+def _load_local_json(source: str):
+    """旧版配置和 Web 请求必须能往返 UTF-8，拒绝 JSON 转义中的孤立代理码位。"""
+    data = json.loads(source)
+    if "\\u" in source:
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    return data
+
+
 class ConfigManager:
 
     def __init__(self, config_file: Optional[Path] = None):
@@ -2881,7 +2889,9 @@ class ConfigManager:
 
     def ensure_exists(self) -> bool:
         try:
-            with self.config_file.open("x", encoding="utf-8") as file:
+            # 新建时限制权限，不改动用户已有文件的访问权限。
+            with open(self.config_file, "x", encoding="utf-8",
+                      opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
                 file.write(self.config_template)
         except FileExistsError:
             return True
@@ -2931,7 +2941,7 @@ class ConfigManager:
             if not force and cache_key == self._cache_key and not self._config_read_error:
                 return
             source = self.config_file.read_text(encoding="utf-8-sig")
-            data = tomllib.loads(source) if self.config_format == "TOML" else json.loads(source)
+            data = tomllib.loads(source) if self.config_format == "TOML" else _load_local_json(source)
             if not isinstance(data, dict):
                 self._report_read_error("配置文件顶层需要是 JSON 对象")
                 return
@@ -2948,7 +2958,7 @@ class ConfigManager:
         except UnicodeDecodeError:
             self._report_read_error("配置文件编码有误，请使用 UTF-8 保存")
             return
-        except ValueError:
+        except (ValueError, RecursionError):
             self._report_read_error(f"无法解析 {self.config_format} 配置，请检查字段值")
             return
 
@@ -3014,6 +3024,8 @@ class ConfigManager:
         secret = web_auth.get("secret", "")
         if not isinstance(secret, str):
             return "web_auth.secret 需要填写文本"
+        if enabled and secret and secret.strip() in {"", "你的访问密钥", "请换成自己的访问密钥"}:
+            return "web_auth.secret 不能只包含空白或使用示例密钥，请设置自己的密钥"
         self.web_auth_enabled = enabled
         self.web_auth_secret = secret
         return ""
@@ -3154,7 +3166,7 @@ def parse_version(value: str) -> Optional[tuple[int, ...]]:
     """解析 v1.2.3 / 1.2.3。预发布后缀与其他文本返回 None。"""
     if not isinstance(value, str):
         return None
-    matched = re.fullmatch(r"[vV]?(\d+(?:\.\d+){0,3})", value.strip())
+    matched = re.fullmatch(r"[vV]?([0-9]{1,10}(?:\.[0-9]{1,10}){0,3})", value.strip())
     if not matched:
         return None
     return tuple(int(part) for part in matched.group(1).split("."))
@@ -3194,7 +3206,7 @@ def _trusted_release_url(tag: str, html_url: str) -> str:
     if candidate.startswith(prefix) and not any(ch in candidate for ch in ' \t\r\n\\<>"\''):
         return candidate
     safe_tag = tag.strip()
-    if re.fullmatch(r"[vV]?\d+(?:\.\d+){0,3}", safe_tag):
+    if parse_version(safe_tag) is not None:
         if not safe_tag.lower().startswith("v"):
             safe_tag = "v" + safe_tag
         return f"{base}/releases/tag/{safe_tag}"
@@ -3243,7 +3255,7 @@ def fetch_latest_release(timeout: float = UPDATE_CHECK_TIMEOUT) -> Optional[tupl
         return None
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
         return None
@@ -3274,9 +3286,9 @@ def _status_from_mapping(data: dict, now: float) -> Optional[UpdateStatus]:
         return None
     try:
         checked_at = float(data.get("checked_at"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if checked_at > now + 120:
+    if not math.isfinite(checked_at) or checked_at > now + 120:
         return None
     ok = bool(data.get("ok"))
     if now - checked_at >= _cache_ttl(ok):
@@ -3394,9 +3406,14 @@ def _start_async_update(*, announce: bool) -> None:
         _update_inflight = True
         if announce:
             _update_announce = True
-    threading.Thread(
-        target=_update_worker, name="fofatoto-update", daemon=True
-    ).start()
+    try:
+        threading.Thread(target=_update_worker, name="fofatoto-update", daemon=True).start()
+    except Exception:
+        # 线程尚未运行，不会执行 worker 的 finally。允许后续请求重试。
+        with _update_lock:
+            _update_inflight = False
+            _update_announce = False
+        raise
 
 
 def _update_worker() -> None:
@@ -7102,7 +7119,7 @@ def verify_web_auth_token(token: str, secret: str) -> bool:
         signature.encode("utf-8"), expected.encode("ascii")
     ):
         return False
-    return (int(time.time()) - int(issued)) < WEB_AUTH_TOKEN_TTL
+    return 0 <= int(time.time()) - int(issued) < WEB_AUTH_TOKEN_TTL
 
 
 # 登录失败全局限流（所有客户端共享一份计数）：滑动窗口内失败超过阈值后进入
@@ -7283,6 +7300,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
     ):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         for name, value in extra_headers or []:
             self.send_header(name, value)
         self.end_headers()
@@ -7328,6 +7346,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
     def _send_html(self, html: str, status: int = 200):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(html.encode("utf-8"))
 
@@ -7359,10 +7378,12 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         if length == 0:
             return {}
         body = self.rfile.read(length)
+        if len(body) != length:
+            raise FofaAPIError("Invalid request body: incomplete JSON")
         try:
-            data = json.loads(body.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            raise FofaAPIError(f"Invalid request body: {e}")
+            data = _load_local_json(body.decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise FofaAPIError("Invalid request body: expected valid UTF-8 JSON") from None
         if not isinstance(data, dict):
             raise FofaAPIError("Invalid request body: expected a JSON object")
         return data
@@ -7517,10 +7538,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_config(self, parsed=None):
         _, data = self._requested_account_status(parsed)
-        self._send_json(
-            {"success": True, "data": data},
-            extra_headers=[("Cache-Control", "no-store")],
-        )
+        self._send_json({"success": True, "data": data})
 
     def _handle_info(self, parsed=None):
         account, data = self._requested_account_status(parsed)
@@ -7528,10 +7546,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             data["server_ok"] = False
         else:
             data.update(self._account_info_payload(account.make_client()))
-        self._send_json(
-            {"success": True, "data": data},
-            extra_headers=[("Cache-Control", "no-store")],
-        )
+        self._send_json({"success": True, "data": data})
 
     def _account_info_payload(self, client: FofaClient | HunterClient) -> dict:
         """按凭据分别缓存；同一账号只允许一个余额请求在途。"""
