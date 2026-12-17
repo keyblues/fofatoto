@@ -520,6 +520,8 @@ python -m unittest test_fofatoto -v
 
 应用逻辑、HTML、CSS 和 JavaScript 都在 [fofatoto.py](fofatoto.py) 中。测试集中在 [test_fofatoto.py](test_fofatoto.py)。
 
+维护代码前可查阅[架构与设计决策](docs/DESIGN.md)。文档按功能列出账号切换、缓存、额度统计和导出等行为的设计原因、相关测试及待确认的边界情况。
+
 | 组件 | 职责 |
 | --- | --- |
 | `ConfigManager` | 选择配置文件，为每次 Web 请求提供一致的账号和登录配置 |

@@ -8,6 +8,14 @@ Guidance for agents working in this repository.
 
 **No third-party dependencies** — stdlib only (`tomllib`, `urllib`, `http.server`, `concurrent.futures`, etc.). `pyproject.toml` declares `dependencies = []`. Requires Python ≥ 3.11.
 
+## Design decisions
+
+Before changing existing behavior, read the relevant entries in [docs/DESIGN.md](docs/DESIGN.md#决策索引). Use the decision IDs to trace the rationale, implementation, tests, and known exceptions.
+
+- Preserve confirmed behavior within its documented scope. Check the exact input and expected outcome before treating an unusual result as a defect.
+- Distinguish confirmed defects from compatibility choices and open questions. When documentation, tests, and runtime behavior disagree, check the history and describe the discrepancy before choosing a change.
+- Update the relevant decision and index when architecture, compatibility constraints, or intended behavior change. Keep unresolved expectations under [待确认的行为](docs/DESIGN.md#待确认的行为).
+
 ## Commands
 
 ```bash
