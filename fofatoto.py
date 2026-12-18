@@ -37,12 +37,13 @@ import uuid
 import webbrowser
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from enum import StrEnum
 from html.parser import HTMLParser
 from pathlib import Path
 from types import MappingProxyType
-from typing import Callable, Mapping, Optional
+from typing import Callable, Generic, Mapping, Optional, TypeVar
 from urllib.parse import parse_qs, quote, unquote_to_bytes, urlencode, urljoin, urlparse
 
 # ============ Banner ============
@@ -88,6 +89,7 @@ LEGACY_CONFIG_JSON = json.dumps(
     indent=4,
 ) + "\n"
 DEFAULT_WEB_PORT = 17380
+FOFA_PAGE_MAX_SIZE = 10000
 DEFAULT_FIELD_LIST = [
     "host",
     "ip",
@@ -528,6 +530,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 .option-control input:is([type=number],[type=text]){width:68px;padding:0 var(--option-text-inset);font-family:inherit;font-weight:inherit;font-size:11px;font-variant-numeric:tabular-nums;color:var(--text);border:1px solid var(--border);border-radius:2px;background:#fafbfc;outline:none;transition:border-color 0.15s ease,background-color 0.15s ease}
 .option-control input[type=text]{width:92px}
 .option-control input.option-limit{width:84px}
+.option-limit-hint{font-weight:400;color:var(--text-secondary)}
 .option-control input:is([type=number],[type=text]):focus{border-color:var(--accent);background:var(--card-bg);outline:2px solid var(--accent-border);outline-offset:1px}
 .option-control input[type=checkbox]{margin:0}
 .instant-selectors,.instant-actions{display:flex;align-items:center;gap:var(--option-group-gap)}
@@ -820,15 +823,13 @@ td{max-width:240px}
 <span class="exc-chips" id="exclusionChips"></span>
 </div>
 <div class="options-row" id="exportOptions" style="display:none">
-<label class="option-control">覆盖率<input type="number" id="exportFill" value="0.8" min="0.1" max="1.0" step="0.1"></label>
-<label class="option-control">上限<input class="option-limit" type="number" id="exportMaxSize" value="0" min="0" placeholder="0=不限制"></label>
+<label class="option-control">数量上限<input class="option-limit" type="number" id="exportMaxSize" value="0" min="0" step="1"><span class="option-limit-hint">0 表示不限制</span></label>
 <label class="option-control"><input type="checkbox" id="exportFull">全部数据</label>
 </div>
 <div id="batchOptions" style="display:none">
 <div class="options-row">
 <label class="option-control">占位符<input type="text" id="batchPlaceholder" value="{}"></label>
-<label class="option-control">覆盖率<input type="number" id="batchFill" value="0.8" min="0.1" max="1.0" step="0.1"></label>
-<label class="option-control">每目标上限<input class="option-limit" type="number" id="batchMaxSize" value="0" min="0" placeholder="0=不限制"></label>
+<label class="option-control">每目标上限<input class="option-limit" type="number" id="batchMaxSize" value="0" min="0" step="1"><span class="option-limit-hint">0 表示不限制</span></label>
 </div>
 <textarea class="batch-textarea" id="batchTargets" placeholder="在此粘贴目标，每行一个..."></textarea>
 </div>
@@ -966,7 +967,8 @@ function activeIconPairs(query){
   return count?out:null;
 }
 var instantProvider="fofa",searchFormProvider="fofa",queryEditorSyntax="fofa";
-var currentMode="instant",currentResults=[],currentTotal=0,currentColumns=[],currentView=[],rowHeight=0,OVERSCAN=10,previewRendered=false,exportTaskId=null,exportPollTimer=null,sortColumn=null,sortAsc=true,historyActiveIndex=-1,historyVisibleItems=[],vsLastWindow=null;
+var currentMode="instant",currentResults=[],currentTotal=0,currentColumns=[],currentView=[],rowHeight=0,OVERSCAN=10,previewRendered=false,sortColumn=null,sortAsc=true,historyActiveIndex=-1,historyVisibleItems=[],vsLastWindow=null;
+var activeExport=null,downloadTaskId=null;
 var currentPreviewSources=null,currentUniqueIps=null,currentPreviewCached=false;
 var instantSearchRequestId=0;
 var pendingPreview=null;
@@ -1134,6 +1136,19 @@ function updatePreviewCacheSummary(stats){
   if(el)el.textContent=stats?("缓存 "+stats.count+" 条 · 数据 "+(stats.bytes/1024/1024).toFixed(1)+" / 50 MiB"):"浏览器缓存不可用";
 }
 function cleanPreviewCache(){return previewCacheTransaction("readwrite",function(store,finish){prunePreviewCacheStore(store,null,finish)}).then(updatePreviewCacheSummary)}
+function canCachePreview(data,fofaValidated){
+  if(!data||data.partial||!Array.isArray(data.results))return false;
+  function complete(provider,total,returned){
+    // 旧版可能把缺少 size 或 results 的响应缓存成零结果，只跳过无法核实的条目。
+    if(provider==="fofa"&&!fofaValidated&&!(total>0&&returned>0))return false;
+    return returned>0||total===0;
+  }
+  if(data.provider!=="aggregate")return complete(data.provider,data.total,data.results.length);
+  return ["fofa","hunter"].every(function(provider){
+    var source=data.sources?.[provider];
+    return source&&!source.error&&complete(provider,source.total,source.returned);
+  });
+}
 function readPreviewCache(key){
   if(!previewCacheEnabled||!key)return Promise.resolve(null);
   return previewCacheTransaction("readwrite",function(store,finish){
@@ -1144,7 +1159,11 @@ function readPreviewCache(key){
       if(entry.expires_at<=Date.now()){store.delete(key);return}
       entry.last_used=Date.now();store.put(entry);finish(entry);
     };
-  }).then(function(entry){if(!entry)return null;return entry.body.text().then(function(text){return {data:JSON.parse(text),created_at:entry.created_at}})}).catch(function(){return null});
+  }).then(async function(entry){
+    if(!entry)return null;
+    var data=JSON.parse(await entry.body.text());
+    return canCachePreview(data,entry.fofaValidated)?{data:data,created_at:entry.created_at}:null;
+  }).catch(function(){return null});
 }
 function deletePreviewCacheEntry(key){return previewCacheTransaction("readwrite",function(store,finish){store.delete(key);finish(true)})}
 function writePreviewCache(key,data,generation){
@@ -1152,7 +1171,7 @@ function writePreviewCache(key,data,generation){
   var body;try{body=new Blob([JSON.stringify(data)],{type:"application/json"})}catch(e){return Promise.resolve("unavailable")}
   var bytes=body.size+new Blob([key]).size;
   if(bytes>PREVIEW_CACHE_ENTRY_BYTES)return deletePreviewCacheEntry(key).then(function(){return "too_large"});
-  var now=Date.now(),entry={key:key,body:body,bytes:bytes,created_at:now,last_used:now,expires_at:now+PREVIEW_CACHE_TTL};
+  var now=Date.now(),entry={key:key,body:body,bytes:bytes,created_at:now,last_used:now,expires_at:now+PREVIEW_CACHE_TTL,fofaValidated:true};
   return previewCacheTransaction("readwrite",function(store,finish){
     if(!previewCacheEnabled||generation!==previewCacheGeneration){finish({skipped:true});return}
     prunePreviewCacheStore(store,entry,finish);
@@ -1352,7 +1371,7 @@ async function convertPreviewQuery(){
   }catch(e){if(stillEditing())showMessage("error","语法转换失败，"+e.message)}
 }
 function switchMode(mode){
-  if(exportPollTimer&&currentMode!==mode){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}
+  if(activeExport&&currentMode!==mode){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}
   if(currentMode==="instant"&&mode!=="instant"){pendingPreview=null;instantSearchRequestId++}
   currentMode=mode;
   document.querySelectorAll(".mode-tab").forEach(function(t){t.classList.toggle("active",t.dataset.mode===mode)});
@@ -1891,13 +1910,12 @@ function finishPendingPreview(pending){
   var quotaNote=formatHunterQuotaNote(data.data);
   var liveLabel=quotaNote?"实时查询 · "+quotaNote:"实时查询";
   if(!data.success)return;
-  var hunterEmpty=data.data.provider==="aggregate"&&data.data.sources?.hunter&&!data.data.sources.hunter.error&&data.data.sources.hunter.total>0&&!data.data.sources.hunter.returned;
-  var emptyWithMatches=(data.data.provider==="hunter"&&data.data.total>0&&!(data.data.results&&data.data.results.length))||hunterEmpty;
-  if(data.data.partial||emptyWithMatches){
-    if(data.data.provider==="hunter"&&data.data.partial){
+  if(!canCachePreview(data.data,true)){
+    if(data.data.provider!=="aggregate"&&data.data.partial){
       var partialMsg=data.data.partial_error?"部分结果（"+data.data.partial_error+"），未缓存":"部分结果，未缓存";
       setPreviewCacheSource(liveLabel+" · "+partialMsg);
-    }else if(quotaNote)setPreviewCacheSource(liveLabel);
+      if(provider==="fofa"&&data.data.partial_error)showMessage("error",data.data.partial_error);
+    }else setPreviewCacheSource(liveLabel+" · 未缓存");
     return;
   }
   setPreviewCacheSource(liveLabel);
@@ -2015,27 +2033,170 @@ async function doInstantSearch(query,forceRefresh,provider){
     }
   }
 }
-function doDeepExport(query){var fill=parseFloat(document.getElementById("exportFill").value),maxSize=parseInt(document.getElementById("exportMaxSize").value)||0,fields=getSelectedFields(),full=document.getElementById("exportFull").checked;if(isNaN(fill))fill=0.8;if(fill<=0||fill>1){showMessage("error","覆盖率必须在 0 到 1 之间");return}if(maxSize<0){showMessage("error","上限不能小于 0");return}if(exportPollTimer){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}exportTaskId=null;clearMessage();showExportPanelStart(query,fill,maxSize,full);setSearchBusy(true,"导出中...");fetch(accountUrl("/api/export"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:query,fill_percent:fill,max_size:maxSize,fields:fields,full:full})}).then(function(r){return r.json()}).then(function(data){handleExportSubmission(data,"导出失败")}).catch(function(e){setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})}
-function doBatchSearch(baseQuery){var ph=document.getElementById("batchPlaceholder").value||"{}",targets=document.getElementById("batchTargets").value.trim(),fill=parseFloat(document.getElementById("batchFill").value)||0.8,maxSize=parseInt(document.getElementById("batchMaxSize").value)||0,fields=getSelectedFields();if(!targets){showMessage("error","请输入批量目标");return}if(baseQuery.indexOf(ph)===-1){showMessage("error","基础查询必须包含占位符: "+ph);return}if(maxSize<0){showMessage("error","每目标上限不能小于 0");return}if(exportPollTimer){showMessage("error","已有任务正在运行，请先取消或等待完成");return}var targetLines=targets.replace(/\r/g,"").split("\n").map(function(l){return l.trim()}).filter(function(l){return l&&l.charAt(0)!=="#"});if(!targetLines.length){showMessage("error","请输入批量目标");return}exportTaskId=null;clearMessage();showBatchPanelStart(baseQuery,targetLines.length,ph,fill,maxSize);setSearchBusy(true,"批量查询中...");fetch(accountUrl("/api/batch"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({base_query:baseQuery,targets:targetLines,placeholder:ph,fill_percent:fill,max_size:maxSize,fields:fields})}).then(function(r){return r.json()}).then(function(data){handleExportSubmission(data,"批量导出失败")}).catch(function(e){setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})}
-function handleExportSubmission(data,fallback){
-  if(data.success){exportTaskId=data.task_id;pollProgress();return}
-  if(data.data&&data.data.configured===false)reloadAccountConfig();
-  setSearchBusy(false);showExportPanelError(formatApiError(data,fallback));
+function readExportLimit(id){
+  var value=document.getElementById(id).valueAsNumber;
+  if(!Number.isSafeInteger(value)||value<0){
+    showMessage("error","请输入正整数作为上限，或填 0 表示不限制");
+    return null;
+  }
+  return value;
+}
+function doDeepExport(query){
+  var maxSize=readExportLimit("exportMaxSize");
+  if(maxSize===null)return;
+  return submitExport("export",{
+    query:query,max_size:maxSize,fields:getSelectedFields(),full:document.getElementById("exportFull").checked
+  });
+}
+function doBatchSearch(baseQuery){
+  var ph=document.getElementById("batchPlaceholder").value||"{}";
+  var targets=document.getElementById("batchTargets").value.trim();
+  if(!targets){showMessage("error","请输入批量目标");return}
+  if(baseQuery.indexOf(ph)===-1){showMessage("error","基础查询必须包含占位符: "+ph);return}
+  var maxSize=readExportLimit("batchMaxSize");
+  if(maxSize===null)return;
+  var targetLines=targets.replace(/\r/g,"").split("\n").map(function(l){return l.trim()}).filter(function(l){return l&&l.charAt(0)!=="#"});
+  if(!targetLines.length){showMessage("error","请输入批量目标");return}
+  return submitExport("batch",{
+    base_query:baseQuery,targets:targetLines,placeholder:ph,max_size:maxSize,fields:getSelectedFields()
+  });
+}
+async function submitExport(kind,params){
+  if(activeExport){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}
+  var batch=kind==="batch",job={id:null,cancelling:false};
+  activeExport=job;
+  downloadTaskId=null;
+  try{
+    clearMessage();
+    showExportPanelStart(kind,params);
+    setSearchBusy(true,batch?"批量查询中...":"导出中...");
+    var response=await fetch(accountUrl(batch?"/api/batch":"/api/export"),{
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)
+    });
+    var data=await response.json();
+    if(activeExport!==job)return;
+    if(!data.success||!data.task_id){
+      if(data.data?.configured===false)reloadAccountConfig();
+      showExportPanelError(formatApiError(data,batch?"批量导出失败":"导出失败"));
+      return;
+    }
+    job.id=data.task_id;
+    showCancelAction();
+    await pollProgress(job);
+  }catch(e){
+    if(activeExport===job)showExportPanelError("网络错误: "+e.message);
+  }finally{
+    if(activeExport===job){
+      activeExport=null;
+      hideCancelConfirm();
+      setSearchBusy(false);
+    }
+  }
 }
 function exportMetaItem(label,value){return '<div class="export-meta-item"><span class="export-meta-label">'+escHtml(label)+'</span><span class="export-meta-value">'+escHtml(value)+'</span></div>'}
 function exportTarget(d){return d.target_count||d.total_estimated||0}
 function exportPanelTitle(kind){var name=fofaAccount.displayName||"";return (kind==="batch"?"批量查询":"深度导出")+(name?" · "+name:"")}
-function showExportPanelStart(query,fill,maxSize,full){document.getElementById("exportPanel").classList.add("show");document.getElementById("exportPanelTitle").textContent=exportPanelTitle("export");document.getElementById("exportPanelState").textContent="启动中";document.getElementById("exportPanelFill").style.width="0%";document.getElementById("exportPanelMessage").textContent="正在创建导出任务，完成后可下载 CSV / JSON / TXT。";document.getElementById("exportPanelMeta").innerHTML=exportMetaItem("查询",query)+exportMetaItem("覆盖率",Math.round(fill*100)+"%")+exportMetaItem("上限",maxSize>0?maxSize.toLocaleString():"不限制")+exportMetaItem("数据范围",full?"全部数据":"基础字段");document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="cancelExport()">取消</button>';updateLayout()}
-function showBatchPanelStart(baseQuery,targetCount,placeholder,fill,maxSize){document.getElementById("exportPanel").classList.add("show");document.getElementById("exportPanelTitle").textContent=exportPanelTitle("batch");document.getElementById("exportPanelState").textContent="启动中";document.getElementById("exportPanelFill").style.width="0%";document.getElementById("exportPanelMessage").textContent="正在创建批量查询任务，完成后可下载 CSV / JSON / TXT。";document.getElementById("exportPanelMeta").innerHTML=exportMetaItem("基础查询",baseQuery)+exportMetaItem("占位符",placeholder)+exportMetaItem("目标数",targetCount.toLocaleString())+exportMetaItem("覆盖率",Math.round(fill*100)+"%")+exportMetaItem("每目标上限",maxSize>0?maxSize.toLocaleString():"不限制");document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="cancelExport()">取消</button>';updateLayout()}
-function showExportPanelError(message){document.getElementById("exportPanel").classList.add("show");document.getElementById("exportPanelState").textContent="失败";document.getElementById("exportPanelMessage").innerHTML='<span style="color:#dc2626">'+escHtml(message)+"</span>";document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="hideExportPanel()">关闭</button>';updateLayout()}
-function updateExportPanel(d,pct){var target=exportTarget(d),fetched=d.fetched||0,elapsed=d.elapsed_seconds?d.elapsed_seconds+" 秒":"刚开始";document.getElementById("exportPanel").classList.add("show");document.getElementById("exportPanelFill").style.width=pct+"%";document.getElementById("exportPanelState").textContent=d.status==="done"?(d.partial?"部分完成":"完成"):(d.status==="error"?"失败":pct+"%");document.getElementById("exportPanelMessage").textContent=d.status==="done"?(d.partial?("部分导出完成，已保留 "+fetched.toLocaleString()+" 条可用结果。"):"导出文件已生成，可选择格式下载。"):(d.message||(d.kind==="batch"?"正在批量查询...":"正在按时间游标分批拉取 FOFA 数据..."));document.getElementById("exportPanelMeta").innerHTML=d.kind==="batch"?exportMetaItem("目标",(d.current_target||0)+" / "+(d.total_targets||0))+exportMetaItem("当前",(d.current_fetched||0).toLocaleString()+" / ~"+(d.current_target_count||d.current_total_estimated||0).toLocaleString())+exportMetaItem("累计",(d.fetched||0).toLocaleString())+exportMetaItem("失败",(d.failed_count||0).toLocaleString())+exportMetaItem("耗时",elapsed):exportMetaItem("已获取",fetched.toLocaleString())+exportMetaItem("目标",target?("~"+target.toLocaleString()):"估算中")+exportMetaItem("总匹配",((d.total_estimated||0).toLocaleString()))+exportMetaItem("独立 IP",((d.unique_ips||0).toLocaleString()))+exportMetaItem("配额",((d.total_quota_used||0).toLocaleString()))+exportMetaItem("耗时",elapsed);if(d.status==="done"){document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-primary" onclick="downloadExport(\'csv\')">下载 CSV</button><button class="btn btn-secondary" onclick="downloadExport(\'json\')">下载 JSON</button><button class="btn btn-secondary" onclick="downloadExport(\'txt\')">下载 TXT</button><button class="btn btn-secondary" onclick="hideExportPanel()">收起</button>'}else if(d.status==="error"){document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="hideExportPanel()">关闭</button>';document.getElementById("exportPanelMessage").innerHTML='<span style="color:#dc2626">'+escHtml(d.error||"未知错误")+"</span>"}else{document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="cancelExport()">取消</button>'}updateLayout()}
+function showExportPanelStart(kind,params){
+  var batch=kind==="batch",limit=params.max_size>0?params.max_size.toLocaleString():"不限制";
+  document.getElementById("exportPanel").classList.add("show");
+  document.getElementById("exportPanelTitle").textContent=exportPanelTitle(kind);
+  document.getElementById("exportPanelState").textContent="启动中";
+  document.getElementById("exportPanelFill").style.width="0%";
+  document.getElementById("exportPanelMessage").textContent="正在创建"+(batch?"批量查询":"导出")+"任务，完成后可下载 CSV / JSON / TXT。";
+  document.getElementById("exportPanelMeta").innerHTML=batch?
+    exportMetaItem("基础查询",params.base_query)+exportMetaItem("占位符",params.placeholder)+
+      exportMetaItem("目标数",params.targets.length.toLocaleString())+exportMetaItem("每目标上限",limit):
+    exportMetaItem("查询",params.query)+exportMetaItem("数量上限",limit)+exportMetaItem("数据范围",params.full?"全部数据":"默认时间范围");
+  document.getElementById("exportPanelActions").innerHTML="";
+  updateLayout();
+}
+function showExportPanelError(message){
+  document.getElementById("exportPanel").classList.add("show");
+  document.getElementById("exportPanelState").textContent="失败";
+  document.getElementById("exportPanelMessage").innerHTML='<span style="color:#dc2626">'+escHtml(message)+"</span>";
+  document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="hideExportPanel()">关闭</button>';
+  updateLayout();
+}
+function updateExportPanel(d){
+  var target=exportTarget(d),fetched=d.fetched||0,elapsed=d.elapsed_seconds?d.elapsed_seconds+" 秒":"刚开始";
+  var pct=(Math.max(0,Math.min(d.progress||0,1))*100).toFixed(1)+"%";
+  document.getElementById("exportPanel").classList.add("show");
+  document.getElementById("exportPanelFill").style.width=pct;
+  document.getElementById("exportPanelMeta").innerHTML=d.kind==="batch"?
+    exportMetaItem("目标",(d.current_target||0)+" / "+(d.total_targets||0))+
+    exportMetaItem("当前",(d.current_fetched||0).toLocaleString()+" / ~"+(d.current_target_count||d.current_total_estimated||0).toLocaleString())+
+    exportMetaItem("累计",fetched.toLocaleString())+exportMetaItem("失败",(d.failed_count||0).toLocaleString())+exportMetaItem("耗时",elapsed):
+    exportMetaItem("已获取",fetched.toLocaleString())+exportMetaItem("目标",target?("~"+target.toLocaleString()):(d.status==="done"?"0":"估算中"))+
+    exportMetaItem("总匹配",(d.total_estimated||0).toLocaleString())+
+    exportMetaItem("实际获取比例",d.total_estimated>0?(fetched/d.total_estimated*100).toFixed(2)+"%":"—")+
+    exportMetaItem("独立 IP",(d.unique_ips||0).toLocaleString())+
+    exportMetaItem("配额",(d.total_quota_used||0).toLocaleString())+exportMetaItem("耗时",elapsed);
+  if(d.status==="error"){showExportPanelError(d.error||"未知错误");return}
+  var state=document.getElementById("exportPanelState"),message=document.getElementById("exportPanelMessage");
+  if(d.status==="done"){
+    state.textContent=d.partial?"部分完成":"完成";
+    message.textContent=d.partial?"部分导出完成，已保留 "+fetched.toLocaleString()+" 条可用结果。":"导出文件已生成，可选择格式下载。";
+    if(d.partial&&d.message)message.textContent+=" "+d.message;
+    document.getElementById("exportPanelActions").innerHTML=
+      '<button class="btn btn-primary" onclick="downloadExport(&quot;csv&quot;)">下载 CSV</button>'+
+      '<button class="btn btn-secondary" onclick="downloadExport(&quot;json&quot;)">下载 JSON</button>'+
+      '<button class="btn btn-secondary" onclick="downloadExport(&quot;txt&quot;)">下载 TXT</button>'+
+      '<button class="btn btn-secondary" onclick="hideExportPanel()">收起</button>';
+  }else{
+    state.textContent=pct;
+    message.textContent=d.message||(d.kind==="batch"?"正在批量查询...":"正在按时间游标分批拉取 FOFA 数据...");
+  }
+  updateLayout();
+}
 function hideExportPanel(){document.getElementById("exportPanel").classList.remove("show");updateLayout()}
 function setSearchBusy(busy,label){var btn=document.getElementById("searchBtn");btn.disabled=!!busy;if(busy)btn.textContent=label||"处理中...";else refreshModeButton()}
-function pollProgress(){if(!exportTaskId)return;if(exportPollTimer)clearInterval(exportPollTimer);exportPollTimer=setInterval(function(){fetch("/api/progress?task_id="+exportTaskId).then(function(r){return r.json()}).then(function(data){if(!data.success){clearInterval(exportPollTimer);exportPollTimer=null;setSearchBusy(false);showExportPanelError(formatApiError(data,"任务状态不可用"));return}var d=data.data,pct=(Math.max(0,Math.min(d.progress||0,1))*100).toFixed(1);updateExportPanel(d,pct);if(d.status==="done"||d.status==="error"){clearInterval(exportPollTimer);exportPollTimer=null;setSearchBusy(false);loadAccountInfo()}}).catch(function(e){clearInterval(exportPollTimer);exportPollTimer=null;setSearchBusy(false);showExportPanelError("网络错误: "+e.message)})},800)}
-function cancelExport(){if(exportTaskId)document.getElementById("cancelOverlay").classList.add("show")}
-function confirmCancel(save){if(!exportTaskId)return;document.getElementById("cancelOverlay").classList.remove("show");var discard=save?"0":"1";document.getElementById("exportPanelState").textContent="取消中";document.getElementById("exportPanelActions").innerHTML="";document.getElementById("exportPanelMessage").textContent="取消请求已发送，正在等待当前请求结束...";fetch("/api/progress/cancel?task_id="+exportTaskId+"&discard="+discard,{method:"POST"})}
+async function pollProgress(job){
+  // 上一次响应处理完才安排下一次请求，旧任务不能改写当前面板。
+  while(activeExport===job){
+    await new Promise(function(resolve){setTimeout(resolve,800)});
+    if(activeExport!==job)return;
+    var response=await fetch("/api/progress?task_id="+encodeURIComponent(job.id));
+    var data=await response.json();
+    if(activeExport!==job)return;
+    var d=data.data;
+    if(!data.success||!d||!["running","done","error"].includes(d.status)){
+      showExportPanelError(formatApiError(data,"任务状态不可用"));
+      return;
+    }
+    if(job.cancelling&&d.status==="running")continue;
+    if(d.status==="done")downloadTaskId=job.id;
+    updateExportPanel(d);
+    if(d.status!=="running"){loadAccountInfo();return}
+  }
+}
+function showCancelAction(){
+  document.getElementById("exportPanelActions").innerHTML='<button class="btn btn-secondary" onclick="cancelExport()">取消</button>';
+}
+function cancelExport(){
+  if(activeExport?.id&&!activeExport.cancelling)document.getElementById("cancelOverlay").classList.add("show");
+}
+async function confirmCancel(save){
+  var job=activeExport;
+  hideCancelConfirm();
+  if(!job?.id||job.cancelling)return;
+  job.cancelling=true;
+  document.getElementById("exportPanelState").textContent="取消中";
+  document.getElementById("exportPanelActions").innerHTML="";
+  document.getElementById("exportPanelMessage").textContent="取消请求已发送，正在等待当前请求结束...";
+  try{
+    var response=await fetch("/api/progress/cancel?task_id="+encodeURIComponent(job.id)+"&discard="+(save?"0":"1"),{method:"POST"});
+    var data=await response.json();
+    if(!data.success)throw new Error(formatApiError(data,"取消失败"));
+  }catch(e){
+    if(activeExport!==job)return;
+    job.cancelling=false;
+    document.getElementById("exportPanelState").textContent="运行中";
+    document.getElementById("exportPanelMessage").textContent="取消请求失败: "+e.message;
+    showCancelAction();
+  }
+}
 function hideCancelConfirm(){document.getElementById("cancelOverlay").classList.remove("show")}
-function downloadExport(format){if(!exportTaskId)return;fetch("/api/export/download?task_id="+exportTaskId+"&format="+format).then(function(r){if(!r.ok)return r.json().then(function(j){throw new Error(j.error||("HTTP "+r.status))});var cd=r.headers.get("Content-Disposition")||"",m=cd.match(/filename="([^"]*)"/),name=m&&m[1]?m[1]:("fofa_export."+format);return r.blob().then(function(b){var u=URL.createObjectURL(b),a=document.createElement("a");a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u)},1000)})}).catch(function(e){showMessage("error","下载失败: "+e.message)})}
+function downloadExport(format){if(!downloadTaskId)return;fetch("/api/export/download?task_id="+encodeURIComponent(downloadTaskId)+"&format="+format).then(function(r){if(!r.ok)return r.json().then(function(j){throw new Error(j.error||("HTTP "+r.status))});var cd=r.headers.get("Content-Disposition")||"",m=cd.match(/filename="([^"]*)"/),name=m&&m[1]?m[1]:("fofa_export."+format);return r.blob().then(function(b){var u=URL.createObjectURL(b),a=document.createElement("a");a.href=u;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(u)},1000)})}).catch(function(e){showMessage("error","下载失败: "+e.message)})}
 function displayColName(col){return col==="status_code"?"status":col}
 var SOURCE_BADGES={"FOFA":["fofa","FOFA"],"Hunter":["hunter","Hunter"],"FOFA / Hunter":["both","双源"]};
 function sourceCellHtml(val){
@@ -2540,7 +2701,7 @@ function insertHistory(index){
     var entry=getHistory()[index];
     if(!entry)return;
     var mode=entry.mode||"instant";
-    if(mode==="instant"&&!exportPollTimer){
+    if(mode==="instant"&&!activeExport){
       var provider=entry.provider||"fofa",syntax=entry.syntax||(provider==="aggregate"?"fofa":provider);
       setInstantProvider(provider);
       setInstantSyntax(syntax===provider?"":syntax);
@@ -3573,7 +3734,6 @@ _validate_web_field_categories()
 # 协议，收敛为常量防止两端字符串拼写漂移。
 EVENT_NO_MATCH = "no_match"
 EVENT_INIT = "init"
-EVENT_SKIP_ZERO_TARGET = "skip_zero_target"
 EVENT_PROGRESS = "progress"
 EVENT_TARGET_REACHED = "target_reached"
 EVENT_RETRY = "retry"
@@ -3582,32 +3742,144 @@ EVENT_INTERRUPTED = "interrupted"
 EVENT_DONE = "done"
 
 
+class FofaAPIError(Exception):
+    """保留原异常接口，供 FOFA 和 Hunter 客户端共同使用。"""
+
+
+class FofaQueryBlocked(FofaAPIError):
+    """费用或权限限制，当前任务不得重试或继续下一个批量目标。"""
+
+
+class InvalidResponseError(FofaAPIError):
+    """平台响应无法解析为约定的结果。"""
+
+
+class QueryConversionError(ValueError):
+    """输入语法有误或目标平台缺少等价条件。"""
+
+
+class ErrorKind(StrEnum):
+    BLOCKED = "blocked"
+    PROVIDER = "provider"
+    INVALID_RESPONSE = "invalid_response"
+    CONVERSION = "conversion"
+    ACCOUNT = "account"
+    INVALID_INPUT = "invalid_input"
+    INTERNAL = "internal"
+
+
+@dataclass(frozen=True, slots=True)
+class QueryError:
+    """可传递的错误只保存类别与脱敏文案，不持有异常、客户端或配置。"""
+
+    kind: ErrorKind
+    message: str
+
+    @classmethod
+    def capture(cls, error: object, *secrets: str, kind: ErrorKind | None = None) -> QueryError:
+        if isinstance(error, cls):
+            kind, error = error.kind, error.message
+        elif isinstance(error, FofaQueryBlocked):
+            kind = ErrorKind.BLOCKED
+        elif isinstance(error, InvalidResponseError):
+            kind = ErrorKind.INVALID_RESPONSE
+        elif isinstance(error, QueryConversionError):
+            kind = ErrorKind.CONVERSION
+        elif kind is None:
+            if isinstance(error, FofaAPIError):
+                kind = ErrorKind.PROVIDER
+            elif isinstance(error, (ValueError, str)):
+                kind = ErrorKind.INVALID_INPUT
+            else:
+                kind = ErrorKind.INTERNAL
+        return cls(kind, _redact_sensitive(error, *secrets) or "查询失败")
+
+    @property
+    def stops_batch(self) -> bool:
+        return self.kind is ErrorKind.BLOCKED
+
+    def cli_message(self) -> str:
+        api_errors = (ErrorKind.PROVIDER, ErrorKind.BLOCKED, ErrorKind.INVALID_RESPONSE)
+        label = "API 错误" if self.kind in api_errors else "错误"
+        return f"{label}: {self.message}"
+
+
+_Row = TypeVar("_Row", FofaResult, dict)
+
+
 @dataclass
-class SearchStats:
-    """查询统计信息"""
+class SearchStats(Generic[_Row]):
+    """一次成功或部分成功的查询。零行仍是有效结果，失败由 QueryError 表达。"""
 
     total: int = 0
     unique_ips: int = 0
-    results: list = field(default_factory=list)
+    results: list[_Row] = field(default_factory=list)
     total_quota_used: int = 0
     partial: bool = False
     partial_error: str = ""
     consume_quota: Optional[int] = None
     consume_quota_text: str = ""
     rest_quota_text: str = ""
+    partial_kind: ErrorKind | None = None
+
+    def mark_partial(self, issue: QueryError) -> None:
+        self.partial = True
+        self.partial_error = issue.message
+        self.partial_kind = issue.kind
+
+    def issue(self, provider: str, *secrets: str) -> QueryError | None:
+        if not self.partial_error:
+            return None
+        # 兼容旧调用方只传 partial_error 的约定。部分完成也允许没有错误文案。
+        kind = self.partial_kind or (ErrorKind.BLOCKED if provider == "fofa" else ErrorKind.PROVIDER)
+        return QueryError.capture(self.partial_error, *secrets, kind=kind)
+
+    def quota_payload(self) -> dict:
+        fields = {}
+        if self.consume_quota is not None:
+            fields["consume_quota"] = self.consume_quota
+        if self.consume_quota_text:
+            fields["consume_quota_text"] = self.consume_quota_text
+        if self.rest_quota_text:
+            fields["rest_quota_text"] = self.rest_quota_text
+        return fields
 
 
-class FofaAPIError(Exception):
-    """FOFA API 错误"""
+_BatchOutcome = SearchStats[FofaResult] | QueryError
 
-    pass
+
+@dataclass
+class BatchResult:
+    """CLI 与 Web 共用的 FOFA 批量统计。成功零行仍计作完成一个目标。"""
+
+    results: list[FofaResult] = field(default_factory=list)
+    completed_count: int = 0
+    failed_count: int = 0
+    total_quota_used: int = 0
+    partial: bool = False
+    blocked: QueryError | None = None
+
+    def record(self, outcome: _BatchOutcome, *secrets: str) -> None:
+        if isinstance(outcome, QueryError):
+            self.failed_count += 1
+            issue = outcome
+        else:
+            self.completed_count += 1
+            self.results.extend(outcome.results)
+            self.total_quota_used += outcome.total_quota_used
+            self.partial = self.partial or outcome.partial
+            issue = outcome.issue("fofa", *secrets)
+        if issue and issue.stops_batch:
+            self.blocked = issue
+        if self.completed_count and self.failed_count:
+            self.partial = True
+
+    @property
+    def all_failed(self) -> bool:
+        return self.failed_count > 0 and self.completed_count == 0
 
 
 # ============ 即时预览语法转换 ============
-
-class QueryConversionError(ValueError):
-    """输入语法有误或目标平台缺少等价条件。"""
-
 
 @dataclass(frozen=True)
 class _QueryField:
@@ -4891,26 +5163,30 @@ def resolve_icon_cached(
 _HTTP_ERROR_BODY_LIMIT = 64 * 1024
 
 
+def _http_error_payload(error: urllib.error.HTTPError) -> dict:
+    """只读取完整且未超限的 JSON 错误，避免泄露截断的密钥。"""
+    try:
+        raw = error.read(_HTTP_ERROR_BODY_LIMIT + 1)
+        if raw and len(raw) <= _HTTP_ERROR_BODY_LIMIT:
+            parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                return parsed
+    except Exception:
+        pass
+    finally:
+        try:
+            error.close()
+        except Exception:
+            pass
+    return {}
+
+
 def _http_error_detail(error: urllib.error.HTTPError, key: str) -> tuple[str, bool]:
     """提取 HTTPError 中的服务端提示并判断状态码是否值得重试。"""
     status = getattr(error, "code", None)
     retryable = status in (429, 500, 502, 503, 504)
-    detail = ""
-    if getattr(error, "fp", None) is not None:
-        try:
-            # 超限时只报告 HTTP 状态，避免把截断的密钥或半段 JSON 作为提示。
-            raw = error.read(_HTTP_ERROR_BODY_LIMIT + 1)
-            if raw and len(raw) <= _HTTP_ERROR_BODY_LIMIT:
-                parsed = json.loads(raw.decode("utf-8", errors="replace"))
-                if isinstance(parsed, dict):
-                    detail = str(parsed.get("message") or parsed.get("msg") or parsed.get("errmsg") or "").strip()
-        except Exception:
-            pass
-        finally:
-            try:
-                error.close()
-            except Exception:
-                pass
+    parsed = _http_error_payload(error)
+    detail = str(parsed.get("message") or parsed.get("msg") or parsed.get("errmsg") or "").strip()
     if detail:
         return _redact_sensitive(detail, key), retryable or _is_retryable_api_error(detail)
     return _redact_sensitive(error, key), retryable
@@ -5044,6 +5320,19 @@ class HunterClient:
                     usage["hunter_is_charge"] = charge if isinstance(charge, bool) else None
         return usage
 
+    @staticmethod
+    def _parse_search_page(data: dict) -> tuple[int, list[dict]]:
+        try:
+            total = max(0, int(data["total"]))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise InvalidResponseError("Hunter 查询失败: 响应中的 total 无效") from None
+        rows = data.get("arr")
+        if rows is None:
+            rows = []
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise InvalidResponseError("Hunter 查询失败: 响应中的 arr 需要是对象列表")
+        return total, rows
+
     def search(
         self,
         query: str,
@@ -5052,7 +5341,7 @@ class HunterClient:
         fields: list[str],
         max_retries: int = 3,
         page_interval: float = HUNTER_PAGE_INTERVAL,
-    ) -> SearchStats:
+    ) -> SearchStats[dict]:
         """按所选数量分页拉取 Hunter 结果，保留原生结果字典。"""
         fields = list(dict.fromkeys(fields))
         unknown_fields = set(fields) - HUNTER_FIELD_NAMES
@@ -5068,7 +5357,7 @@ class HunterClient:
         consume_quota_text = ""
         rest_quota_text = ""
         partial = False
-        partial_error = ""
+        page_issue = None
         pages_fetched = 0
         page = 1
         page_size = min(target, HUNTER_PAGE_MAX_SIZE)
@@ -5090,29 +5379,11 @@ class HunterClient:
                     timeout=45,
                     max_retries=max_retries,
                 )
+                page_total, rows = self._parse_search_page(data)
             except FofaAPIError as e:
                 if page == 1:
                     raise
-                partial = True
-                partial_error = str(e)
-                break
-
-            try:
-                page_total = max(0, int(data["total"]))
-            except (KeyError, TypeError, ValueError, OverflowError):
-                if page == 1:
-                    raise FofaAPIError("Hunter 查询失败: 响应中的 total 无效") from None
-                partial = True
-                partial_error = "Hunter 查询失败: 响应中的 total 无效"
-                break
-            rows = data.get("arr")
-            if rows is None:
-                rows = []
-            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-                if page == 1:
-                    raise FofaAPIError("Hunter 查询失败: 响应中的 arr 需要是对象列表")
-                partial = True
-                partial_error = "Hunter 查询失败: 响应中的 arr 需要是对象列表"
+                page_issue = QueryError.capture(e, self.key)
                 break
 
             if page == 1 or page_total > total:
@@ -5147,17 +5418,115 @@ class HunterClient:
                 break
             page += 1
 
-        return SearchStats(
+        stats = SearchStats(
             total=total,
             unique_ips=len(unique_ips),
             results=results,
             total_quota_used=total_consume if total_consume is not None else 0,
             partial=partial,
-            partial_error=partial_error,
             consume_quota=total_consume,
             consume_quota_text=consume_quota_text,
             rest_quota_text=rest_quota_text,
         )
+        if page_issue:
+            stats.mark_partial(page_issue)
+        return stats
+
+
+def _nonnegative_count(value: object) -> int | None:
+    if isinstance(value, str) and value.strip().isdecimal():
+        try:
+            value = int(value)
+        except ValueError:
+            return None
+    return value if type(value) is int and value >= 0 else None
+
+
+@dataclass
+class _FofaBudget:
+    """同一凭据在本进程内共享的保护限额，与展示和成功计次分开。"""
+
+    requests_left: int | None = None
+    rows_left: int | None = None
+    blocked: str = ""
+    pending: int = 0
+    pending_rows: int = 0
+    attempts: int = 0
+    rows_used: int = 0
+
+    def checkpoint(self) -> tuple[int, int]:
+        with _account_info_lock:
+            return self.attempts, self.rows_used
+
+    def refresh(self, info: dict, checkpoint: tuple[int, int]) -> None:
+        # 即使是首次读取余额，也要扣除余额请求发出后已结算的用量。
+        relay = info.get("relay")
+        requests = _nonnegative_count(info.get("today_remaining" if relay else "remain_api_query"))
+        rows = _nonnegative_count(info.get("remain_api_query" if relay else "remain_api_data"))
+        attempts_at_start, rows_at_start = checkpoint
+        with _account_info_lock:
+            fresh = self.attempts == attempts_at_start and not self.pending
+            if requests is not None:
+                left = max(0, requests - (self.attempts - attempts_at_start))
+                self.requests_left = left if fresh or self.requests_left is None else min(left, self.requests_left)
+            if rows is not None:
+                left = max(0, rows - (self.rows_used - rows_at_start))
+                self.rows_left = left if fresh or self.rows_left is None else min(left, self.rows_left)
+
+    def check_available(self, size: int, *, reserve: bool = False) -> None:
+        with _account_info_lock:
+            if self.blocked:
+                raise FofaQueryBlocked(self.blocked)
+            if self.requests_left is not None and self.requests_left <= self.pending:
+                raise FofaQueryBlocked("FOFA 可用查询次数已用尽，已停止查询以避免消耗 F 点")
+            if self.rows_left is not None and self.rows_left < size + self.pending_rows:
+                raise FofaQueryBlocked("FOFA 剩余数据量不足以覆盖本次请求，已停止查询以避免消耗 F 点")
+            if reserve:
+                self.pending += 1
+                self.pending_rows += size
+
+    def finish(self, size: int, returned: int | None) -> None:
+        with _account_info_lock:
+            self.pending -= 1
+            self.pending_rows -= size
+            # 请求失败时无法证明未计费，保留预留量直至新的账号快照。
+            used = size if returned is None else returned
+            self.attempts += 1
+            self.rows_used += used
+            if self.requests_left is not None:
+                self.requests_left = max(0, self.requests_left - 1)
+            if self.rows_left is not None:
+                self.rows_left = max(0, self.rows_left - used)
+
+    def check_response(self, data: dict, http_status: int | None = None) -> str:
+        """正数费用信号锁住该凭据。成功响应可保留本页，拒绝响应禁止重试。"""
+        for name in ("consumed_fpoint", "required_fpoints", "consumed_fpoints", "required_fpoint"):
+            try:
+                positive = float(data.get(name, 0)) > 0
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if positive:
+                with _account_info_lock:
+                    self.blocked = "FOFA 报告本次涉及 F 点，已停止该账号后续查询，请核对账单"
+                if http_status or data.get("error") or not isinstance(data.get("results"), list):
+                    raise FofaQueryBlocked(self.blocked) from None
+                return self.blocked
+        if not http_status and not data.get("error") and "results" in data:
+            return ""
+        message = str(data.get("errmsg") or data.get("message") or data.get("msg") or "")
+        if http_status == 402 or re.search(
+            r"F\s*点|F[-_ ]?points?|(?:额度|配额|余额|次数|数据量).{0,12}(?:用尽|耗尽|不足|用完|超限|上限)|"
+            r"(?:超出|超过).{0,10}(?:额度|配额|次数|数据量)|quota (?:exceeded|exhausted)|insufficient (?:credits|balance)",
+            message, re.I,
+        ):
+            with _account_info_lock:
+                self.requests_left = 0
+            raise FofaQueryBlocked("FOFA 返回额度或 F 点限制，已停止查询，请核对账号额度") from None
+        if http_status in (401, 403) or re.search(
+            r"无权限|权限不足|没有权限|无权访问|没有.{1,10}权限|permission denied", message, re.I,
+        ):
+            raise FofaQueryBlocked("FOFA 拒绝访问，已停止本次任务，请核对账号权限") from None
+        return ""
 
 
 class FofaClient:
@@ -5170,9 +5539,19 @@ class FofaClient:
         self.account_name = account_name
         self.account_id = account_id
 
+    def _budget(self) -> _FofaBudget:
+        scope = _preview_cache_scope(self.base_url, self.key)
+        with _account_info_lock:
+            return _account_info_states[scope].fofa_budget
+
     def get_usage(self) -> dict:
-        if self.info_api:
-            return self._get_usage_relay()
+        budget = self._budget()
+        checkpoint = budget.checkpoint()
+        info = self._get_usage_relay() if self.info_api else self._get_usage_standard()
+        budget.refresh(info, checkpoint)
+        return info
+
+    def _get_usage_standard(self) -> dict:
         api_url = f"{self.base_url}/api/v1/info/my?key={quote(self.key, safe='')}"
         data = _read_api_json(api_url, self.key, "获取用量失败")
         if data.get("error"):
@@ -5207,7 +5586,7 @@ class FofaClient:
         max_retries: int = 3,
         retry_callback: Optional[Callable[[int, int, Exception], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
-    ) -> SearchStats:
+    ) -> SearchStats[FofaResult]:
         if fields is None:
             fields = DEFAULT_FIELDS
         else:
@@ -5225,47 +5604,65 @@ class FofaClient:
         if full:
             url += "&full=true"
 
-        data = None
+        budget = self._budget()
         for attempt in range(1, max_retries + 1):
+            budget.check_available(size, reserve=True)
+            returned = None
             try:
                 with urllib.request.urlopen(url, timeout=45) as resp:
                     data = json.loads(resp.read().decode())
             except Exception as e:
-                try:
-                    detail = _redact_sensitive(e, self.key)
-                finally:
-                    if isinstance(e, urllib.error.HTTPError):
-                        try:
-                            e.close()
-                        except Exception:
-                            pass
+                if isinstance(e, urllib.error.HTTPError):
+                    budget.check_response(_http_error_payload(e), e.code)
+                retry_error = FofaAPIError(_redact_sensitive(e, self.key))
                 if attempt >= max_retries:
-                    raise FofaAPIError(f"请求失败: {detail}") from None
-                if retry_callback:
-                    retry_callback(attempt, max_retries, FofaAPIError(detail))
-                _sleep_interruptible(_retry_sleep_seconds(e, attempt), cancel_check)
-                continue
-
-            if data.get("error"):
+                    raise FofaAPIError(f"请求失败: {retry_error}") from None
+            else:
+                if not isinstance(data, dict):
+                    raise InvalidResponseError("FOFA 查询响应格式异常，预期为 JSON 对象")
+                reason = budget.check_response(data)
+                if not data.get("error"):
+                    try:
+                        stats = self._parse_search_results(data, fields)
+                    except FofaAPIError:
+                        if reason:
+                            raise FofaQueryBlocked(reason) from None
+                        raise
+                    returned = len(stats.results)
+                    # 完整解析后才记一次成功。合法零结果仍消耗一次查询。
+                    _note_quota_used(returned, self)
+                    if reason:
+                        stats.mark_partial(QueryError(ErrorKind.BLOCKED, reason))
+                    return stats
                 errmsg = data.get("errmsg", "未知错误")
-                api_error = FofaAPIError(f"API 错误: {_redact_sensitive(errmsg, self.key)}")
-                if attempt < max_retries and _is_retryable_api_error(errmsg):
-                    if retry_callback:
-                        retry_callback(attempt, max_retries, api_error)
-                    _sleep_interruptible(
-                        _retry_sleep_seconds(api_error, attempt), cancel_check
-                    )
-                    continue
-                raise api_error
+                retry_error = FofaAPIError(f"API 错误: {_redact_sensitive(errmsg, self.key)}")
+                if attempt >= max_retries or not _is_retryable_api_error(errmsg):
+                    raise retry_error
+            finally:
+                budget.finish(size, returned)
+            budget.check_available(size)
+            if retry_callback:
+                retry_callback(attempt, max_retries, retry_error)
+            _sleep_interruptible(_retry_sleep_seconds(retry_error, attempt), cancel_check)
+        raise FofaAPIError("请求失败，未执行查询")
 
-            break
-
+    @staticmethod
+    def _parse_search_results(data: dict, fields: str) -> SearchStats[FofaResult]:
+        """缺少响应字段时不能推断为零结果，否则预览会缓存这次失败。"""
+        total = _nonnegative_count(data.get("size"))
+        if total is None:
+            raise InvalidResponseError("FOFA 查询响应缺少有效的 size，预期为非负整数")
+        rows = data.get("results")
+        if not isinstance(rows, list):
+            raise InvalidResponseError("FOFA 查询响应缺少有效的 results，预期为数组")
         results = []
         fields_list = _field_names(fields) or list(DEFAULT_FIELD_LIST)
         unique_ips = set()
-        for item in data.get("results", []):
+        for item in rows:
             if isinstance(item, str):
                 item = [item]
+            elif not isinstance(item, list):
+                raise InvalidResponseError("FOFA 查询响应的结果行格式异常")
             result = FofaResult()
             result._extra = {}
             for i, field in enumerate(fields_list):
@@ -5280,9 +5677,6 @@ class FofaClient:
             if result.ip:
                 unique_ips.add(result.ip)
 
-        # 累计返回条数与成功查询次数，供 /api/info 估算中转站额度
-        _note_quota_used(len(results), self)
-        total = data.get("size", 0)
         return SearchStats(
             total=total,
             unique_ips=len(unique_ips),
@@ -5295,12 +5689,12 @@ class FofaClient:
         query: str,
         max_size: int = 0,
         fields: Optional[str] = None,
-        fill_percent: float = 0.8,
+        *,
         api_rate_limit: float = 5.0,
         full: bool = False,
         progress_callback: Optional[callable] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
-    ) -> SearchStats:
+    ) -> SearchStats[FofaResult]:
         if fields is None:
             fields = DEFAULT_FIELDS
         else:
@@ -5356,6 +5750,8 @@ class FofaClient:
         )
         total_quota_used += 1
         total_estimated = count_stats.total
+        if count_stats.issue("fofa", self.key):
+            return replace(count_stats, total_quota_used=total_quota_used)
 
         _sleep_interruptible(current_rate_limit, cancel_check)
 
@@ -5368,31 +5764,14 @@ class FofaClient:
                 total_quota_used=total_quota_used,
             )
 
-        raw_target_count = int(total_estimated * fill_percent)
-        target_count = raw_target_count
-        if max_size > 0 and target_count > max_size:
-            target_count = max_size
-        # 覆盖率取整会把小总量变成 0（1 * 0.8 → 0）。有匹配时至少抓 1 条，
-        # 否则深度导出直接返回空结果，Web 与 -l max 都会写出空文件。
-        if total_estimated > 0 and target_count < 1:
-            target_count = 1
+        stop_issue = None
+        target_count = min(total_estimated, max_size) if max_size > 0 else total_estimated
         trigger_cb(
             EVENT_INIT,
             total_estimated=total_estimated,
             target_count=target_count,
-            raw_target_count=raw_target_count,
             max_size=max_size,
-            fill_percent=fill_percent,
         )
-
-        if target_count <= 0:
-            trigger_cb(EVENT_SKIP_ZERO_TARGET)
-            return SearchStats(
-                total=total_estimated,
-                unique_ips=0,
-                results=[],
-                total_quota_used=total_quota_used,
-            )
 
         before_time = None
         batch_num = 0
@@ -5405,8 +5784,8 @@ class FofaClient:
                 remaining = target_count - len(all_results)
                 if remaining <= 0:
                     break
-                min_tail_size = 1000 if target_count > 10000 else 0
-                request_size = min(10000, max(remaining, min_tail_size))
+                min_tail_size = 1000 if target_count > FOFA_PAGE_MAX_SIZE else 0
+                request_size = min(FOFA_PAGE_MAX_SIZE, max(remaining, min_tail_size))
 
                 if before_time:
                     range_query = f'({query}) && before="{before_time:%Y-%m-%d %H:%M:%S}"'
@@ -5426,9 +5805,12 @@ class FofaClient:
                 except FofaAPIError as e:
                     if all_results:
                         interrupted = True
+                        issue = QueryError.capture(e, self.key)
+                        if issue.stops_batch:
+                            stop_issue = issue
                         trigger_cb(
                             EVENT_ERROR_PARTIAL,
-                            error=str(e),
+                            error=issue.message,
                             fetched=len(all_results),
                             target_count=target_count,
                             total_estimated=total_estimated,
@@ -5436,6 +5818,9 @@ class FofaClient:
                         break
                     raise
                 total_quota_used += len(slice_stats.results)
+                stop_issue = slice_stats.issue("fofa", self.key)
+                if stop_issue:
+                    interrupted = True
                 if current_rate_limit > api_rate_limit:
                     current_rate_limit = max(api_rate_limit, current_rate_limit * 0.9)
 
@@ -5476,13 +5861,14 @@ class FofaClient:
                     rate_limit=current_rate_limit,
                 )
 
+                if stop_issue:
+                    break
                 if len(all_results) >= target_count:
                     trigger_cb(
                         EVENT_TARGET_REACHED,
                         fetched=len(all_results),
                         total_estimated=total_estimated,
                         target_count=target_count,
-                        fill_percent=fill_percent,
                     )
                     break
 
@@ -5530,13 +5916,16 @@ class FofaClient:
             total_quota_used=total_quota_used,
         )
 
-        return SearchStats(
+        stats = SearchStats(
             total=total_estimated,
             unique_ips=len(unique_ips),
             results=all_results,
             total_quota_used=total_quota_used,
             partial=interrupted,
         )
+        if stop_issue:
+            stats.mark_partial(stop_issue)
+        return stats
 
 
 # ============ 导出相关 ============
@@ -5574,25 +5963,107 @@ def build_url(r: FofaResult) -> str:
     return f"{protocol}://{r.host}"
 
 
+@dataclass(frozen=True, slots=True)
+class PreviewResult:
+    """单个来源的预览。成功时保留统计和字典行，失败时仍能报告账号与执行语句。"""
+
+    account_id: str
+    cache_scope: str
+    query: str = ""
+    columns: list[str] = field(default_factory=list)
+    stats: SearchStats[dict] | None = None
+    error: QueryError | None = None
+
+    def __post_init__(self) -> None:
+        if (self.stats is None) == (self.error is None):
+            raise ValueError("预览必须有查询统计或失败原因，二者只能有一个")
+
+    def _metadata(self) -> dict:
+        data = {
+            "account_id": self.account_id,
+            "cache_scope": self.cache_scope,
+            "total": self.stats.total if self.stats is not None else None,
+        }
+        if self.stats is not None:
+            data.update(self.stats.quota_payload())
+        return data
+
+    def single_payload(self, provider: str, account_name: str) -> dict:
+        stats = self.stats
+        if stats is None:
+            raise ValueError("失败的预览没有单源数据")
+        unique_ips = stats.unique_ips
+        if (stats.results and not unique_ips and "ip" not in self.columns
+                and not any("ip" in row for row in stats.results)):
+            unique_ips = None
+        data = {
+            **self._metadata(), "provider": provider, "account_name": account_name,
+            "columns": self.columns, "results": stats.results, "unique_ips": unique_ips,
+        }
+        if stats.partial:
+            data["partial"] = True
+            if stats.partial_error:
+                data["partial_error"] = stats.partial_error
+        return data
+
+    def source_payload(self) -> dict:
+        stats = self.stats
+        data = {**self._metadata(), "query": self.query, "returned": 0, "error": ""}
+        if self.error:
+            data["error"] = self.error.message
+        elif stats is not None:
+            data["returned"] = len(stats.results)
+            if stats.partial:
+                data["error"] = stats.partial_error
+        return data
+
+
 def _preview_search(
     client: FofaClient | HunterClient, query: str, fields: str, size: int, *, full: bool = False,
-) -> tuple[SearchStats, list[str], list[dict]]:
-    if isinstance(client, HunterClient):
-        columns = _field_names(fields) or HUNTER_DEFAULT_FIELD_LIST
-        stats = client.search(query, size=size, fields=columns)
-        return stats, columns, stats.results
+    web_secret: str = "", aggregate: bool = False,
+) -> PreviewResult:
+    provider = "hunter" if isinstance(client, HunterClient) else "fofa"
+    scope = _preview_cache_scope(client.base_url, client.key, provider)
+    reported_query = _redact_sensitive(query, client.key, web_secret, redact_key_param=False) if aggregate else ""
+    try:
+        if isinstance(client, HunterClient):
+            columns = _field_names(fields) or HUNTER_DEFAULT_FIELD_LIST
+            stats = client.search(query, size=size, fields=columns)
+            rows = stats.results
+        else:
+            fields = fields or DEFAULT_FIELDS
+            columns = _field_names(fields)
+            stats = client.search(query, size=size, fields=fields, full=full)
+            rows = []
+            has_url = "url" in columns
+            for result in stats.results:
+                row = result.to_dict()
+                if has_url:
+                    row["url"] = build_url(result)
+                rows.append(row)
+        issue = stats.issue(provider, client.key, web_secret)
+        # 浅拷贝避免保留两份 FOFA 结果，也不改写客户端对象或 Hunter 原生数组。
+        page = replace(stats, results=rows)
+        if issue:
+            page.mark_partial(issue)
+        return PreviewResult(client.account_id, scope, reported_query, columns, stats=page)
+    except Exception as exc:
+        error = QueryError.capture(exc, client.key, web_secret)
+        return PreviewResult(client.account_id, scope, reported_query, error=error)
 
-    fields = fields or DEFAULT_FIELDS
-    stats = client.search(query, size=size, fields=fields, full=full)
-    columns = _field_names(fields)
-    has_url = "url" in columns
-    results = []
-    for result in stats.results:
-        row = result.to_dict()
-        if has_url:
-            row["url"] = build_url(result)
-        results.append(row)
-    return stats, columns, results
+
+def _aggregate_preview_payload(sources: dict[str, PreviewResult], columns: list[str]) -> dict:
+    # 空列表也代表来源成功，两个来源均失败时仍保留各自的报告。
+    completed = {name: result.stats for name, result in sources.items() if result.stats is not None}
+    results = _merge_aggregate_records({name: stats.results for name, stats in completed.items()}, columns)
+    return {
+        "provider": "aggregate",
+        "columns": columns,
+        "results": results,
+        "unique_ips": len({row["ip"] for row in results if row["ip"]}),
+        "partial": any(stats.partial for stats in completed.values()) or 0 < len(completed) < len(sources),
+        "sources": {name: source.source_payload() for name, source in sources.items()},
+    }
 
 
 def _aggregate_provider_fields(provider: str, columns: list[str]) -> str:
@@ -5947,6 +6418,11 @@ class Exporter:
 
         self.requested_has_url = "url" in self.requested_fields
 
+    def write(self, fmt: str, path: Path) -> int:
+        """两种入口使用相同的格式映射，各自管理文件路径和清理策略。"""
+        writers = {"csv": self.export_csv, "txt": self.export_txt, "json": self.export_json}
+        return writers[fmt](path)
+
     def _iter_dict_data(self):
         """逐行产出 dict（含动态 url 拼接），供 CSV/JSON 流式写出。
 
@@ -6068,6 +6544,78 @@ def parse_limit_value(limit: str) -> tuple[bool, int]:
     return False, limit_value
 
 
+# ============ CLI 与 Web 共用的 FOFA 导出流程 ============
+
+_ProgressCallback = Callable[[dict], None]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ExportPlan:
+    """每个目标的请求参数。输出列仍由 Exporter 单独处理。"""
+
+    fields: str
+    max_size: int
+    full: bool = False
+    force_deep: bool = False
+
+    @property
+    def deep(self) -> bool:
+        # Web 显式深度导出保留按主机去重、探测计次和进度事件。
+        return self.force_deep or not 0 < self.max_size <= FOFA_PAGE_MAX_SIZE
+
+    def execute(
+        self, client: FofaClient, query: str, *,
+        progress_callback: _ProgressCallback | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> SearchStats[FofaResult]:
+        if self.deep:
+            return client.search_all_efficient(
+                query, max_size=self.max_size, fields=self.fields,
+                full=self.full,
+                progress_callback=progress_callback, cancel_check=cancel_check,
+            )
+        return client.search(
+            query, size=self.max_size, fields=self.fields, full=self.full,
+            cancel_check=cancel_check,
+        )
+
+
+def _execute_batch(
+    client: FofaClient, queries: list[str], plan: _ExportPlan, batch: BatchResult, *,
+    start_target: Callable[[int, str], _ProgressCallback | None],
+    finish_target: Callable[[int, _BatchOutcome], None],
+    recoverable: type[Exception] = FofaAPIError,
+    cancel_check: Callable[[], bool] | None = None,
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    """目标序号从 1 开始。调用方持有累计结果，取消时也能决定是否保存。"""
+    for index, query in enumerate(queries, 1):
+        if not query:
+            continue
+        progress = start_target(index, query)
+        try:
+            outcome = plan.execute(
+                client, query, progress_callback=progress, cancel_check=cancel_check,
+            )
+        except recoverable as exc:
+            outcome = QueryError.capture(exc, client.key, *extra_secrets)
+
+        batch.record(outcome, client.key, *extra_secrets)
+        finish_target(index, outcome)
+        if batch.blocked:
+            break
+        if index < len(queries):
+            _sleep_interruptible(2, cancel_check)
+
+
+def _cli_export_plan(args) -> _ExportPlan:
+    _, max_size = parse_limit_value(args.limit)
+    return _ExportPlan(
+        fields=_merge_dedup_fields(args.fields, args.dedup),
+        max_size=max_size, full=args.full,
+    )
+
+
 def create_console_progress_callback(bar_width=25):
     """创建用于控制台输出的进度回调函数"""
     progress_active = False
@@ -6090,22 +6638,8 @@ def create_console_progress_callback(bar_width=25):
             finish_progress_line()
             total_estimated = state.get("total_estimated", 0)
             target_count = state.get("target_count", 0)
-            raw_target_count = state.get("raw_target_count", target_count)
-            max_size = state.get("max_size", 0)
-            fill_percent = state.get("fill_percent", 0)
-            target_note = (
-                "数量限制"
-                if max_size > 0 and target_count < raw_target_count
-                else f"{int(fill_percent * 100)}%"
-            )
-            print(
-                f"\n[*] 匹配总量: {total_estimated:,} | 目标: {target_count:,} ({target_note})"
-            )
+            print(f"\n[*] 匹配总量: {total_estimated:,} | 目标: {target_count:,}")
             print()
-
-        elif event == EVENT_SKIP_ZERO_TARGET:
-            finish_progress_line()
-            print("[*] 目标为 0，跳过批量抓取")
 
         elif event == EVENT_PROGRESS:
             fetched = state.get("fetched", 0)
@@ -6141,7 +6675,6 @@ def create_console_progress_callback(bar_width=25):
             fetched = state.get("fetched", 0)
             total_estimated = state.get("total_estimated", 0)
             target_count = state.get("target_count", total_estimated)
-            fill_percent = state.get("fill_percent", 0)
             display_fetched = min(fetched, target_count)
             extra_note = f"，实际抓取 {fetched:,}" if fetched > target_count else ""
             print(
@@ -6182,21 +6715,14 @@ def create_console_progress_callback(bar_width=25):
             total_quota_used = state.get("total_quota_used", 0)
 
             if not interrupted:
-                percent = (
-                    int(fetched / total_estimated * 100) if total_estimated > 0 else 0
-                )
                 print(
                     f"[*] {GREEN}查询完成{RESET} (API消耗: {RED}{total_quota_used}{RESET} 配额)"
                 )
-                print(
-                    f"[*] 获取数据: {GREEN}{fetched:,}{RESET} 条 (覆盖率 ~{percent}%)"
-                )
-                if target_count != total_estimated:
-                    print(f"[*] 有效目标: {CYAN}{target_count:,}{RESET} 条")
-                print(f"[*] 独立 IP: {CYAN}{unique_ips:,}{RESET}")
-            else:
-                print(f"[*] 获取数据: {GREEN}{fetched:,}{RESET} 条")
-                print(f"[*] 独立 IP: {CYAN}{unique_ips:,}{RESET}")
+            ratio = f" (实际获取比例 {fetched / total_estimated:.2%})" if total_estimated > 0 else ""
+            print(f"[*] 获取数据: {GREEN}{fetched:,}{RESET} 条{ratio}")
+            if not interrupted and target_count != total_estimated:
+                print(f"[*] 有效目标: {CYAN}{target_count:,}{RESET} 条")
+            print(f"[*] 独立 IP: {CYAN}{unique_ips:,}{RESET}")
 
     return progress_callback
 
@@ -6209,7 +6735,7 @@ def build_parser():
         epilog="""
 示例:
   %(prog)s "domain=baidu.com" -o results.csv      # 指定 CSV 输出文件
-  %(prog)s "domain=baidu.com" -l max -o all.csv   # 导出全部匹配数据
+  %(prog)s "domain=baidu.com" -l max -o all.csv   # 不限制导出条数
   %(prog)s "ip=1.1.1.1/24" -json -o ips.json      # 输出 JSON 格式
   %(prog)s "domain=baidu.com" -f "ip,port"        # 指定查询字段
   %(prog)s --icon https://example.com              # 查询使用相同图标的网站（同框架/同产品）
@@ -6231,7 +6757,7 @@ def build_parser():
     parser.add_argument(
         "-l",
         "--limit",
-        help="最大返回数量，支持 >10000 或 'max'（导出全部）",
+        help="数量上限，默认 100，接受正整数或 'max'（不限制）。批量时对每个目标单独生效",
         default="100",
     )
     parser.add_argument(
@@ -6240,12 +6766,6 @@ def build_parser():
         dest="batch_file",
         metavar="FILE",
         help="批量查询文件，每行一个查询语句（配合占位符使用）",
-    )
-    parser.add_argument(
-        "--fill",
-        type=float,
-        default=0.8,
-        help="多次查询完成百分比（(0, 1]），仅 -l>10000 或 max 时生效",
     )
     parser.add_argument(
         "-p",
@@ -6305,14 +6825,20 @@ def build_parser():
     return parser
 
 
+def _read_account_status(client: FofaClient | HunterClient) -> dict | QueryError:
+    """只把经过脱敏的展示字段或账号错误交给 CLI 和 Web 缓存。"""
+    try:
+        return _account_display_info(client.get_usage(), client.key)
+    except FofaAPIError as exc:
+        return QueryError(ErrorKind.ACCOUNT, _account_display_text(exc, client.key))
+
+
 def print_account_status(client: FofaClient | HunterClient) -> bool:
     """打印账号状态，返回是否成功取得账号信息。"""
-    try:
-        user_info = _account_display_info(client.get_usage(), client.key)
-        if not user_info:
-            raise FofaAPIError("账户接口没有返回可用的账号信息")
-    except FofaAPIError as e:
-        print(f"[!] 用量检查失败: {_account_display_text(e, client.key)}", file=sys.stderr)
+    user_info = _read_account_status(client)
+    if isinstance(user_info, QueryError) or not user_info:
+        message = user_info.message if isinstance(user_info, QueryError) else "账户接口没有返回可用的账号信息"
+        print(f"[!] 用量检查失败: {message}", file=sys.stderr)
         return False
 
     if isinstance(client, HunterClient):
@@ -6355,6 +6881,12 @@ def print_account_status(client: FofaClient | HunterClient) -> bool:
     return True
 
 
+def _prepare_cli_output(args, prefix: str) -> None:
+    if not any((args.csv, args.txt, args.json)):
+        args.csv = True
+    args.output = determine_output_filename(args, prefix)
+
+
 def determine_output_filename(args, prefix="fofa_results"):
     """根据参数确定默认输出文件名"""
     if args.output:
@@ -6382,10 +6914,7 @@ def handle_batch_mode(client: FofaClient, args):
             queries = targets
             print(f"[*] 批量模式: 已加载 {len(queries)} 个查询")
 
-        if not any([args.csv, args.txt, args.json]):
-            args.csv = True
-
-        args.output = determine_output_filename(args, prefix="fofa_batch")
+        _prepare_cli_output(args, "fofa_batch")
 
         all_results = run_batch_search(client, queries, args)
         print(f"\n[*] 批量查询完成: 共获取 {len(all_results)} 条结果")
@@ -6402,11 +6931,8 @@ def handle_batch_mode(client: FofaClient, args):
     except ValueError as e:
         print(f"[!] {e}", file=sys.stderr)
         sys.exit(1)
-    except FofaAPIError as e:
-        print(f"[-] API 错误: {_redact_sensitive(e, client.key)}", file=sys.stderr)
-        sys.exit(1)
     except Exception as e:
-        print(f"[-] 错误: {_redact_sensitive(e, client.key)}", file=sys.stderr)
+        print(f"[-] {QueryError.capture(e, client.key).cli_message()}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -6440,41 +6966,25 @@ def handle_icon_mode(
 
 def handle_single_mode(client: FofaClient, args):
     """处理单次查询模式"""
-    if not any([args.csv, args.txt, args.json]):
-        args.csv = True
-
-    args.output = determine_output_filename(args, prefix="fofa_results")
+    _prepare_cli_output(args, "fofa_results")
 
     try:
-        is_max, limit_value = parse_limit_value(args.limit)
-
+        plan = _cli_export_plan(args)
         if args.verbose:
             print(f"[*] 查询: {args.query}")
-            print(f"[*] 数量限制: {'无限制(max)' if is_max else limit_value}")
+            print(f"[*] 数量限制: {plan.max_size or '无限制(max)'}")
 
-        query_fields = _merge_dedup_fields(args.fields, args.dedup)
+        if plan.deep and plan.full:
+            print("[*] 搜索全部数据（不止一年）")
 
-        if limit_value > 10000 or is_max:
-            max_size = 0 if is_max else limit_value
-            if args.full:
-                print(f"[*] 搜索全部数据（不止一年）")
-            if args.verbose:
-                print(f"[*] 目标: {int(args.fill * 100)}%")
-            stats = client.search_all_efficient(
-                args.query,
-                max_size=max_size,
-                fields=query_fields,
-                fill_percent=args.fill,
-                full=args.full,
-                progress_callback=create_console_progress_callback(),
-            )
-        else:
-            stats = client.search(
-                args.query, size=limit_value, fields=query_fields, full=args.full
-            )
-
+        stats = plan.execute(
+            client, args.query,
+            progress_callback=create_console_progress_callback() if plan.deep else None,
+        )
         results = stats.results
-
+        issue = stats.issue("fofa", client.key)
+        if issue:
+            print(f"[!] {issue.message}", file=sys.stderr)
         print(f"[*] 找到 {YELLOW}{stats.total:,}{RESET} 条匹配结果")
 
         if not results:
@@ -6483,11 +6993,8 @@ def handle_single_mode(client: FofaClient, args):
 
         export_results(results, args)
 
-    except FofaAPIError as e:
-        print(f"[-] API 错误: {_redact_sensitive(e, client.key)}", file=sys.stderr)
-        sys.exit(1)
     except Exception as e:
-        print(f"[-] 错误: {_redact_sensitive(e, client.key)}", file=sys.stderr)
+        print(f"[-] {QueryError.capture(e, client.key).cli_message()}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -6639,6 +7146,30 @@ class ExportTask:
     discard: bool = False
     account_name: str = ""
 
+    def progress_snapshot(self) -> dict:
+        """调用方持有 _export_lock，在同一次读取中取得状态与公开字段。"""
+        return {
+            "status": self.status,
+            "kind": self.kind,
+            "account_name": self.account_name,
+            "progress": self.progress,
+            "message": self.message,
+            "fetched": self.fetched,
+            "total_estimated": self.total_estimated,
+            "target_count": self.target_count,
+            "unique_ips": self.unique_ips,
+            "total_quota_used": self.total_quota_used,
+            "current_target": self.current_target,
+            "total_targets": self.total_targets,
+            "current_fetched": self.current_fetched,
+            "current_total_estimated": self.current_total_estimated,
+            "current_target_count": self.current_target_count,
+            "failed_count": self.failed_count,
+            "partial": self.partial,
+            "elapsed_seconds": max(0, int((self.finished_at or time.time()) - self.created_at)),
+            "error": self.error,
+        }
+
 
 def _redact_sensitive(text: object, *secrets: str, redact_key_param: bool = True) -> str:
     safe_text = str(text)
@@ -6737,7 +7268,7 @@ def _create_web_progress_callback(task_id: str):
 
 
 def _create_web_batch_progress_callback(
-    task_id: str, batch_idx: int, total_queries: int, base_count: int,
+    task_id: str, index: int, total_queries: int, base_count: int,
     base_quota_used: int,
 ):
     def progress_callback(state: dict):
@@ -6749,7 +7280,7 @@ def _create_web_batch_progress_callback(
             if task.cancelled and (task.discard or event not in (EVENT_INTERRUPTED, EVENT_DONE)):
                 raise KeyboardInterrupt()
 
-            task.current_target = batch_idx + 1
+            task.current_target = index
             task.total_targets = total_queries
             if event == EVENT_INIT:
                 task.current_total_estimated = state.get("total_estimated", 0)
@@ -6766,7 +7297,7 @@ def _create_web_batch_progress_callback(
                 max_attempts = state.get("max_attempts", 0)
                 rate_limit = state.get("rate_limit", 0)
                 task.message = (
-                    f"目标 {batch_idx + 1}/{total_queries} 请求失败，正在重试 "
+                    f"目标 {index}/{total_queries} 请求失败，正在重试 "
                     f"{attempt}/{max_attempts - 1}；后续间隔 {rate_limit:.1f}s"
                 )
             elif event == EVENT_DONE:
@@ -6775,10 +7306,10 @@ def _create_web_batch_progress_callback(
 
             current_target = task.current_target_count or task.current_total_estimated
             current_ratio = min(task.current_fetched / max(current_target, 1), 1)
-            task.progress = min((batch_idx + current_ratio) / max(total_queries, 1), 0.99)
+            task.progress = min((index - 1 + current_ratio) / max(total_queries, 1), 0.99)
             task.fetched = base_count + task.current_fetched
             if event != EVENT_RETRY:
-                task.message = f"正在查询目标 {batch_idx + 1}/{total_queries}"
+                task.message = f"正在查询目标 {index}/{total_queries}"
 
     return progress_callback
 
@@ -6827,12 +7358,52 @@ def _write_web_exports(prefix: str, results: list, fields: str) -> dict:
             path = unique_path(output_dir / f"{prefix}_{timestamp}.{fmt}", reserve=True)
             # 独占创建后记录路径，失败时也能清理当前只写了一部分的文件。
             output_files[fmt] = str(path)
-            getattr(exporter, f"export_{fmt}")(path)
+            exporter.write(fmt, path)
             _restrict_export_file(path)
     except BaseException:
         _remove_web_export_files(output_files)
         raise
     return output_files
+
+
+def _complete_web_export(
+    task_id: str, fields: str, outcome: SearchStats[FofaResult] | BatchResult,
+    *secrets: str, interrupted: bool = False,
+) -> None:
+    """先检查最后一次请求期间的取消，写入期间的取消由 _finish_export_task 再裁决。"""
+    with _export_lock:
+        task = _export_tasks.get(task_id)
+        cancelled = interrupted or bool(task and task.cancelled)
+        discard = bool(task and task.discard)
+    if discard or (cancelled and not outcome.results):
+        _finish_export_task(task_id, "error", error="已取消")
+        return
+
+    if isinstance(outcome, BatchResult):
+        prefix = "fofa_batch"
+        issue = outcome.blocked
+        if issue and not outcome.results:
+            _finish_export_task(task_id, "error", error=issue.message)
+            return
+        if outcome.all_failed:
+            _finish_export_task(
+                task_id, "error", fetched=0, failed_count=outcome.failed_count,
+                error="全部目标查询失败",
+            )
+            return
+        details = {"failed_count": outcome.failed_count}
+    else:
+        prefix = "fofa_export"
+        issue = outcome.issue("fofa", *secrets)
+        details = {"total_estimated": outcome.total, "unique_ips": outcome.unique_ips}
+
+    # 成功但零条的任务仍生成文件。调用方统一处理正常完成和取消保存时的写入异常。
+    output_files = _write_web_exports(prefix, outcome.results, fields)
+    _finish_export_task(
+        task_id, "done", progress=1.0, partial=cancelled or outcome.partial,
+        message=issue.message if issue else "", fetched=len(outcome.results),
+        total_quota_used=outcome.total_quota_used, output_files=output_files, **details,
+    )
 
 
 # 成功的轮询与浏览器探测不进 CLI。页面本身在短时间内的重复打开也合并成一行。
@@ -7009,6 +7580,7 @@ def _account_display_info(info: dict, key: str) -> dict:
 
 @dataclass
 class _AccountInfo:
+    fofa_budget: _FofaBudget = field(default_factory=_FofaBudget)
     data: Optional[dict] = None
     fetched_at: float = 0.0
     error: str = ""
@@ -7051,12 +7623,12 @@ def _fetch_account_info(client: FofaClient | HunterClient, state: _AccountInfo) 
     payload = None
     error = ""
     try:
-        info = _account_display_info(client.get_usage(), client.key)
+        info = _read_account_status(client)
+        if isinstance(info, QueryError):
+            error = info.message or "账户信息获取失败"
+            return {"server_ok": False, "error": error}
         payload = {"server_ok": True, **info}
         return payload
-    except FofaAPIError as e:
-        error = _account_display_text(e, client.key) or "账户信息获取失败"
-        return {"server_ok": False, "error": error}
     finally:
         with _account_info_lock:
             state.fetched_at = now
@@ -7328,14 +7900,12 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         secret = getattr(config, "web_auth_secret", "")
         return secret if isinstance(secret, str) else ""
 
-    def _safe_error(self, error, client: FofaClient | HunterClient | None = None) -> str:
-        return _redact_sensitive(error, client.key if client else "", self._request_web_secret())
-
     def _send_error(
         self, error, status: int = 200, data: Optional[dict] = None, *,
         client: FofaClient | HunterClient | None = None,
     ):
-        payload = {"success": False, "error": self._safe_error(error, client)}
+        issue = QueryError.capture(error, client.key if client else "", self._request_web_secret())
+        payload = {"success": False, "error": issue.message}
         if data:
             payload["data"] = data
         self._send_json(payload, status)
@@ -7642,36 +8212,15 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                 size = int(body.get("size", default_size))
             except (TypeError, ValueError, OverflowError):
                 size = default_size
-            size = max(1, min(size, 10000))
-            stats, columns, results = _preview_search(
+            size = max(1, min(size, FOFA_PAGE_MAX_SIZE))
+            result = _preview_search(
                 client, query, fields.strip(), size, full=bool(body.get("full", False)),
+                web_secret=self._request_web_secret(),
             )
-            unique_ips = stats.unique_ips
-            if results and not unique_ips and "ip" not in columns and not any("ip" in row for row in results):
-                unique_ips = None
-
-            payload_data = {
-                "total": stats.total,
-                "unique_ips": unique_ips,
-                "columns": columns,
-                "results": results,
-                "provider": provider,
-                "account_name": client.account_name,
-                "account_id": client.account_id,
-                "cache_scope": scope,
-            }
-            if stats.partial:
-                payload_data["partial"] = True
-                if stats.partial_error:
-                    payload_data["partial_error"] = self._safe_error(stats.partial_error, client)
-            if stats.consume_quota is not None:
-                payload_data["consume_quota"] = stats.consume_quota
-            if stats.consume_quota_text:
-                payload_data["consume_quota_text"] = stats.consume_quota_text
-            if stats.rest_quota_text:
-                payload_data["rest_quota_text"] = stats.rest_quota_text
-
-            self._send_json({"success": True, "data": payload_data})
+            if result.error:
+                self._send_error(result.error)
+                return
+            self._send_json({"success": True, "data": result.single_payload(provider, client.account_name)})
         except Exception as e:
             self._send_error(e, client=client)
 
@@ -7710,65 +8259,32 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
 
         # 两个账号都从请求鉴权时的快照读取，避免查询过程中热更新而混用凭据。
         config = self._request_config or self.config_manager.snapshot()
-        sources = {}
-        source_records = {}
-        pending = {}
-        source_partial = False
-        with ThreadPoolExecutor(max_workers=len(AGGREGATE_PROVIDERS)) as pool:
-            for provider in AGGREGATE_PROVIDERS:
-                account_id = selected.get(provider, "")
-                source = {"account_id": account_id, "cache_scope": "", "total": None, "returned": 0, "query": "", "error": ""}
-                sources[provider] = source
-                account = config.accounts.get(account_id)
-                if account is None or account.provider != provider:
-                    source["error"] = f"请在账号菜单中选择可用的 {_QUERY_SYNTAX_NAMES[provider]} 账号"
-                    continue
-                source["cache_scope"] = account.cache_scope
-                if provider in scopes and scopes[provider] != source["cache_scope"]:
-                    source["error"] = "所选账号配置已更新，请重新查询"
-                    continue
-                try:
-                    provider_query = convert_query_syntax(query, syntax, provider, icon_pairs=icon_pairs)
-                    client = account.make_client(account_id)
-                except Exception as e:
-                    source["error"] = _redact_sensitive(e, account.key, self._request_web_secret()) or "查询失败"
-                    continue
-                source["query"] = _redact_sensitive(
-                    provider_query, account.key, self._request_web_secret(), redact_key_param=False,
+        web_secret = self._request_web_secret()
+
+        def preview_source(provider: str) -> PreviewResult:
+            account_id = selected.get(provider, "")
+            account = config.accounts.get(account_id)
+            if account is None or account.provider != provider:
+                error = QueryError(ErrorKind.ACCOUNT, f"请在账号菜单中选择可用的 {_QUERY_SYNTAX_NAMES[provider]} 账号")
+                return PreviewResult(account_id, "", error=error)
+            if provider in scopes and scopes[provider] != account.cache_scope:
+                error = QueryError(ErrorKind.ACCOUNT, "所选账号配置已更新，请重新查询")
+                return PreviewResult(account_id, account.cache_scope, error=error)
+            try:
+                provider_query = convert_query_syntax(query, syntax, provider, icon_pairs=icon_pairs)
+                client = account.make_client(account_id)
+                return _preview_search(
+                    client, provider_query, _aggregate_provider_fields(provider, columns), size,
+                    web_secret=web_secret, aggregate=True,
                 )
-                fields = _aggregate_provider_fields(provider, columns)
-                pending[provider] = pool.submit(_preview_search, client, provider_query, fields, size), client
+            except Exception as exc:
+                error = QueryError.capture(exc, account.key, web_secret)
+                return PreviewResult(account_id, account.cache_scope, error=error)
 
-            for provider, (future, client) in pending.items():
-                source = sources[provider]
-                try:
-                    stats, _, rows = future.result()
-                except Exception as e:
-                    source["error"] = self._safe_error(e, client) or "查询失败"
-                    continue
-                source.update(total=stats.total, returned=len(rows))
-                if stats.partial:
-                    source_partial = True
-                    if stats.partial_error:
-                        source["error"] = self._safe_error(stats.partial_error, client)
-                if stats.consume_quota is not None:
-                    source["consume_quota"] = stats.consume_quota
-                if stats.consume_quota_text:
-                    source["consume_quota_text"] = stats.consume_quota_text
-                if stats.rest_quota_text:
-                    source["rest_quota_text"] = stats.rest_quota_text
-                source_records[provider] = rows
-
-        results = _merge_aggregate_records(source_records, columns)
-        data = {
-            "provider": "aggregate",
-            "columns": columns,
-            "results": results,
-            "unique_ips": len({row["ip"] for row in results if row["ip"]}),
-            "partial": source_partial or (0 < len(source_records) < len(sources)),
-            "sources": sources,
-        }
-        if not source_records:
+        with ThreadPoolExecutor(max_workers=len(AGGREGATE_PROVIDERS)) as pool:
+            sources = dict(zip(AGGREGATE_PROVIDERS, pool.map(preview_source, AGGREGATE_PROVIDERS)))
+        data = _aggregate_preview_payload(sources, columns)
+        if all(source.error for source in sources.values()):
             self._send_error("两个来源均未能完成查询", data=data)
             return
         self._send_json({"success": True, "data": data})
@@ -7817,37 +8333,57 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             self._send_error(e)
 
     def _handle_export(self, parsed=None):
+        self._submit_web_export(parsed, batch=False)
+
+    def _handle_batch(self, parsed=None):
+        self._submit_web_export(parsed, batch=True)
+
+    def _submit_web_export(self, parsed, *, batch: bool):
+        """受理时绑定客户端、校验参数，在同一临界区检查并登记两类任务。"""
         client = None
         try:
             client = self._require_client(parsed)
             if not client:
                 return
             body = self._read_body()
-            query = body.get("query", "")
-            if not query:
-                self._send_error("Query is required")
-                return
+            if batch:
+                base_query = body.get("base_query", "")
+                targets = normalize_batch_targets(body.get("targets", []))
+                if not base_query or not targets:
+                    self._send_error("Base query and targets required")
+                    return
+                queries = expand_placeholder_query(base_query, targets, body.get("placeholder", "{}"))
+            else:
+                query = body.get("query", "")
+                if not query:
+                    self._send_error("Query is required")
+                    return
 
             fields = body.get("fields") or DEFAULT_FIELDS
             try:
-                fill_percent = float(body.get("fill_percent", 0.8))
-            except (TypeError, ValueError):
-                fill_percent = 0.8
-            if not (0 < fill_percent <= 1):
-                fill_percent = 0.8
-            try:
-                max_size = int(body.get("max_size", 0))
+                max_size = max(0, int(body.get("max_size", 0)))
             except (TypeError, ValueError):
                 max_size = 0
-            if max_size < 0:
-                max_size = 0
-            full = bool(body.get("full", False))
 
+            plan = _ExportPlan(
+                fields=fields, max_size=max_size,
+                full=not batch and bool(body.get("full")), force_deep=not batch,
+            )
             task_id = uuid.uuid4().hex[:12]
-            task = ExportTask(task_id=task_id, kind="export", account_name=client.account_name)
+            secret = self._request_web_secret()
+            if batch:
+                task = ExportTask(
+                    task_id=task_id, kind="batch", account_name=client.account_name,
+                    total_targets=len(queries), target_count=len(queries),
+                )
+                target = self._run_batch_task
+                args = (task_id, client, queries, plan, secret)
+            else:
+                task = ExportTask(task_id=task_id, kind="export", account_name=client.account_name)
+                target = self._run_export_task
+                args = (task_id, client, query, plan, secret)
 
             _cleanup_export_tasks()
-            # 检查与注册在同一临界区，防止两个并发请求同时通过检查
             with _export_lock:
                 blocked = _has_running_export_task()
                 if not blocked:
@@ -7855,62 +8391,22 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             if blocked:
                 self._send_error("已有导出任务正在运行，请先取消或等待完成")
                 return
-
-            _start_export_thread(
-                task_id,
-                self._run_export_task,
-                (task_id, client, query, fields, fill_percent, max_size, full, self._request_web_secret()),
-            )
-
+            _start_export_thread(task_id, target, args)
             self._send_json({"success": True, "task_id": task_id})
         except Exception as e:
             self._send_error(e, client=client)
 
-    def _run_export_task(self, task_id, client, query, fields, fill_percent, max_size, full, web_secret=""):
+    def _run_export_task(self, task_id, client, query, plan: _ExportPlan, web_secret=""):
         try:
-            stats = client.search_all_efficient(
-                query,
-                max_size=max_size,
-                fields=fields,
-                fill_percent=fill_percent,
-                full=full,
-                progress_callback=_create_web_progress_callback(task_id),
+            stats = plan.execute(
+                client, query, progress_callback=_create_web_progress_callback(task_id),
                 cancel_check=_make_task_cancel_check(task_id),
             )
-
-            cancelled = False
-            discard = False
-            with _export_lock:
-                task = _export_tasks.get(task_id)
-                if task:
-                    cancelled = task.cancelled
-                    discard = task.discard
-
-            if discard:
-                _finish_export_task(task_id, "error", error="已取消")
-                return
-
-            if not stats.results and cancelled:
-                _finish_export_task(task_id, "error", error="已取消")
-                return
-
-            output_files = _write_web_exports("fofa_export", stats.results, fields)
-
-            _finish_export_task(
-                task_id,
-                "done",
-                progress=1.0,
-                partial=cancelled or stats.partial,
-                fetched=len(stats.results),
-                total_estimated=stats.total,
-                total_quota_used=stats.total_quota_used,
-                unique_ips=stats.unique_ips,
-                output_files=output_files,
-            )
+            _complete_web_export(task_id, plan.fields, stats, client.key, web_secret)
         except KeyboardInterrupt:
             _finish_export_task(task_id, "error", error="已取消")
         except Exception as e:
-            _finish_export_task(task_id, "error", error=_redact_sensitive(e, client.key, web_secret))
+            _finish_export_task(task_id, "error", error=QueryError.capture(e, client.key, web_secret).message)
 
     def _handle_progress(self, parsed):
         params = parse_qs(parsed.query)
@@ -7922,37 +8418,12 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
 
         with _export_lock:
             task = _export_tasks.get(task_id)
+            snapshot = task.progress_snapshot() if task else None
 
-        if not task:
+        if snapshot is None:
             self._send_error("Task not found")
             return
-
-        self._send_json(
-            {
-                "success": True,
-                "data": {
-                    "status": task.status,
-                    "kind": task.kind,
-                    "account_name": task.account_name,
-                    "progress": task.progress,
-                    "message": task.message,
-                    "fetched": task.fetched,
-                    "total_estimated": task.total_estimated,
-                    "target_count": task.target_count,
-                    "unique_ips": task.unique_ips,
-                    "total_quota_used": task.total_quota_used,
-                    "current_target": task.current_target,
-                    "total_targets": task.total_targets,
-                    "current_fetched": task.current_fetched,
-                    "current_total_estimated": task.current_total_estimated,
-                    "current_target_count": task.current_target_count,
-                    "failed_count": task.failed_count,
-                    "partial": task.partial,
-                    "elapsed_seconds": max(0, int(time.time() - task.created_at)),
-                    "error": task.error,
-                },
-            }
-        )
+        self._send_json({"success": True, "data": snapshot})
 
     def _handle_export_download(self, parsed):
         params = parse_qs(parsed.query)
@@ -7979,175 +8450,53 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         path = Path(filepath)
         self._send_file(path, path.name)
 
-    def _handle_batch(self, parsed=None):
-        client = None
+    def _run_batch_task(self, task_id, client, queries, plan: _ExportPlan, web_secret=""):
         try:
-            client = self._require_client(parsed)
-            if not client:
-                return
-            body = self._read_body()
-            base_query = body.get("base_query", "")
-            targets = normalize_batch_targets(body.get("targets", []))
-            placeholder = body.get("placeholder", "{}")
-            fields = body.get("fields") or DEFAULT_FIELDS
+            batch = BatchResult()
+            total = len(queries)
+
+            def start_target(index, _query):
+                with _export_lock:
+                    task = _export_tasks.get(task_id)
+                    if task and task.cancelled:
+                        raise KeyboardInterrupt()
+                    if task:
+                        task.current_target = index
+                        task.total_targets = total
+                        task.current_fetched = 0
+                        task.current_total_estimated = 0
+                        task.current_target_count = 0 if plan.deep else plan.max_size
+                        task.message = f"正在查询目标 {index}/{total}"
+                if plan.deep:
+                    return _create_web_batch_progress_callback(
+                        task_id, index, total, len(batch.results), batch.total_quota_used,
+                    )
+
+            def finish_target(index, outcome):
+                with _export_lock:
+                    task = _export_tasks.get(task_id)
+                    if task:
+                        task.progress = index / total
+                        task.fetched = len(batch.results)
+                        task.current_fetched = 0 if isinstance(outcome, QueryError) else len(outcome.results)
+                        task.message = f"正在查询目标 {index}/{total}"
+                        task.failed_count = batch.failed_count
+                        task.total_quota_used = batch.total_quota_used
+
+            interrupted = False
             try:
-                fill_percent = float(body.get("fill_percent", 0.8))
-            except (TypeError, ValueError):
-                fill_percent = 0.8
-            if not (0 < fill_percent <= 1):
-                fill_percent = 0.8
-            try:
-                max_size = int(body.get("max_size", 0))
-            except (TypeError, ValueError):
-                max_size = 0
-            if max_size < 0:
-                max_size = 0
-
-            if not base_query or not targets:
-                self._send_error("Base query and targets required")
-                return
-
-            queries = expand_placeholder_query(base_query, targets, placeholder)
-
-            task_id = uuid.uuid4().hex[:12]
-            task = ExportTask(
-                task_id=task_id,
-                kind="batch",
-                total_targets=len(queries),
-                target_count=len(queries),
-                account_name=client.account_name,
-            )
-
-            _cleanup_export_tasks()
-            # 检查与注册在同一临界区，防止两个并发请求同时通过检查
-            with _export_lock:
-                blocked = _has_running_export_task()
-                if not blocked:
-                    _export_tasks[task_id] = task
-            if blocked:
-                self._send_error("已有导出任务正在运行，请先取消或等待完成")
-                return
-
-            _start_export_thread(
-                task_id,
-                self._run_batch_task,
-                (task_id, client, queries, fields, fill_percent, max_size, self._request_web_secret()),
-            )
-
-            self._send_json({"success": True, "task_id": task_id})
-        except Exception as e:
-            self._send_error(e, client=client)
-
-    def _run_batch_task(self, task_id, client, queries, fields, fill_percent, max_size=0, web_secret=""):
-        try:
-            all_results = []
-            total_queries = len(queries)
-            failed_count = 0
-            total_quota_used = 0
-            partial = False
-            cancelled = False
-            cancel_check = _make_task_cancel_check(task_id)
-
-            try:
-                for batch_idx, query in enumerate(queries):
-                    base_count = len(all_results)
-                    with _export_lock:
-                        task = _export_tasks.get(task_id)
-                        if task and task.cancelled:
-                            raise KeyboardInterrupt()
-                        if task:
-                            task.current_target = batch_idx + 1
-                            task.total_targets = total_queries
-                            task.current_fetched = 0
-                            task.current_total_estimated = 0
-                            task.current_target_count = max_size if 0 < max_size <= 10000 else 0
-                            task.message = f"正在查询目标 {batch_idx + 1}/{total_queries}"
-
-                    stats = None
-                    try:
-                        # 与 CLI 批量一致：上限不超过单次查询上限时不做时间游标，
-                        # 否则每个目标都会先探测再额外等待限流。
-                        if 0 < max_size <= 10000:
-                            stats = client.search(
-                                query,
-                                size=max_size,
-                                fields=fields,
-                                cancel_check=cancel_check,
-                            )
-                        else:
-                            stats = client.search_all_efficient(
-                                query,
-                                max_size=max_size,
-                                fields=fields,
-                                fill_percent=fill_percent,
-                                progress_callback=_create_web_batch_progress_callback(
-                                    task_id, batch_idx, total_queries, base_count,
-                                    total_quota_used,
-                                ),
-                                cancel_check=cancel_check,
-                            )
-                        all_results.extend(stats.results)
-                        total_quota_used += stats.total_quota_used
-                        partial = partial or stats.partial
-                    except FofaAPIError:
-                        failed_count += 1
-
-                    progress = (batch_idx + 1) / total_queries
-                    with _export_lock:
-                        task = _export_tasks.get(task_id)
-                        if task:
-                            task.progress = progress
-                            task.fetched = len(all_results)
-                            task.current_fetched = len(stats.results) if stats else 0
-                            task.message = f"正在查询目标 {batch_idx + 1}/{total_queries}"
-                            task.failed_count = failed_count
-                            task.total_quota_used = total_quota_used
-
-                    if batch_idx < total_queries - 1:
-                        # 目标间隔同样可被取消中断，补齐批量模式的取消响应
-                        _sleep_interruptible(2, cancel_check)
-            except KeyboardInterrupt:
-                cancelled = True
-
-            # 最后一次请求返回后也检查取消；保存结果与正常完成共用写入路径，
-            # 写文件失败时仍由外层 except 收尾，不留下 running 任务。
-            with _export_lock:
-                task = _export_tasks.get(task_id)
-                cancelled = cancelled or bool(task and task.cancelled)
-                discard = bool(task and task.discard)
-            if discard or (cancelled and not all_results):
-                _finish_export_task(task_id, "error", error="已取消")
-                return
-
-            # 一个结果都没有且每个目标都是 API 错误时记失败，不把空文件当成完成。
-            # 成功但 0 条不计入 failed_count：只要不是全部 API 错误，就写出导出，
-            # 有失败目标时标 partial。
-            if total_queries and failed_count == total_queries and not all_results:
-                _finish_export_task(
-                    task_id,
-                    "error",
-                    fetched=0,
-                    failed_count=failed_count,
-                    error="全部目标查询失败",
+                _execute_batch(
+                    client, queries, plan, batch, start_target=start_target, finish_target=finish_target,
+                    cancel_check=_make_task_cancel_check(task_id), extra_secrets=(web_secret,),
                 )
-                return
+            except KeyboardInterrupt:
+                interrupted = True
 
-            output_files = _write_web_exports("fofa_batch", all_results, fields)
-
-            _finish_export_task(
-                task_id,
-                "done",
-                progress=1.0,
-                partial=cancelled or partial or failed_count > 0,
-                fetched=len(all_results),
-                output_files=output_files,
-                failed_count=failed_count,
-                total_quota_used=total_quota_used,
-            )
+            _complete_web_export(task_id, plan.fields, batch, client.key, web_secret, interrupted=interrupted)
         except KeyboardInterrupt:
             _finish_export_task(task_id, "error", error="已取消")
         except Exception as e:
-            _finish_export_task(task_id, "error", error=_redact_sensitive(e, client.key, web_secret))
+            _finish_export_task(task_id, "error", error=QueryError.capture(e, client.key, web_secret).message)
 
     def _handle_cancel(self, parsed=None):
         parsed = parsed or urlparse(self.path)
@@ -8409,10 +8758,6 @@ def main():
             sys.exit(1)
         return
 
-    if args.fill <= 0 or args.fill > 1:
-        print("[!] --fill 取值范围必须在 (0, 1]", file=sys.stderr)
-        sys.exit(1)
-
     if args.batch_file:
         handle_batch_mode(client, args)
     elif args.icon:
@@ -8467,89 +8812,47 @@ def load_batch_targets(file_path: Path) -> list[str]:
 def run_batch_search(
     client: FofaClient, queries: list[str], args
 ) -> list[FofaResult]:
-    all_results = []
-    total_queries = len(queries)
-    is_max, limit_value = parse_limit_value(args.limit)
-    query_fields = _merge_dedup_fields(args.fields, args.dedup)
-    use_deep = limit_value > 10000 or is_max
+    """CLI 保留逐项目标报错后继续、返回原生结果列表的约定。"""
+    plan = _cli_export_plan(args)
+    batch = BatchResult()
 
-    for idx, query in enumerate(queries, 1):
-        query = query.strip()
-        if not query:
-            continue
+    def start_target(index, query):
+        print(f"\n{CYAN}[{index}/{len(queries)}] 查询:{RESET} {query}")
+        return create_console_progress_callback() if plan.deep else None
 
-        print(f"\n{CYAN}[{idx}/{total_queries}] 查询:{RESET} {query}")
+    def finish_target(_index, outcome):
+        if isinstance(outcome, QueryError):
+            if not outcome.stops_batch:
+                print(f"    {RED}!{RESET} {outcome.cli_message()}")
+        else:
+            print(f"    {GREEN}+{RESET} 获取 {len(outcome.results)} 条结果")
 
-        try:
-            if use_deep:
-                max_size = 0 if is_max else limit_value
-                stats = client.search_all_efficient(
-                    query,
-                    max_size=max_size,
-                    fields=query_fields,
-                    fill_percent=args.fill,
-                    full=args.full,
-                    progress_callback=create_console_progress_callback(),
-                )
-            else:
-                stats = client.search(
-                    query, size=limit_value, fields=query_fields, full=args.full
-                )
-
-            all_results.extend(stats.results)
-            print(f"    {GREEN}+{RESET} 获取 {len(stats.results)} 条结果")
-
-        except FofaAPIError as e:
-            print(f"    {RED}!{RESET} API 错误: {_redact_sensitive(e, client.key)}")
-        except Exception as e:
-            print(f"    {RED}!{RESET} 错误: {_redact_sensitive(e, client.key)}")
-
-        if idx < total_queries:
-            time.sleep(2)
-
-    return all_results
+    _execute_batch(
+        client, [query.strip() for query in queries], plan, batch,
+        start_target=start_target, finish_target=finish_target, recoverable=Exception,
+    )
+    if batch.blocked:
+        print(f"[!] {batch.blocked.message}", file=sys.stderr)
+    return batch.results
 
 
 def export_results(results, args):
     """导出结果"""
     output_path = Path(args.output)
-
-    formats = []
-    if args.csv:
-        formats.append(("csv", ".csv", "CSV"))
-    if args.txt:
-        formats.append(("txt", ".txt", "TXT"))
-    if args.json:
-        formats.append(("json", ".json", "JSON"))
-
+    formats = [fmt for fmt in ("csv", "txt", "json") if getattr(args, fmt)]
     exporter = Exporter(results, fields=args.fields, dedup_field=args.dedup)
-
-    def resolve_output_path(suffix: str) -> Path:
-        if len(formats) == 1:
+    for fmt in formats:
+        suffix = "." + fmt
+        # 只导出一种格式时保留用户已指定的扩展名大小写。
+        if len(formats) == 1 and output_path.suffix.lower() == suffix:
             target = output_path
-            if output_path.suffix.lower() != suffix:
-                target = output_path.with_suffix(suffix)
-            return unique_path(target)
-        if output_path.suffix:
-            target = output_path.with_suffix(suffix)
-        else:
+        elif len(formats) > 1 and not output_path.suffix:
             target = output_path.parent / f"{output_path.name}{suffix}"
-        return unique_path(target)
-
-    if args.csv:
-        csv_path = resolve_output_path(".csv")
-        count = exporter.export_csv(csv_path)
-        print(f"[+] 已导出 CSV: {csv_path} ({count} 条)")
-
-    if args.txt:
-        txt_path = resolve_output_path(".txt")
-        count = exporter.export_txt(txt_path)
-        print(f"[+] 已导出 TXT: {txt_path} ({count} 条)")
-
-    if args.json:
-        json_path = resolve_output_path(".json")
-        count = exporter.export_json(json_path)
-        print(f"[+] 已导出 JSON: {json_path} ({count} 条)")
+        else:
+            target = output_path.with_suffix(suffix)
+        path = unique_path(target)
+        count = exporter.write(fmt, path)
+        print(f"[+] 已导出 {fmt.upper()}: {path} ({count} 条)")
 
 
 if __name__ == "__main__":

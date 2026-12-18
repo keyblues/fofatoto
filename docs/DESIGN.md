@@ -10,14 +10,16 @@
 
 | 要改什么 | 相关决策 | 状态 |
 | --- | --- | --- |
-| [入口与交付](#入口与交付) | DEC-005 单文件和零依赖 | 已确认 |
+| [入口与交付](#入口与交付) | DEC-005 单文件和零依赖、DEC-032 CLI 与 Web 共享执行流程 | 已确认 |
+| [查询结果与错误](#查询结果与错误) | DEC-031 结果表示、错误分类和批量统计 | 已确认 |
 | [配置与鉴权](#配置与鉴权) | DEC-006 请求快照、DEC-007 读取失败、DEC-008 登录设置 | 已确认 |
 | [账号与凭据](#账号与凭据) | DEC-003 账号身份、DEC-010 标签页选择、DEC-009 后台任务绑定 | 已确认 |
-| [平台数据与额度](#平台数据与额度) | DEC-001 额度单位、DEC-002 Hunter 空结果 | 已确认 |
+| [平台数据与额度](#平台数据与额度) | DEC-001 额度单位、DEC-027 FOFA 响应校验、DEC-002 Hunter 空结果 | 已确认 |
+| [FOFA 权限与费用](#fofa-权限与费用) | DEC-029 会员与字段权限、DEC-030 F 点阻断 | 已确认 |
 | [语法与聚合](#语法与聚合) | DEC-015 字段映射、DEC-014 合并条件 | 已确认 |
 | [预览与交互](#预览与交互) | DEC-011 缓存身份、DEC-013 待复核结果、DEC-012 缓存操作、DEC-020 界面反馈 | 已确认 |
-| [结果与文件](#结果与文件) | DEC-017 覆盖率、DEC-016 两次去重、DEC-004 逐行写出 | 已确认 |
-| [后台任务](#后台任务) | DEC-018 取消与完成、DEC-019 文件保留期 | 已确认 |
+| [结果与文件](#结果与文件) | DEC-017 数量上限与实际获取比例、DEC-016 两次去重、DEC-004 逐行写出 | 已确认 |
+| [后台任务](#后台任务) | DEC-018 取消与完成、DEC-028 进度快照与轮询、DEC-019 文件保留期 | 已确认 |
 | [成品与兼容性](#成品与兼容性) | DEC-021 Nuitka 参数、DEC-022 输出编码 | 已确认 |
 | [待确认的行为](#待确认的行为) | DEC-023 Hunter 非空短页、DEC-024 CLI 批量退出码、DEC-025 CSV 辅助列、DEC-026 跨进程清理 | 待确认 |
 
@@ -31,14 +33,55 @@
 
 | 路径 | 主要调用关系 | 结果归属 |
 | --- | --- | --- |
-| CLI 账号检查 | `print_account_status` → 对应客户端的 `get_usage` | FOFA 或 Hunter 的可展示信息和退出码 |
-| CLI 单次、图标、批量 | `handle_single_mode` 或 `handle_batch_mode` → `FofaClient` → `export_results` | CLI 在本地写文件，图标模式复用单次处理 |
+| CLI 与 Web 账号检查 | `print_account_status` 或 `_fetch_account_info` → `_read_account_status` → 客户端的 `get_usage` | CLI 打印账号信息，Web 管理独立的缓存和刷新 |
+| CLI 单次、图标、批量 | `handle_single_mode` 或 `handle_batch_mode` → `_ExportPlan.execute` → `export_results` | CLI 在本地写文件，图标模式复用单次处理 |
 | Web 即时预览 | `doInstantSearch` → 本地配置和缓存检查 → 未命中时进入 `_handle_search` 或 `_handle_aggregate_search` | 浏览器显示、筛选和导出当前视图 |
-| Web 深度导出、批量 | `_handle_export` 或 `_handle_batch` → 后台线程 → `_write_web_exports` | 服务端用 FOFA 账号生成临时文件，浏览器按任务编号下载 |
+| Web 深度导出、批量 | `_submit_web_export` → 后台线程 → `_ExportPlan.execute` → `_complete_web_export` | 服务端用 FOFA 账号生成临时文件，浏览器按任务编号下载 |
 
 CLI 的 Hunter 支持范围是账号检查。账号信息接口暂时不可用时，普通 FOFA 操作仍可继续。`--check` 本身以账号信息为结果，获取失败或没有可展示字段时返回失败，余额为零仍可成功。见 `AccountStatusDisplayTest` 和 `CliSmokeTest`。
 
 Web 请求由 `_FofaHTTPServer` 交给 `FofaWebHandler`。路由表保存方法名，`_dispatch_request` 统一处理配置与访问校验。主页面由 `render_web_html()` 注入字段和版本等常量，登录页 `WEB_LOGIN_HTML` 原样返回。改模板时分别检查两页，见 `WebHtmlRenderTest` 和 `WebAuthLoginTemplateTest`。
+
+### DEC-032 CLI 与 Web 共享执行流程
+
+两端在入口解析各自的输入，再把每个目标的请求参数交给 `_ExportPlan`。用 `deep` 判断查询方式，由 `execute` 调用客户端。进度展示和文件命名留在入口。即时预览仍走 `_preview_search`，不参与后台导出。
+
+| 入口 | 上限为 1 到 10000 | 不限条数或超过 10000 |
+| --- | --- | --- |
+| CLI 单次、图标、CLI 与 Web 批量 | 单次请求 | 深度查询 |
+| Web 显式深度导出 | 深度查询 | 深度查询 |
+
+Web 在受理任务时创建不可变的 `_ExportPlan`，随客户端一起交给后台线程。显式深度导出设置 `force_deep=True`，即使上限较小也保留按主机去重、探测计次和进度事件。目标计算见 DEC-017。
+
+批量上限对每个目标分别生效。`_execute_batch` 按顺序处理目标，每次调用 `BatchResult.record` 后通知进度回调。遇到费用或权限阻断时立即退出循环，跳过目标间等待。调用方持有累计结果，Web 因取消中断时仍可选择保留文件。见 DEC-018、DEC-030 和 DEC-031。
+
+以下差异保留原有兼容行为。
+
+- CLI 批量逐项目标报告异常并继续。Web 批量可继续处理普通 API 错误，其他意外异常会结束任务。两端均保留已定义的阻断规则。CLI 退出码见 DEC-024。
+- `_read_account_status` 统一过滤展示字段并脱敏。CLI 检查要求至少一个可展示字段，Web 缓存仍区分接口调用成功和失败。
+- `Exporter.write` 统一按格式选择写入方法。CLI 无结果时跳过写文件。Web 正常完成时可生成空文件，写入失败只清理本次预留的文件。
+
+回归见 `SharedExportTest`、`BatchPerTargetLimitTest`、`ExporterTest`、`AccountStatusDisplayTest` 和 `AccountInfoCacheTest`。
+
+## 查询结果与错误
+
+### DEC-031 单源与聚合共用结果模型，批量按错误类别决定是否停止
+
+一次查询可能成功返回零条，也可能返回了部分可用记录后才失败。判断结果时先看是否取得有效统计，再看 `partial`。只检查行数或错误文字会混淆这些情况。
+
+| 场景 | 内部表示 | 对外约定 |
+| --- | --- | --- |
+| 完整结果，包括零条 | `PreviewResult.stats` 有值 | 单源成功，聚合来源保留真实总量，零条仍算一次成功 |
+| 部分完成 | 有统计且 `partial=True`，可以没有错误文案 | 保留记录和额度。单源有提示时使用 `partial_error`，聚合有提示时写入对应来源的 `error`。跳过缓存 |
+| 来源失败 | `PreviewResult.error` 有值，统计为空 | 单源返回 `success=false`。聚合中该来源的 `total` 为 `null`，`returned` 为 0。双源都失败时仍保留 `data.sources` |
+
+`SearchStats` 保留 FOFA 的 `FofaResult` 和 Hunter 的原生字典。`_preview_search` 在 Web 预览处转换 FOFA 行，避免改动导出对象，Hunter 嵌套数组保持原样。`single_payload` 与 `source_payload` 共用额度字段，保留真实的零积分。单源有记录但不能计算 IP 数时，`unique_ips` 仍为 `null`。
+
+`QueryError.capture` 按异常类型分类，在传递前用对应的账号密钥及 Web 访问密钥脱敏。错误对象只保存 `ErrorKind` 和提示文字。新增有错误原因的部分结果使用 `SearchStats.mark_partial`。兼容旧调用方时，只有缺少类别的旧 `partial_error` 才按来源解释，FOFA 沿用阻断语义，Hunter 沿用平台错误语义。
+
+`BatchResult.record` 汇总 CLI 与 Web 各目标的完成数、失败数、可用记录与配额。普通 API 失败计入失败数。遇到 `BLOCKED` 时保留已返回的记录并停止后续目标，见 DEC-030。用户取消仍由 DEC-018 的流程处理。CLI 退出码沿用 DEC-024 的现状。
+
+回归见 `QueryModelTest`、`PreviewCacheContractTest` 和 `BatchPerTargetLimitTest`。变更时分别检查完整成功、零结果、无文案的部分完成、有错误的部分完成和双源失败。
 
 ## 配置与鉴权
 
@@ -120,6 +163,20 @@ Web 请求由 `_FofaHTTPServer` 交给 `FofaWebHandler`。路由表保存方法�
 
 账号信息按凭据缓存。首次读取同步获取，同一范围最多一次刷新在途。成功通常缓存 10 分钟，失败退避 1 分钟。Hunter 将查询基准定在余额请求发出时，避免漏掉刷新期间完成的查询。前端看到 `pending_refresh` 后再读取。见 `AccountInfoCacheTest` 和 `test_empty_deep_target_includes_probe_quota`。
 
+### DEC-027 FOFA 零结果需要明确的总量和记录列表
+
+过去，`FofaClient.search` 将缺少的 `size` 和 `results` 分别补成 0 和空列表。这样一来，`{}` 也会计为一次成功查询，浏览器可能持续 24 小时显示错误的零结果。
+
+客户端先处理平台明确返回的错误，再由 `_parse_search_results` 解析成功响应。总量须为非负整数，也接受十进制数字字符串。记录列表须为数组，保留字符串行和短行补空的兼容行为。只有整页解析成功后才调用 `_note_quota_used`。
+
+| FOFA 响应 | 本地成功计次 | Web 预览 |
+| --- | --- | --- |
+| `{}`、缺少任一必要字段或字段类型错误 | 不计 | 单源报错。聚合时若另一来源成功，保留其结果，标记部分完成 |
+| `{"size": 0, "results": []}` | 一次，零行 | 正常零结果，可以缓存 |
+| `{"size": 2, "results": []}` | 一次，零行 | 保留总量与空页，跳过预览缓存 |
+
+计次只描述本地估算。实际扣费取决于服务商。回归见 `SearchUrlAndParseTest` 和 `test_malformed_fofa_preview_fails_and_aggregate_keeps_the_other_source`。
+
 ### DEC-002 Hunter 的命中总量与可见记录可以不同
 
 `HunterClient.search` 保留平台默认时间范围和原生字典。`SearchStats` 携带总量、当前记录、部分完成状态和可选积分信息。多页响应累计已报告的消耗积分，保留最近一次有效的剩余积分文本。
@@ -133,6 +190,52 @@ Web 请求由 `_FofaHTTPServer` 交给 `FofaWebHandler`。路由表保存方法�
 | 非空短页已经达到报告总量 | 正常结束。总量仍较大时见 DEC-023 |
 
 不要仅根据空表推断账户权限、剩余积分或平台实际命中数。测试见 `test_hunter_preview_handles_null_arr_with_positive_total_and_reports_quota`、`test_aggregate_forwards_hunter_quota_and_accepts_null_arr_with_positive_total` 和 `test_hunter_multipage_pagination_and_partial_recovery`。
+
+## FOFA 权限与费用
+
+### DEC-029 分开判断会员权限、查询条件与返回字段
+
+[FOFA 会员页](https://fofa.info/vip)分别列出可用语法、可导出字段、请求次数及数据量。账号检查成功只能说明能读取账号信息。不能据此断言某个条件可用、某列可以返回，或这次请求不扣 F 点。
+
+下表用于排查权限问题。等级编号参考 [FofaMap v2.0.2 会员表](https://github.com/asaotomo/FofaMap/blob/v2.0.2/core/membership.py#L34-L45)，订阅版本的字段与语法数量对照了 FOFA 会员页。编号是枚举值，不能按大小推断权限。表中数量描述可选范围，与每次允许取回的数据行数无关。
+
+| `vip_level` | 参考身份 | 可选返回字段 | 查询语法 |
+| --- | --- | --- | --- |
+| 0 | 注册用户 | 参考目录列出 34 个基础字段，API 访问权需另核对 | 44 种 |
+| 1、11 | 普通会员、订阅个人版 | 37 个 | 60 种 |
+| 2、12 | 高级会员、订阅专业版 | 41 个 | 62 种 |
+| 13 | 商业版 | 48 个 | 全部 |
+| 5 | 企业版 | 全部 | 全部 |
+| 22 | 教育账户 | 参考目录按个人版归类 | 按实际授权核对 |
+
+对照 [FofaMap 返回字段目录](https://github.com/asaotomo/FofaMap/blob/v2.0.2/core/fields.py#L13-L58)和[查询语法目录](https://github.com/asaotomo/FofaMap/blob/v2.0.2/core/syntax.py)，本项目维护时需要检查以下边界。
+
+- 默认九列都在参考目录的基础字段内。目录将 `cname`、`lastupdatetime`、`product`、`product_category` 列为专业版起可用。项目保留的 `version` 与目录中的 `product.version` 名称不同，未证实等价，不能自动改名。
+- 深度导出会补入 `lastupdatetime`。参考目录把时间条件与时间返回列分在不同等级。用户没有勾选某列，实际请求仍可能需要该列。还应考虑去重辅助列和聚合字段映射。
+- `url` 是本地合成列，检查返回字段时以 `_api_fields` 展开后的列为准。`_QUERY_FIELDS` 说明可以转换哪些条件，不能用作账号授权表。
+
+以上为维护参考。没有将第三方目录写成强制授权表，避免误拦旧会员、教育账号、中转接口或新等级。以当前账号授权和 [FOFA API 说明](https://fofa.info/api/introd)为准。权限拒绝时保留用户选择，停止当前任务，不自动改写条件、删除字段或切换账号。
+
+### DEC-030 以零 F 点消耗为目标，发现风险及时阻断
+
+历史提交 `b143428` 为避免 F 点支出移除了旧翻页逻辑。保留这项约束。[FOFA 会员页](https://fofa.info/vip)说明免费额度用尽后可继续使用 F 点。[FofaMap 的费用记录](https://github.com/asaotomo/FofaMap/blob/v2.0.2/core/usage_receipt.py)也区分返回行数、平台报告的费用与未知费用。仅凭剩余额度、响应里缺少费用字段或余额暂时未变，都不能证明零扣费。
+
+`FofaClient.search` 在每次尝试前检查 `_FofaBudget`。同一进程内，接口地址和密钥相同的客户端共享保护限额。额度来自已有的账号读取，不额外发起查询探测，也不修改 DEC-001 的展示和成功计次。
+
+| 信号 | 处理 |
+| --- | --- |
+| 标准接口的 `remain_api_query`、`remain_api_data` | 分别按次数、行数检查。已知次数用尽或剩余行数不足以覆盖整次请求时，请求发出前阻断 |
+| 专用中转的 `today_remaining`、`remain_api_query` | 分别按今日次数、剩余行数检查，不套用标准接口的同名字段含义 |
+| 并发、超时与重试 | 锁内预留次数和行数，成功按实际返回行数结算。失败无法确认是否计费，保守保留本次用量，等账号信息刷新。查询期间返回的旧余额不能补回已用限额 |
+| 明确的额度错误或 HTTP 402 | 停止当前任务和重试，阻止同凭据继续查询，直到读取到新的有效次数 |
+| 明确的权限错误或 HTTP 401、403 | 停止本任务，不把某个条件或字段受限推断成整个账号永久不可用 |
+| 响应的 `consumed_fpoint`、`required_fpoints` 或对应单复数变体为正 | 按费用风险处理，在本进程内阻断同凭据后续查询。正常余额刷新不会解除阻断。保留可用结果，提示核对账单，部分预览不缓存 |
+
+阻断通过 `FofaQueryBlocked` 或带 `partial_error` 的部分结果传递。批量停止后续目标，聚合保留另一来源的可用结果。Hunter 积分规则不变。普通失败仍按原有规则处理。
+
+**保证范围**　保护状态只存在当前进程内。缺失、`-1` 或无法识别的额度按未知处理，沿用账号接口暂时不可用时允许普通操作的兼容行为。已发出的请求、其他进程共享账号、计费延迟和未报告费用的接口均可能产生实际支出。验证本规则时只用模拟响应，禁止用真实扣费探测边界。
+
+回归见 `FofaBudgetTest`、`test_budget_stop_ends_web_batch_and_preserves_partial_results`、`test_official_monthly_queries_are_not_decremented_by_result_rows`。
 
 ## 语法与聚合
 
@@ -195,7 +298,9 @@ FOFA 图标值和 Hunter 图标值来自不同算法，跨平台转换依赖已�
 
 预览缓存保留 24 小时，最多 50 条、合计 50 MiB、单条 5 MiB。超限或浏览器存储不可用时仍展示可用响应。过期清理与按最近使用时间淘汰只扫描索引元数据，避免为清理而读取全部结果。
 
-正常零结果可以缓存。标记为部分完成的预览、Hunter 报告有匹配却没有记录的预览，以及后台导出文件都不进入该缓存。页面、接口与文件下载的 HTTP `no-store` 和应用主动管理的 IndexedDB 分属不同机制。
+`canCachePreview` 在读取和写入时逐个检查来源。正常零结果可以缓存。部分完成、任一来源报告有匹配却没有记录的预览，以及后台导出文件都不进入该缓存。页面、接口与文件下载的 HTTP `no-store` 和应用主动管理的 IndexedDB 分属不同机制。
+
+旧条目没有 `fofaValidated` 标记，无法区分合法零结果和 DEC-027 中的缺字段响应。单源或聚合中的 FOFA 总量和返回数都为正时，仍可复用旧条目。其他含 FOFA 的旧条目在下次主动查询时按未命中处理，成功后按新规则缓存。升级不会在后台发起查询或清空 Hunter 缓存。见 `test_preview_cache_checks_each_source_on_read_and_write`。
 
 命中后才显示「重新查询」。点击后删除对应条目并跳过此次查缓存，主动刷新和关闭缓存时的请求不计入命中率。命中时不显示旧响应里的实时积分消耗。相关入口为 `clearPreviewCache`、`writePreviewCache` 和 `formatHunterQuotaNote`。下载响应见 `test_download_does_not_enter_browser_http_cache`。
 
@@ -209,13 +314,17 @@ FOFA 图标值和 Hunter 图标值来自不同算法，跨平台转换依赖已�
 
 ## 结果与文件
 
-### DEC-017 覆盖率是目标值
+### DEC-017 数量上限与实际获取比例
 
-`FofaClient.search_all_efficient` 根据预估总数和覆盖率计算目标，正的条数上限再约束该目标。CLI 的 `-l max` 取消额外条数上限，默认 80% 覆盖率仍然生效。总量大于零时目标至少为 1，防止唯一一条记录被取整舍去。
+`FofaClient.search_all_efficient` 先探测匹配总量。总量为 0 时直接完成，只有 1 条时目标为 1。设置正数上限时，目标取预估总量与上限中的较小值。CLI 的 `-l max` 和 Web 的上限 `0` 都以预估总量为目标。批量任务按每个目标分别计算。
+
+任务进度按获取条数与任务目标计算，完成状态由后台任务发布。实际获取比例按已获取条数除以预估匹配总量计算，只用于展示。举例来说，总匹配 1000 条，上限 800 条，已获取 500 条时，进度为 62.5%，实际获取比例为 50%。预估总量为 0 时 Web 显示「—」。批量面板按目标数量报告整体进度，不混用多个目标的匹配总量。
+
+上限约束获取结果条数。探测、重复数据和尾批可能额外占用额度，费用阻断仍按 DEC-030 执行。
 
 数据变化、重复主机和停止条件都会影响实际数量，不能仅凭未达到估算值就断言中途出错。举例来说，无法解析时间字段时停止以避免重复请求，现有测试允许此时 `partial=False`。检测到游标没有严格推进时则标记部分完成，保留已有记录。两种情况有意分开测试。
 
-依据见 `SearchAllEfficientSmallTargetTest`、`test_bad_lastupdatetime_does_not_rerequest_same_window`、`test_non_advancing_cursor_stops_with_partial_results` 和提交 `2522f2b`。
+回归见 `ExportLimitTest`、`SearchAllEfficientSmallTargetTest`、`test_bad_lastupdatetime_does_not_rerequest_same_window`、`test_non_advancing_cursor_stops_with_partial_results` 和提交 `2522f2b`。
 
 ### DEC-016 两次去重的对象不同
 
@@ -235,9 +344,9 @@ FOFA 图标值和 Hunter 图标值来自不同算法，跨平台转换依赖已�
 
 ### DEC-018 取消请求与最终结果分开处理
 
-Web 的导出和批量共用 `_export_tasks`。在同一把 `_export_lock` 下检查并登记任务，避免多标签页同时通过检查。已请求取消的任务不再占用并发名额，旧线程仍可能在等待网络请求返回或收尾。线程启动失败时 `_start_export_thread` 把任务置为失败，释放名额。
+Web 的导出和批量共用 `_export_tasks`。`_submit_web_export` 在同一把 `_export_lock` 下检查并登记任务，避免多标签页同时通过检查。已请求取消的任务不再占用并发名额，旧线程仍可能在等待网络请求返回或收尾。线程启动失败时 `_start_export_thread` 把任务置为失败，释放名额。
 
-运行中由 `EVENT_*` 事件通知控制台和 Web 回调。`_sleep_interruptible` 可以打断等待，已经发出的网络请求可能稍后才返回。写文件期间也可能收到取消，因此 `_finish_export_task` 在锁内再次核对取消标志，和结果字段、完成时间一起发布终态。
+运行中由 `EVENT_*` 事件通知控制台和 Web 回调。`_sleep_interruptible` 可以打断等待，已经发出的网络请求可能稍后才返回。`_complete_web_export` 在写文件前检查取消、放弃和失败状态。写文件期间也可能收到取消，因此 `_finish_export_task` 在锁内再次核对取消标志，和结果字段、完成时间一起发布终态。
 
 | 情况 | Web 任务结果 | 文件 |
 | --- | --- | --- |
@@ -250,6 +359,14 @@ Web 的导出和批量共用 `_export_tasks`。在同一把 `_export_lock` 下�
 | 文件写入失败 | `error` | 清理本次已写和未写完的文件 |
 
 以上规则适用于 Web。CLI 无结果时不写文件，批量退出码见 DEC-024。相关历史为 `3933a78` 和 `2522f2b`。回归见 `BatchPerTargetLimitTest`、`ExportCancellationTest` 和 `SleepInterruptibleTest`。
+
+### DEC-028 进度快照与轮询绑定同一任务
+
+`_handle_progress` 持有 `_export_lock` 时调用 `ExportTask.progress_snapshot`，一次读取状态、行数、耗时等公开字段，再释放锁发送响应。运行中按当前时间计算耗时，结束后用 `finished_at` 固定耗时。内部文件路径留在服务端。
+
+浏览器原先每 800 毫秒发起一次请求，慢响应可能晚于完成响应到达，覆盖下载入口。深度导出和批量现在共用 `submitExport`。提交开始即登记 `activeExport`，`pollProgress` 处理完上次响应，再等待 800 毫秒请求下一次进度。只有当前任务可以更新面板、处理取消失败或解除忙碌状态。
+
+取消期间继续等待终态，运行中响应不会撤掉「取消中」提示。收到 `done` 后保留 `downloadTaskId` 供下载，收到 `error` 后显示失败，两者都结束轮询。回归见 `test_progress_snapshot_stops_elapsed_time_and_excludes_private_fields` 和 `test_export_and_batch_share_serial_progress_polling`。
 
 ### DEC-019 下载窗口从任务完成时算起
 
@@ -309,12 +426,13 @@ Web 的导出和批量共用 `_export_tasks`。在同一把 `_export_lock` 下�
 
 先运行与决策对应的测试，再按 [仓库检查命令](../AGENTS.md#commands) 执行语法检查和完整离线测试。使用临时配置和模拟响应，避免依赖真实账号。涉及页面时另做脚本语法检查和浏览器行为检查。
 
-以下两项是排查时可重放的场景，不能当作需要保持的特殊设计。
+以下场景需在浏览器中使用模拟响应重放。
 
 | 场景 | 观察点 |
 | --- | --- |
-| FOFA 模拟响应分别为 `{}` 和 `{"size": 0, "results": []}` | 当前 `FofaClient.search` 会将缺字段的对象也解释成零结果。核对服务返回约定，并检查再次预览是否复用缓存。保留合法零结果的正常行为 |
-| 同一任务先收到完成响应，后收到较早的运行中响应 | 已观察到 `pollProgress` 会让界面退回进行中并丢失下载入口。回归目标是保持已完成状态和下载入口，旧任务的响应也不能停止新任务的轮询 |
+| 分别用 `{}` 和 `{"size": 0, "results": []}` 模拟 FOFA 响应，每组重复查询两次 | 前者两次都报错，后者第二次命中缓存。旧版零结果须重新核实一次 |
+| 延迟首个进度响应超过两个轮询间隔，再依次返回运行中和完成 | 同时最多一个进度请求。完成后轮询停止，三个下载按钮都使用完成任务的编号 |
+| 保存并取消，先返回运行中再返回部分完成，下一任务开始后才返回旧取消请求的错误 | 运行中响应保留「取消中」提示，部分完成可以下载。旧错误不影响新任务的面板和轮询 |
 
 ### 记录规则
 
