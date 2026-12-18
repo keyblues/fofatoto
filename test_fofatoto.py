@@ -35,6 +35,20 @@ from unittest import mock
 import fofatoto
 
 
+def _isolated_export_manager():
+    return mock.patch.object(fofatoto, "_export_manager", fofatoto._ExportTaskManager())
+
+
+def _isolated_account_cache():
+    """独立的缓存和保护限额，离开测试或子用例时恢复原实例。"""
+    return mock.patch.object(fofatoto, "_account_cache", fofatoto._AccountInfoCache())
+
+
+def _outbound_url(value) -> str:
+    """提取 urlopen 收到的 URL；生产请求使用带 User-Agent 的 Request。"""
+    return value.full_url if isinstance(value, urllib.request.Request) else value
+
+
 def make_result(**kwargs) -> fofatoto.FofaResult:
     return fofatoto.FofaResult(**kwargs)
 
@@ -567,7 +581,7 @@ class SearchUrlAndParseTest(unittest.TestCase):
         captured = {}
 
         def fake_urlopen(url, timeout=None):
-            captured["url"] = url
+            captured["url"] = _outbound_url(url)
             return FakeResponse(payload)
 
         client = fofatoto.FofaClient("https://fofa.info", "abc+key=123")
@@ -618,7 +632,7 @@ class SearchUrlAndParseTest(unittest.TestCase):
         ):
             with (
                 self.subTest(payload=payload),
-                mock.patch.object(fofatoto, "_note_quota_used") as note,
+                mock.patch.object(fofatoto._account_cache, "note_usage") as note,
                 mock.patch.object(fofatoto, "_sleep_interruptible") as sleep,
             ):
                 with self.assertRaisesRegex(fofatoto.FofaAPIError, "FOFA.*响应") as raised:
@@ -629,7 +643,7 @@ class SearchUrlAndParseTest(unittest.TestCase):
 
     def test_fofa_explicit_empty_page_and_string_rows_remain_valid(self):
         for total in (0, 5):
-            with self.subTest(total=total), mock.patch.object(fofatoto, "_note_quota_used") as note:
+            with self.subTest(total=total), mock.patch.object(fofatoto._account_cache, "note_usage") as note:
                 _, stats = self._search("host", {"size": total, "results": []})
                 self.assertEqual((stats.total, stats.results), (total, []))
                 note.assert_called_once_with(0, mock.ANY)
@@ -917,10 +931,41 @@ class SearchRetryTest(unittest.TestCase):
             self.assertNotIn(value, stdout.getvalue() + stderr.getvalue())
 
 
+class ApiRequestHeadersTest(unittest.TestCase):
+    """真实接口前置 WAF 会拒绝 Python-urllib 默认标识，所有 API 请求应自带客户端 UA。"""
+
+    def test_api_requests_send_json_accept_and_client_user_agent(self):
+        calls = []
+
+        def fake_urlopen(request, timeout=None):
+            if not isinstance(request, urllib.request.Request):
+                self.fail("API 请求需要传入 urllib.request.Request")
+            calls.append(request)
+            if "/openApi/" in request.full_url:
+                return FakeResponse({"code": 200, "data": {}})
+            if "/info/my" in request.full_url:
+                return FakeResponse({"isvip": True})
+            return FakeResponse({"error": False, "size": 0, "results": []})
+
+        expected_ua = f"fofatoto/{fofatoto.APP_VERSION}"
+        with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+            fofatoto.FofaClient("https://fofa.info", "test-key").get_usage()
+            fofatoto.FofaClient("https://fofa.info", "test-key").search("host=example.test")
+            fofatoto.HunterClient("https://hunter.qianxin.com", "test-key")._get(
+                "userInfo", {}, "获取用量失败"
+            )
+
+        self.assertEqual(len(calls), 3)
+        for request, host in zip(calls, ("fofa.info", "fofa.info", "hunter.qianxin.com")):
+            self.assertEqual(urllib.parse.urlparse(request.full_url).hostname, host)
+            self.assertEqual(request.get_header("User-agent"), expected_ua)
+            self.assertEqual(request.get_header("Accept"), "application/json")
+            self.assertNotIn("Python-urllib", expected_ua)
+
+
 class FofaBudgetTest(unittest.TestCase):
     def setUp(self):
-        fofatoto._reset_account_info_state()
-        self.addCleanup(fofatoto._reset_account_info_state)
+        self.enterContext(_isolated_account_cache())
         self.client = fofatoto.FofaClient("https://example.invalid", "budget-test-key")
         self.urlopen = self.enterContext(mock.patch.object(urllib.request, "urlopen"))
         self.sleep = self.enterContext(mock.patch.object(fofatoto, "_sleep_interruptible"))
@@ -975,6 +1020,7 @@ class FofaBudgetTest(unittest.TestCase):
 
     def test_first_usage_read_accounts_for_queries_finished_while_waiting(self):
         def respond(url, timeout=None):
+            url = _outbound_url(url)
             if "/info/my" in url:
                 self.client.search("mock", fields="host", size=1)
                 return FakeResponse({"remain_api_query": 10, "remain_api_data": 1})
@@ -988,8 +1034,7 @@ class FofaBudgetTest(unittest.TestCase):
 
     def test_positive_point_signal_keeps_rows_and_blocks_only_this_credential(self):
         for name in ("consumed_fpoint", "required_fpoints"):
-            with self.subTest(name=name):
-                fofatoto._reset_account_info_state()
+            with self.subTest(name=name), _isolated_account_cache():
                 self.urlopen.return_value = FakeResponse({"size": 1, "results": ["example.test"], name: "0.5"})
                 stats = self.client.search("mock", fields="host", size=1)
                 self.assertEqual([r.host for r in stats.results], ["example.test"])
@@ -1014,8 +1059,7 @@ class FofaBudgetTest(unittest.TestCase):
 
     def test_billing_and_permission_errors_take_priority_over_retries(self):
         for message in ("额度已用尽，请稍候重试", "权限不足，服务错误", "F 点不足，try again"):
-            with self.subTest(message=message):
-                fofatoto._reset_account_info_state()
+            with self.subTest(message=message), _isolated_account_cache():
                 self.urlopen.reset_mock()
                 self.urlopen.return_value = FakeResponse({"error": True, "errmsg": message + self.client.key})
                 with self.assertRaises(fofatoto.FofaQueryBlocked) as raised:
@@ -1023,7 +1067,7 @@ class FofaBudgetTest(unittest.TestCase):
                 self.assertNotIn(self.client.key, str(raised.exception))
                 self.urlopen.assert_called_once()
                 self.sleep.assert_not_called()
-        fofatoto._reset_account_info_state()
+        self.enterContext(_isolated_account_cache())
         body = io.BytesIO(b'{"required_fpoints": 1}')
         self.urlopen.side_effect = urllib.error.HTTPError("https://example.invalid", 429, "retry", {}, body)
         with self.assertRaises(fofatoto.FofaQueryBlocked):
@@ -1049,8 +1093,7 @@ class FofaBudgetTest(unittest.TestCase):
 
     def test_deep_export_stops_on_probe_or_later_billing_signal(self):
         for charged_page in (1, 2):
-            with self.subTest(charged_page=charged_page):
-                fofatoto._reset_account_info_state()
+            with self.subTest(charged_page=charged_page), _isolated_account_cache():
                 self.urlopen.reset_mock()
                 self.urlopen.side_effect = [
                     FakeResponse({"size": 4, "results": [["example.test", "2026-01-01 00:00:00"]] * n,
@@ -1080,6 +1123,7 @@ class SearchAllEfficientCursorTest(unittest.TestCase):
     def _call(url: str) -> tuple[str, str]:
         from urllib.parse import parse_qs, urlparse
 
+        url = _outbound_url(url)
         params = parse_qs(urlparse(url).query)
         query = base64.b64decode(params["qbase64"][0]).decode()
         return query, params["size"][0]
@@ -1191,6 +1235,7 @@ class SearchAllEfficientSmallTargetTest(unittest.TestCase):
     def _size(url: str) -> str:
         from urllib.parse import parse_qs, urlparse
 
+        url = _outbound_url(url)
         return parse_qs(urlparse(url).query)["size"][0]
 
     def _run(self, total: int, rows: list, max_size: int = 0):
@@ -1279,46 +1324,148 @@ class ExportLimitTest(unittest.TestCase):
 
 
 class ExportTaskTest(unittest.TestCase):
+    def setUp(self):
+        self.manager = self.enterContext(_isolated_export_manager())
+
     def _add_task(self, **overrides):
         task = fofatoto.ExportTask(task_id=overrides.pop("task_id", "t1"), **overrides)
-        with fofatoto._export_lock:
-            fofatoto._export_tasks[task.task_id] = task
-        self.addCleanup(
-            lambda: fofatoto._export_tasks.pop(task.task_id, None)
-        )
+        self.assertTrue(self.manager.register(task))
         return task
 
     def test_running_task_guard(self):
-        with fofatoto._export_lock:
-            self.assertFalse(fofatoto._has_running_export_task())
-        task = self._add_task(status="running")
-        with fofatoto._export_lock:
-            self.assertTrue(fofatoto._has_running_export_task())
-        task.cancelled = True
-        with fofatoto._export_lock:
-            self.assertFalse(fofatoto._has_running_export_task())
+        self.assertFalse(self.manager.busy())
+        task = self._add_task()
+        self.assertTrue(self.manager.busy())
+        self.manager.cancel(task.task_id)
+        self.assertFalse(self.manager.busy())
 
     def test_done_task_not_counted(self):
         self._add_task(status="done")
-        with fofatoto._export_lock:
-            self.assertFalse(fofatoto._has_running_export_task())
+        self.assertFalse(self.manager.busy())
+
+    def test_concurrent_submissions_share_one_slot(self):
+        barrier = threading.Barrier(2)
+
+        def submit(kind):
+            barrier.wait(timeout=3)
+            return self.manager.submit(fofatoto.ExportTask(kind, kind=kind), lambda: None, ())
+
+        with mock.patch.object(self.manager, "_start_thread") as start, ThreadPoolExecutor(2) as pool:
+            accepted = list(pool.map(submit, ("export", "batch")))
+        self.assertEqual(sum(accepted), 1)
+        start.assert_called_once()
+        for kind, ok in zip(("export", "batch"), accepted):
+            self.assertEqual(self.manager.snapshot(kind) is not None, ok)
+        self.assertFalse(fofatoto._ExportTaskManager().busy())
+
+    def test_cancel_releases_slot_and_late_callbacks_cannot_change_finished_task(self):
+        self._add_task(task_id="old")
+        on_progress = self.manager.progress_callback("old")
+        handler = object.__new__(fofatoto.FofaWebHandler)
+        handler._send_json = mock.Mock()
+        handler._handle_cancel(urllib.parse.urlparse("/api/progress/cancel?task_id=old"))
+        handler._send_json.assert_called_once_with({"success": True})
+        self.assertTrue(self.manager.cancel_check("old")())
+        self._add_task(task_id="new", kind="batch")
+        artifact = mock.Mock()
+        self.manager.finish("old", "done", fetched=2, artifact=artifact)
+        snapshot = self.manager.snapshot("old")
+        self.assertTrue(snapshot["partial"])
+        on_progress({"event": fofatoto.EVENT_PROGRESS, "fetched": 9})
+        self.manager.finish("old", "error", error="late")
+        self.manager.cancel("old", discard=True)
+        self.assertEqual(self.manager.snapshot("old"), snapshot)
+        with self.manager.download("old") as result:
+            self.assertEqual(result, ("done", artifact))
+        self.assertTrue(self.manager.busy())
+        self.assertEqual(self.manager.snapshot("new")["status"], "running")
+        self.assertFalse(self.manager.cancel_check("new")())
+
+    def test_cancelled_progress_keeps_single_and_batch_accounting_order(self):
+        single = self._add_task()
+        self.manager.cancel(single.task_id)
+        batch = self._add_task(task_id="batch", kind="batch")
+        self.manager.cancel(batch.task_id)
+        single_event = self.manager.progress_callback(single.task_id)
+        batch_event = self.manager.batch_progress_callback(batch.task_id, 2, 3, 4, 6)
+        state = {"event": fofatoto.EVENT_PROGRESS, "fetched": 2, "total_quota_used": 3}
+        for callback in (single_event, batch_event):
+            with self.assertRaises(KeyboardInterrupt):
+                callback(state)
+        self.assertEqual((single.fetched, single.total_quota_used), (2, 3))
+        self.assertEqual((batch.fetched, batch.total_quota_used), (0, 0))
+        batch_event({**state, "event": fofatoto.EVENT_DONE})
+        self.assertEqual((batch.fetched, batch.total_quota_used), (6, 9))
+        self.manager.cancel(batch.task_id, discard=True)
+        with self.assertRaises(KeyboardInterrupt):
+            batch_event({"event": fofatoto.EVENT_DONE})
+
+    def test_discard_cannot_be_reversed_and_removes_files_outside_lock(self):
+        self._add_task()
+        self.manager.cancel("t1", discard=True)
+        self.manager.cancel("t1", discard=False)
+        artifact = mock.Mock()
+        artifact.close.side_effect = lambda: self.assertFalse(self.manager._lock.locked())
+        self.manager.finish("t1", "done", fetched=1, artifact=artifact)
+        artifact.close.assert_called_once_with()
+        with self.manager.download("t1") as result:
+            self.assertEqual(result, ("error", None))
+
+    def test_download_checks_status_and_format_before_sending_outside_lock(self):
+        handler = object.__new__(fofatoto.FofaWebHandler)
+        handler._send_error = mock.Mock()
+        handler._send_file = mock.Mock(side_effect=lambda *_: self.assertFalse(self.manager._lock.locked()))
+        request = urllib.parse.urlparse("/api/export/download?task_id=t1")
+        handler._handle_export_download(request)
+        self.assertEqual(handler._send_error.call_args.args[1], 404)
+        self._add_task()
+        handler._handle_export_download(request)
+        handler._send_error.assert_called_with("Export not ready", 404)
+        artifact = mock.Mock()
+        artifact.name = "test"
+        artifact.render.side_effect = lambda *_: self.assertFalse(self.manager._lock.locked())
+        self.manager.finish("t1", "done", artifact=artifact)
+        handler._handle_export_download(urllib.parse.urlparse(request.geturl() + "&format=rows"))
+        handler._send_error.assert_called_with("不支持的下载格式", 404)
+        handler._send_file.assert_not_called()
+        artifact.render.assert_not_called()
+        handler._handle_export_download(request)
+        handler._send_file.assert_called_once_with(mock.ANY, "test.csv")
+        artifact.render.assert_called_once_with("csv", mock.ANY)
+        self.assertTrue(handler._send_file.call_args.args[0].closed)
+
+    def test_cleanup_timer_can_stop_and_restart_without_reusing_stop_signal(self):
+        self.addCleanup(self.manager.stop_cleanup)
+        self.manager.start_cleanup()
+        first = self.manager._cleanup_thread
+        self.manager.start_cleanup()
+        self.assertIs(self.manager._cleanup_thread, first)
+        self.manager.stop_cleanup()
+        self.manager.start_cleanup()
+        second = self.manager._cleanup_thread
+        self.assertIsNot(first, second)
+        first.join(timeout=2)
+        self.assertFalse(first.is_alive())
+        self.assertTrue(second.is_alive())
+        self.manager.stop_cleanup()
+        second.join(timeout=2)
+        self.assertFalse(second.is_alive())
 
     def test_finish_export_task_sets_fields_and_finished_at(self):
-        self._add_task(status="running")
-        fofatoto._finish_export_task("t1", "error", error="boom", progress=0.5)
-        task = fofatoto._export_tasks["t1"]
+        task = self._add_task()
+        self.manager.finish("t1", "error", error="boom", progress=0.5)
         self.assertEqual(task.status, "error")
         self.assertEqual(task.error, "boom")
         self.assertEqual(task.progress, 0.5)
         self.assertGreater(task.finished_at, 0)
 
     def test_progress_snapshot_stops_elapsed_time_and_excludes_private_fields(self):
-        task = self._add_task(created_at=100, fetched=1, output_files={"csv": "private-path"})
+        task = self._add_task(created_at=100, fetched=1, artifact=mock.Mock())
         handler = object.__new__(fofatoto.FofaWebHandler)
         snapshots = []
 
         def capture(payload):
-            self.assertFalse(fofatoto._export_lock.locked())
+            self.assertFalse(self.manager._lock.locked())
             self.assertTrue(payload["success"])
             snapshots.append(payload["data"])
 
@@ -1327,7 +1474,7 @@ class ExportTaskTest(unittest.TestCase):
         with mock.patch.object(fofatoto.time, "time", return_value=105) as now:
             handler._handle_progress(parsed)
             now.return_value = 110
-            fofatoto._finish_export_task(task.task_id, "done", fetched=3, partial=True)
+            self.manager.finish(task.task_id, "done", fetched=3, partial=True)
             now.return_value = 250
             handler._handle_progress(parsed)
         self.assertEqual(
@@ -1335,51 +1482,58 @@ class ExportTaskTest(unittest.TestCase):
             [("running", 5, 1, False), ("done", 10, 3, True)],
         )
         for snapshot in snapshots:
-            self.assertTrue({"output_files", "cancelled", "discard"}.isdisjoint(snapshot))
+            self.assertTrue({"artifact", "downloads", "cancelled", "discard"}.isdisjoint(snapshot))
 
     def test_start_export_thread_failure_finishes_task(self):
         # start() 抛错（如线程资源耗尽）时，已注册的 running 任务必须
         # 被置为终态，否则会永久卡住并发守卫
-        self._add_task(status="running")
+        task = fofatoto.ExportTask("t1")
         with mock.patch.object(
             fofatoto.threading.Thread, "start", side_effect=RuntimeError("no thread")
         ):
             with self.assertRaises(RuntimeError):
-                fofatoto._start_export_thread("t1", lambda: None, ())
-        task = fofatoto._export_tasks["t1"]
+                self.manager.submit(task, lambda: None, ())
         self.assertEqual(task.status, "error")
         self.assertEqual(task.error, "任务线程启动失败")
         self.assertGreater(task.finished_at, 0)
-        with fofatoto._export_lock:
-            self.assertFalse(fofatoto._has_running_export_task())
+        self.assertFalse(self.manager.busy())
 
     def test_cleanup_anchors_to_finished_at(self):
         # 运行超过 TTL 的长任务：完成后仍应保留满 30 分钟
         task = self._add_task(
             status="done", created_at=time.time() - 4000, finished_at=time.time() - 60
         )
-        fofatoto._cleanup_export_tasks()
-        self.assertIn("t1", fofatoto._export_tasks)
+        self.manager.cleanup()
+        self.assertIsNotNone(self.manager.snapshot("t1"))
         task.finished_at = time.time() - 4000
-        fofatoto._cleanup_export_tasks()
-        self.assertNotIn("t1", fofatoto._export_tasks)
+        self.manager.cleanup()
+        self.assertIsNone(self.manager.snapshot("t1"))
 
     def test_cleanup_removes_expired_and_files(self):
-        fd, tmp_name = tempfile.mkstemp(suffix=".csv")
-        os.close(fd)  # Windows 下句柄未关闭会阻止 unlink
-        tmp = Path(tmp_name)
-        tmp.write_text("x", encoding="utf-8")
-        self._add_task(
-            status="done", created_at=time.time() - 4000, output_files={"csv": str(tmp)}
-        )
-        fofatoto._cleanup_export_tasks()
-        self.assertNotIn("t1", fofatoto._export_tasks)
-        self.assertFalse(tmp.exists())
+        artifact = fofatoto._prepare_web_export("fofa_export", [], "ip")
+        self.addCleanup(artifact.close)
+        self._add_task(status="done", created_at=time.time() - 4000, artifact=artifact)
+        self.manager.cleanup()
+        self.assertIsNone(self.manager.snapshot("t1"))
+        self.assertTrue(artifact._source.closed)
+
+    def test_expiry_during_download_closes_only_after_last_reader(self):
+        artifact = mock.Mock()
+        artifact.close.side_effect = lambda: self.assertFalse(self.manager._lock.locked())
+        self._add_task(status="done", finished_at=time.time() - 4000, artifact=artifact)
+        with self.manager.download("t1") as first:
+            with self.manager.download("t1") as second:
+                self.assertEqual(first, second)
+                self.manager.cleanup()
+                with self.manager.download("t1") as expired:
+                    self.assertEqual(expired, (None, None))
+            artifact.close.assert_not_called()
+        artifact.close.assert_called_once_with()
 
     def test_cleanup_keeps_fresh_tasks(self):
         self._add_task(status="done", created_at=time.time())
-        fofatoto._cleanup_export_tasks()
-        self.assertIn("t1", fofatoto._export_tasks)
+        self.manager.cleanup()
+        self.assertIsNotNone(self.manager.snapshot("t1"))
 
 
 class SharedExportTest(unittest.TestCase):
@@ -1391,13 +1545,15 @@ class SharedExportTest(unittest.TestCase):
         self.pause = self.enterContext(mock.patch.object(fofatoto, "_sleep_interruptible"))
         self.stdout = self.enterContext(mock.patch.object(sys, "stdout", io.StringIO()))
         self.stderr = self.enterContext(mock.patch.object(sys, "stderr", io.StringIO()))
-        self.write = self.enterContext(mock.patch.object(fofatoto, "_write_web_exports", return_value={}))
+        self.write = self.enterContext(mock.patch.object(fofatoto, "_prepare_web_export"))
         self.export = self.enterContext(mock.patch.object(fofatoto, "export_results"))
+        self.manager = self.enterContext(_isolated_export_manager())
+        self.task_count = 0
 
     def _task(self, kind="batch"):
-        task = fofatoto.ExportTask(task_id="shared-" + kind, kind=kind)
-        fofatoto._export_tasks[task.task_id] = task
-        self.addCleanup(fofatoto._export_tasks.pop, task.task_id, None)
+        self.task_count += 1
+        task = fofatoto.ExportTask(task_id=f"shared-{kind}-{self.task_count}", kind=kind)
+        self.assertTrue(self.manager.register(task))
         return task
 
     def _args(self, limit):
@@ -1441,11 +1597,10 @@ class SharedExportTest(unittest.TestCase):
         rows = [make_result(host=f"row-{i}.example") for i in range(9)]
 
         def run_inline(task_id, target, args):
-            self.addCleanup(fofatoto._export_tasks.pop, task_id, None)
             target(*args)
 
         with (
-            mock.patch.object(fofatoto, "_start_export_thread", run_inline),
+            mock.patch.object(fofatoto._export_manager, "_start_thread", run_inline),
             mock.patch.object(client, "search", side_effect=[
                 fofatoto.SearchStats(total=10, results=rows[:1]),
                 fofatoto.SearchStats(total=10, results=rows),
@@ -1453,13 +1608,13 @@ class SharedExportTest(unittest.TestCase):
         ):
             self.handler._handle_export()
         task_id = self.handler._send_json.call_args.args[0]["task_id"]
-        task = fofatoto._export_tasks[task_id]
+        task = self.manager.snapshot(task_id)
         self.assertEqual([call.kwargs["size"] for call in requests.call_args_list], [1, 9])
         for call in requests.call_args_list:
             self.assertTrue(call.kwargs["full"])
             self.assertTrue(callable(call.kwargs["cancel_check"]))
-        self.assertEqual((task.status, task.total_quota_used), ("done", 10))
-        self.assertEqual((task.total_estimated, task.target_count, task.fetched), (10, 9, 9))
+        self.assertEqual((task["status"], task["total_quota_used"]), ("done", 10))
+        self.assertEqual((task["total_estimated"], task["target_count"], task["fetched"]), (10, 9, 9))
         self.write.assert_called_once_with("fofa_export", rows, "host")
 
     def test_cli_full_and_dedup_fields_apply_to_each_request_only(self):
@@ -1530,7 +1685,7 @@ class SharedExportTest(unittest.TestCase):
             fofatoto.run_batch_search(self.client, ["first"], self._args(1))
         self.client.reset_mock()
         task = self._task()
-        task.cancelled = True
+        self.manager.cancel(task.task_id)
         plan = fofatoto._ExportPlan(fields="host", max_size=1)
         self.handler._run_batch_task(task.task_id, self.client, ["first"], plan)
         self.client.search.assert_not_called()
@@ -1559,20 +1714,19 @@ class SharedExportTest(unittest.TestCase):
             "max_size": -4, "full": True,
         })
         self.client.search_all_efficient.return_value = fofatoto.SearchStats()
-        with mock.patch.object(fofatoto, "_start_export_thread") as start:
+        with mock.patch.object(fofatoto._export_manager, "_start_thread") as start:
             for first, second in (("export", "batch"), ("batch", "export")):
                 with self.subTest(first=first):
                     start.reset_mock()
                     self.client.reset_mock()
                     getattr(self.handler, "_handle_" + first)()
                     task_id, run, args = start.call_args.args
-                    self.addCleanup(fofatoto._export_tasks.pop, task_id, None)
-                    self.assertEqual(fofatoto._export_tasks[task_id].kind, first)
+                    self.assertEqual(self.manager.snapshot(task_id)["kind"], first)
                     getattr(self.handler, "_handle_" + second)()
                     start.assert_called_once()
                     self.assertIn("已有导出任务", self.handler._send_json.call_args.args[0]["error"])
                     run(*args)
-                    self.assertEqual(fofatoto._export_tasks[task_id].status, "done")
+                    self.assertEqual(self.manager.snapshot(task_id)["status"], "done")
                     options = self.client.search_all_efficient.call_args.kwargs
                     self.assertEqual(options["max_size"], 0)
                     self.assertNotIn("fill_percent", options)
@@ -1581,6 +1735,9 @@ class SharedExportTest(unittest.TestCase):
 
 
 class BatchPerTargetLimitTest(unittest.TestCase):
+    def setUp(self):
+        self.manager = self.enterContext(_isolated_export_manager())
+
     def _run(
         self, task_id, max_size, search_side_effect=None, deep_side_effect=None,
         sleep_side_effect=None, write_error=None,
@@ -1591,14 +1748,11 @@ class BatchPerTargetLimitTest(unittest.TestCase):
         if deep_side_effect is not None:
             client.search_all_efficient.side_effect = deep_side_effect
         handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
-        with fofatoto._export_lock:
-            fofatoto._export_tasks[task_id] = fofatoto.ExportTask(
-                task_id=task_id, kind="batch"
-            )
-        self.addCleanup(lambda: fofatoto._export_tasks.pop(task_id, None))
-        write_mock = mock.Mock(return_value={"csv": "x"}, side_effect=write_error)
+        self.task = fofatoto.ExportTask(task_id=task_id, kind="batch")
+        self.assertTrue(self.manager.register(self.task))
+        write_mock = mock.Mock(side_effect=write_error)
         with (
-            mock.patch.object(fofatoto, "_write_web_exports", write_mock),
+            mock.patch.object(fofatoto, "_prepare_web_export", write_mock),
             mock.patch.object(fofatoto, "_sleep_interruptible", side_effect=sleep_side_effect),
         ):
             handler._run_batch_task(
@@ -1627,7 +1781,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
         client = self._run("batch-cap", 100, search_side_effect=fake_search)
         self.assertEqual(seen, [("host=a.com", 100), ("host=b.com", 100)])
         client.search_all_efficient.assert_not_called()
-        task = fofatoto._export_tasks["batch-cap"]
+        task = self.task
         self.assertEqual(task.status, "done")
         self.assertEqual(task.fetched, 2)
 
@@ -1647,13 +1801,13 @@ class BatchPerTargetLimitTest(unittest.TestCase):
             raise fofatoto.FofaAPIError("API 错误")
 
         self._run("batch-all-fail", 100, search_side_effect=fake_search)
-        task = fofatoto._export_tasks["batch-all-fail"]
+        task = self.task
         self.assertEqual(task.status, "error")
         self.assertEqual(task.error, "全部目标查询失败")
         self.assertEqual(task.failed_count, 2)
         self.assertEqual(task.fetched, 0)
         self.assertFalse(task.partial)
-        self.assertEqual(task.output_files, {})
+        self.assertIsNone(task.artifact)
         self.write_mock.assert_not_called()
 
     def test_budget_stop_ends_web_batch_and_preserves_partial_results(self):
@@ -1661,7 +1815,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
         client = self._run("blocked", 100, search_side_effect=blocked)
         client.search.assert_called_once()
         self.write_mock.assert_not_called()
-        task = fofatoto._export_tasks["blocked"]
+        task = self.task
         self.assertEqual((task.status, task.error), ("error", str(blocked)))
         partial = self._stats("mock")
         partial.partial = True
@@ -1669,7 +1823,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
         client = self._run("partial", 0, deep_side_effect=[partial])
         client.search_all_efficient.assert_called_once()
         self.write_mock.assert_called_once()
-        task = fofatoto._export_tasks["partial"]
+        task = self.task
         self.assertEqual((task.status, task.fetched, task.partial), ("done", 1, True))
         self.assertEqual(task.message, partial.partial_error)
 
@@ -1680,7 +1834,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
             return self._stats(query)
 
         self._run("batch-partial", 100, search_side_effect=fake_search)
-        task = fofatoto._export_tasks["batch-partial"]
+        task = self.task
         self.assertEqual(task.status, "done")
         self.assertTrue(task.partial)
         self.assertEqual(task.failed_count, 1)
@@ -1692,7 +1846,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
             return fofatoto.SearchStats(total=0, unique_ips=0, results=[])
 
         self._run("batch-empty-ok", 100, search_side_effect=fake_search)
-        task = fofatoto._export_tasks["batch-empty-ok"]
+        task = self.task
         self.assertEqual(task.status, "done")
         self.assertFalse(task.partial)
         self.assertEqual(task.failed_count, 0)
@@ -1705,7 +1859,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
             return fofatoto.SearchStats(total=0, unique_ips=0, results=[])
 
         self._run("batch-mixed-empty", 100, search_side_effect=fake_search)
-        task = fofatoto._export_tasks["batch-mixed-empty"]
+        task = self.task
         self.assertEqual(task.status, "done")
         self.assertTrue(task.partial)
         self.assertEqual(task.failed_count, 1)
@@ -1722,7 +1876,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
             )
 
         self._run("batch-single-quota", 100, search_side_effect=search)
-        task = fofatoto._export_tasks["batch-single-quota"]
+        task = self.task
         self.assertEqual(task.total_quota_used, 5)
         self.assertEqual(task.fetched, 5)
 
@@ -1737,7 +1891,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
                 "target_count": 1,
                 "total_quota_used": quota,
             })
-            task = fofatoto._export_tasks["batch-deep-quota"]
+            task = self.task
             observed.append((task.current_target, task.progress, task.total_quota_used))
             return fofatoto.SearchStats(
                 results=[make_result(host=query)], total_quota_used=quota,
@@ -1745,7 +1899,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
 
         self._run("batch-deep-quota", 0, deep_side_effect=deep)
         self.assertEqual(observed, [(1, 0.5, 2), (2, 0.99, 5)])
-        self.assertEqual(fofatoto._export_tasks["batch-deep-quota"].total_quota_used, 5)
+        self.assertEqual(self.task.total_quota_used, 5)
 
     def test_empty_deep_target_includes_probe_quota(self):
         def deep(query, **kwargs):
@@ -1756,7 +1910,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
             )
 
         self._run("batch-empty-quota", 0, deep_side_effect=deep)
-        self.assertEqual(fofatoto._export_tasks["batch-empty-quota"].total_quota_used, 3)
+        self.assertEqual(self.task.total_quota_used, 3)
 
     def test_failed_target_keeps_completed_target_quota(self):
         def search(query, **kwargs):
@@ -1767,7 +1921,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
             )
 
         self._run("batch-failed-quota", 100, search_side_effect=search)
-        task = fofatoto._export_tasks["batch-failed-quota"]
+        task = self.task
         self.assertTrue(task.partial)
         self.assertEqual(task.total_quota_used, 1)
 
@@ -1778,7 +1932,7 @@ class BatchPerTargetLimitTest(unittest.TestCase):
             return stats
 
         self._run("batch-deep-partial", 0, deep_side_effect=deep)
-        task = fofatoto._export_tasks["batch-deep-partial"]
+        task = self.task
         self.assertEqual(task.status, "done")
         self.assertTrue(task.partial)
         self.assertEqual(task.fetched, 2)
@@ -1791,20 +1945,18 @@ class BatchPerTargetLimitTest(unittest.TestCase):
 
                 def search(query, **kwargs):
                     if query == "host=b.com":
-                        task = fofatoto._export_tasks[task_id]
-                        task.cancelled = True
-                        task.discard = discard
+                        self.manager.cancel(task_id, discard=discard)
                     return fofatoto.SearchStats(
                         results=[make_result(host=query)], total_quota_used=1,
                     )
 
                 self._run(task_id, 100, search_side_effect=search)
-                task = fofatoto._export_tasks[task_id]
+                task = self.task
                 self.assertEqual(task.total_quota_used, 2)
                 if discard:
                     self.assertEqual(task.status, "error")
                     self.assertEqual(task.error, "已取消")
-                    self.assertEqual(task.output_files, {})
+                    self.assertIsNone(task.artifact)
                     self.write_mock.assert_not_called()
                 else:
                     self.assertEqual(task.status, "done")
@@ -1818,57 +1970,51 @@ class BatchPerTargetLimitTest(unittest.TestCase):
             search_side_effect=lambda query, **kwargs: self._stats(query),
             sleep_side_effect=KeyboardInterrupt(), write_error=OSError("disk full"),
         )
-        task = fofatoto._export_tasks["batch-cancel-write-fail"]
+        task = self.task
         self.assertEqual(task.status, "error")
         self.assertIn("disk full", task.error)
         self.assertGreater(task.finished_at, 0)
-        with fofatoto._export_lock:
-            self.assertFalse(fofatoto._has_running_export_task())
+        self.assertFalse(self.manager.busy())
 
 
 class ExportCancellationTest(unittest.TestCase):
     def test_cancel_during_file_write_honors_save_and_discard(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            for kind in ("export", "batch"):
-                for has_results, discard in ((True, False), (True, True), (False, False)):
-                    with self.subTest(kind=kind, has_results=has_results, discard=discard):
-                        task_id = f"write-cancel-{kind}-{has_results}-{discard}"
-                        task = fofatoto.ExportTask(task_id=task_id, kind=kind)
-                        fofatoto._export_tasks[task_id] = task
-                        self.addCleanup(fofatoto._export_tasks.pop, task_id, None)
-                        client = mock.Mock()
-                        client.search_all_efficient.return_value = fofatoto.SearchStats(
-                            results=[make_result(host="a.example")] if has_results else [],
-                            total_quota_used=2,
-                        )
-                        handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
-                        path = Path(tmp) / f"{task_id}.csv"
+        manager = self.enterContext(_isolated_export_manager())
+        for kind in ("export", "batch"):
+            for has_results, discard in ((True, False), (True, True), (False, False)):
+                with self.subTest(kind=kind, has_results=has_results, discard=discard):
+                    task_id = f"write-cancel-{kind}-{has_results}-{discard}"
+                    task = fofatoto.ExportTask(task_id=task_id, kind=kind)
+                    self.assertTrue(manager.register(task))
+                    client = mock.Mock()
+                    client.search_all_efficient.return_value = fofatoto.SearchStats(
+                        results=[make_result(host="a.example")] if has_results else [],
+                        total_quota_used=2,
+                    )
+                    handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
+                    artifact = mock.Mock()
 
-                        def write(*args):
-                            path.write_text(
-                                "host\na.example\n" if has_results else "host\n",
-                                encoding="utf-8",
-                            )
-                            task.cancelled = True
-                            task.discard = discard
-                            return {"csv": str(path)}
+                    def write(*args):
+                        manager.cancel(task_id, discard=discard)
+                        return artifact
 
-                        with mock.patch.object(fofatoto, "_write_web_exports", write):
-                            plan = fofatoto._ExportPlan(fields="host", max_size=0, force_deep=kind == "export")
-                            if kind == "export":
-                                handler._run_export_task(task_id, client, "q", plan)
-                            else:
-                                handler._run_batch_task(task_id, client, ["q"], plan)
-                        self.assertEqual(task.total_quota_used, 2)
-                        if discard or not has_results:
-                            self.assertEqual(task.status, "error")
-                            self.assertEqual(task.error, "已取消")
-                            self.assertEqual(task.output_files, {})
-                            self.assertFalse(path.exists())
+                    with mock.patch.object(fofatoto, "_prepare_web_export", write):
+                        plan = fofatoto._ExportPlan(fields="host", max_size=0, force_deep=kind == "export")
+                        if kind == "export":
+                            handler._run_export_task(task_id, client, "q", plan)
                         else:
-                            self.assertEqual(task.status, "done")
-                            self.assertTrue(task.partial)
-                            self.assertTrue(path.exists())
+                            handler._run_batch_task(task_id, client, ["q"], plan)
+                    self.assertEqual(task.total_quota_used, 2)
+                    if discard or not has_results:
+                        self.assertEqual(task.status, "error")
+                        self.assertEqual(task.error, "已取消")
+                        self.assertIsNone(task.artifact)
+                        artifact.close.assert_called_once_with()
+                    else:
+                        self.assertEqual(task.status, "done")
+                        self.assertTrue(task.partial)
+                        artifact.close.assert_not_called()
+                        self.assertIs(task.artifact, artifact)
 
 
 class BatchTargetNormalizeTest(unittest.TestCase):
@@ -1899,10 +2045,8 @@ class BatchTargetNormalizeTest(unittest.TestCase):
             holder["task_id"] = task_id
             holder["args"] = args
 
-        self.addCleanup(
-            lambda: fofatoto._export_tasks.pop(holder.get("task_id", ""), None)
-        )
-        with mock.patch.object(fofatoto, "_start_export_thread", fake_start):
+        self.manager = self.enterContext(_isolated_export_manager())
+        with mock.patch.object(fofatoto._export_manager, "_start_thread", fake_start):
             handler._handle_batch()
         return sent, holder
 
@@ -1914,8 +2058,8 @@ class BatchTargetNormalizeTest(unittest.TestCase):
         self.assertEqual(
             holder["args"][2], ['host="a.com"', 'host="b.com"']
         )
-        task = fofatoto._export_tasks[sent["task_id"]]
-        self.assertEqual(task.total_targets, 2)
+        task = self.manager.snapshot(sent["task_id"])
+        self.assertEqual(task["total_targets"], 2)
 
     def test_handle_batch_rejects_comment_only_targets(self):
         sent, holder = self._handle(["# comment", "  ", ""])
@@ -1941,11 +2085,12 @@ class ExporterTest(unittest.TestCase):
             self.assertEqual(existing.read_bytes(), b"keep")
             self.assertEqual([line.split(": ")[0] for line in out.getvalue().splitlines()],
                              ["[+] 已导出 CSV", "[+] 已导出 TXT", "[+] 已导出 JSON"])
-            with mock.patch.object(fofatoto, "_web_export_dir", return_value=root):
-                web = fofatoto._write_web_exports("web", rows, args.fields)
-            self.assertEqual(list(web), ["csv", "json", "txt"])
+            web = fofatoto._prepare_web_export("fofa_export", rows, args.fields)
+            self.addCleanup(web.close)
             for fmt, name in (("csv", "cli_1.csv"), ("txt", "cli.txt"), ("json", "cli.json")):
-                self.assertEqual((root / name).read_bytes(), Path(web[fmt]).read_bytes())
+                stream = io.BytesIO()
+                web.render(fmt, stream)
+                self.assertEqual((root / name).read_bytes(), stream.getvalue())
             self.assertEqual(len(json.loads((root / "cli.json").read_text(encoding="utf-8"))), 2)
             args.output, args.csv, args.txt = str(root / "single.JSON"), False, False
             fofatoto.export_results(rows, args)
@@ -2024,6 +2169,11 @@ class WebHtmlRenderTest(unittest.TestCase):
             "__HUNTER_DEFAULT_FIELDS_JSON__",
             "__AGGREGATE_FIELD_CATEGORIES_JSON__",
             "__AGGREGATE_DEFAULT_FIELDS_JSON__",
+            "__FOFA_PREVIEW_OPTIONS__",
+            "__HUNTER_PREVIEW_OPTIONS__",
+            "__AGGREGATE_PREVIEW_OPTIONS__",
+            "__WEB_RULES_JSON__",
+            "__WEB_QUERY_FIELDS_JSON__",
             "__COUNTRY_ZH_TO_CODE_JSON__",
             "__REGION_ZH_TO_EN_JSON__",
             "__CITY_ZH_TO_EN_JSON__",
@@ -2045,7 +2195,7 @@ class WebHtmlRenderTest(unittest.TestCase):
         self.assertIn('field==="source"&&td.classList.contains("src-cell")?(td.getAttribute("title")', html)
         popup_start = html.index('id="settingsPopup"')
         popup_end = html.index('id="logoutBtn"', popup_start)
-        self.assertNotIn("reloadAccountConfig", html[popup_start:popup_end])
+        self.assertNotIn("accountSession.reload", html[popup_start:popup_end])
         for select_id in ("instantHunterSize", "instantAggregateSize"):
             s_at = html.index(f'id="{select_id}"')
             s_end = html.index("</select>", s_at)
@@ -2054,10 +2204,7 @@ class WebHtmlRenderTest(unittest.TestCase):
             for opt in ("10", "20", "50", "100", "200", "500", "1000"):
                 self.assertIn(f'value="{opt}"', snippet)
         for marker in (
-            "FOFA_TO_HUNTER_QUERY_FIELDS",
-            "HUNTER_TO_FOFA_QUERY_FIELDS",
-            'component:"app.name"',
-            'url:{fofa:"host",hunter:"domain"}',
+            "QUERY_FIELDS[searchFormProvider][field]?.[queryEditorSyntax]",
             "function bindFieldDragSource(",
             "updateFieldDragTooltips()",
             "unsupportedDragFieldMessage(",
@@ -2080,21 +2227,47 @@ class WebHtmlRenderTest(unittest.TestCase):
         self.assertIn('id="batchMaxSize"', fofatoto.WEB_HTML_TEMPLATE)
         self.assertIn("max_size:maxSize", fofatoto.WEB_HTML_TEMPLATE)
 
-    def test_sort_and_exclude_keep_search_total(self):
+    def test_query_column_mapping_uses_canonical_syntax_and_preserves_native_exceptions(self):
+        html = fofatoto.render_web_html()
+        fields, _ = json.JSONDecoder().raw_decode(html.split("var QUERY_FIELDS=", 1)[1])
+        self.assertEqual(set(fields["hunter"]), fofatoto.HUNTER_FIELD_NAMES - {"updated_at"})
+        self.assertEqual(set(fields["aggregate"]), set(fofatoto.AGGREGATE_FIELD_MAP) - {
+            "component", "company", "updated_at",
+        })
+        self.assertEqual(set(fields["fofa"]), (set(fields["aggregate"]) - {"status_code"}) | {"host", "asn"})
+        for provider in ("fofa", "hunter", "aggregate"):
+            for column, names in fields[provider].items():
+                with self.subTest(provider=provider, column=column):
+                    if "fofa" in names:
+                        rule = fofatoto._QUERY_FIELDS_BY_SYNTAX["fofa"][names["fofa"]]
+                        self.assertEqual(names["hunter"], rule.hunter)
+                    else:
+                        self.assertEqual(provider, "hunter")
+        self.assertEqual(fields["fofa"]["domain"]["hunter"], "domain.suffix")
+        for provider in ("hunter", "aggregate"):
+            self.assertEqual(fields[provider]["domain"], {"fofa": "host", "hunter": "domain"})
+            self.assertEqual(fields[provider]["status_code"]["hunter"], "header.status_code")
+        self.assertEqual(fields["hunter"]["component"], {"hunter": "app.name"})
+        self.assertEqual(fields["hunter"]["company"], {"hunter": "icp.name"})
+        self.assertEqual(set(fields["booleans"]), {
+            "is_web", "is_risk_protocol", "icp.exception", "cert.is_expired", "is_ipv6",
+        })
+
+    def test_sort_filter_and_export_share_view_and_keep_original_stats(self):
         src = fofatoto.WEB_HTML_TEMPLATE
-        self.assertIn(
-            "currentMode=\"instant\",currentResults=[],currentTotal=0,", src
-        )
-        self.assertIn("currentTotal=(data.data&&data.data.total)||0", src)
-        self.assertIn("total:currentTotal", src)
-        self.assertNotIn("total:currentResults.length", src)
-        clear_at = src.find("function clearResults()")
-        self.assertGreater(clear_at, 0)
-        self.assertIn("currentTotal=0", src[clear_at:clear_at + 700])
+        self.assertIn("preview=createPreviewState(data,fromCache)", src)
+        self.assertIn("var rows=data?.results?.slice()||[]", src)
+        self.assertIn("preview.view=filteredPreviewRows()", src)
+        self.assertIn("var data=preview.data,rows=preview.view,cols=preview.columns", src)
+        self.assertIn('previewStat("总计",data.total||0,"accent",!preview.cached&&data.provider==="hunter"', src)
+        self.assertIn("var src=preview.view,cols=preview.columns", src)
+        clear = src[src.index("function clearResults()"):src.index("function updateShellHeight()")]
+        self.assertIn("preview=createPreviewState()", clear)
+        self.assertNotIn("previewRequest", clear)
 
     def test_preview_cache_checks_each_source_on_read_and_write(self):
         src = fofatoto.WEB_HTML_TEMPLATE
-        policy = src[src.index("function canCachePreview("):src.index("function readPreviewCache(")]
+        policy = src[src.index("function canCachePreview("):src.index("function createPreviewCache(")]
         self.assertIn('["fofa","hunter"].every(', policy)
         self.assertIn("complete(provider,source.total,source.returned)", policy)
         self.assertIn("returned>0||total===0", policy)
@@ -2131,6 +2304,45 @@ class WebHtmlRenderTest(unittest.TestCase):
             src,
         )
 
+    def test_preview_options_and_url_rules_follow_backend_constants(self):
+        with (
+            mock.patch.object(fofatoto, "HUNTER_PREVIEW_DEFAULT_SIZE", 25),
+            mock.patch.object(fofatoto, "HUNTER_PREVIEW_MAX_SIZE", 650),
+            mock.patch.object(fofatoto, "HUNTER_PAGE_MAX_SIZE", 75),
+        ):
+            html = fofatoto.render_web_html()
+            for provider, element, default, maximum in (
+                ("fofa", "instantSize", 100, 10000),
+                ("hunter", "instantHunterSize", 25, 650),
+                ("aggregate", "instantAggregateSize", 25, 650),
+            ):
+                select = html.split(f'<select id="{element}">', 1)[1].split("</select>", 1)[0]
+                options = re.findall(r'<option value="(\d+)"( selected)?>', select)
+                self.assertEqual([int(v) for v, selected in options if selected], [default])
+                self.assertEqual(max(int(v) for v, _ in options), maximum)
+                for value in (None, "bad", float("inf")):
+                    self.assertEqual(fofatoto._preview_size(value, provider), default)
+                self.assertEqual(fofatoto._preview_size(-1, provider), 1)
+                self.assertEqual(fofatoto._preview_size("99999", provider), maximum)
+            rules, _ = json.JSONDecoder().raw_decode(html.split("var WEB_RULES=", 1)[1])
+            self.assertEqual(rules["hunterPageSize"], 75)
+            self.assertIn("params.size>WEB_RULES.hunterPageSize", html)
+            self.assertEqual(rules["httpsPorts"], ["443", "8443", "4443"])
+            self.assertEqual(rules["defaultPorts"], {"http": "80", "https": "443"})
+
+    def test_icon_pair_limit_and_patterns_come_from_backend(self):
+        with mock.patch.object(fofatoto, "_ICON_PAIR_LIMIT", 1):
+            html = fofatoto.render_web_html()
+            rules, _ = json.JSONDecoder().raw_decode(html.split("var WEB_RULES=", 1)[1])
+            self.assertEqual(rules["iconPairs"], {
+                "limit": 1,
+                "hashPattern": fofatoto._ICON_HASH_RE.pattern,
+                "md5Pattern": fofatoto._ICON_MD5_RE.pattern,
+            })
+            forward, reverse = fofatoto._normalize_icon_pairs({"1": "a" * 32, "2": "b" * 32})
+            self.assertEqual(forward, {"1": "a" * 32})
+            self.assertEqual(reverse, {"a" * 32: "1"})
+
     def test_web_links_use_build_url_helper(self):
         """表格链接与即时预览 TXT 走同一个 buildUrl，规则与 Python build_url 对齐。"""
         src = fofatoto.WEB_HTML_TEMPLATE
@@ -2142,8 +2354,8 @@ class WebHtmlRenderTest(unittest.TestCase):
         helper = src[helper_at:rows_at]
         updater = src[node_at:preview_at]
         self.assertIn("function buildUrl(host,protocol,port)", helper)
-        self.assertIn('port==="443"||port==="8443"||port==="4443"', helper)
-        self.assertIn('(protocol==="http"&&port==="80")||(protocol==="https"&&port==="443")', helper)
+        self.assertIn("WEB_RULES.httpsPorts.includes(port)", helper)
+        self.assertIn("WEB_RULES.defaultPorts[protocol]===port", helper)
         self.assertIn("hasPort", helper)
         self.assertNotIn("buildRowsHtml(", updater)
         self.assertEqual(src.count("buildUrl(val,row.protocol,row.port)"), 3)
@@ -2154,15 +2366,15 @@ class WebHtmlRenderTest(unittest.TestCase):
         self.assertIn("if(/^https?:\\/\\//i.test(candidate))linkUrl=candidate", src)
         self.assertNotIn('"http://"+val', src)
         self.assertNotIn('String(row.port)==="443"?"https":"http"', src)
-        self.assertEqual(src.count("8443"), 1)
-        self.assertEqual(src.count("4443"), 1)
+        self.assertNotIn("8443", src)
+        self.assertNotIn("4443", src)
 
     def test_web_ui_bugfix_markers(self):
         src = fofatoto.WEB_HTML_TEMPLATE
         self.assertIn(r"/^[\w./:@%+\p{L}\p{N}\p{M}-]+/u", src)
         self.assertIn("function isResultsTableVisible()", src)
         self.assertIn("if(!isResultsTableVisible()){colWidthsRef=null;return}", src)
-        self.assertIn('if(mode==="instant"&&previewRendered&&currentView.length){stabilizeColumnWidths();renderVirtual()}', src)
+        self.assertIn('if(mode==="instant"&&preview.view.length)previewTable.resize();', src)
         self.assertIn("function hasTopLevelOr(query)", src)
         self.assertIn('(hasTopLevelOr(cur)?"("+cur+")":cur)+" && "+frag', src)
         self.assertIn("var iconExtractRequestId=0,iconExtractPending=false;", src)
@@ -2181,10 +2393,10 @@ class WebHtmlRenderTest(unittest.TestCase):
         self.assertIn("tbody tr:not(.vs-spacer):hover{background:#e8f0fe}", html)
         self.assertIn("#resultsTable.scrolling tbody tr:hover{background:transparent}", html)
         self.assertIn("#resultsTable.scrolling tbody tr.vs-stripe:hover{background:var(--table-stripe)}", html)
-        self.assertIn('topSpacer.className="vs-spacer"', html)
-        self.assertIn('bottomSpacer.className="vs-spacer"', html)
-        self.assertIn('topSpacer.style.display=start>0?"":"none"', html)
-        self.assertIn('bottomSpacer.style.display=total>end?"":"none"', html)
+        self.assertIn('tr.className="vs-spacer"', html)
+        self.assertIn('tr.style.display=count>0?"":"none"', html)
+        self.assertIn("setSpacer(topSpacer,start,cols.length)", html)
+        self.assertIn("setSpacer(bottomSpacer,total-end,cols.length)", html)
         self.assertIn("vh=Math.max(box.clientHeight||0,parseFloat(box.style.maxHeight)||0)", html)
         self.assertIn("tbody tr.vs-last td{border-bottom:none}", html)
         self.assertNotIn("max-height:calc(100dvh - 340px);min-height:160px", html)
@@ -2211,13 +2423,12 @@ class WebHtmlRenderTest(unittest.TestCase):
             '.stat-filter.active[data-source-filter="fofa"]',
             '.stat-filter.active[data-source-filter="hunter"]',
             '.stat-filter.active[data-source-filter="both"]',
-            'if(sourceFilter&&!matchesSourceFilter(row,sourceFilter))return false;',
-            'unique_ips:hasActiveFilters()?null:currentUniqueIps',
-            'overlap>0||sourceFilter==="both"',
+            'if(preview.sourceFilter&&!matchesSourceFilter(row,preview.sourceFilter))return false;',
+            'reportedIps=hasActiveFilters()?null:data.unique_ips',
+            'overlap>0||preview.sourceFilter==="both"',
         ):
             self.assertIn(marker, html)
-        clear_at = html.index("function clearResults()")
-        self.assertIn("sourceFilter=null", html[clear_at:clear_at + 700])
+        self.assertIn("excluded:[],sourceFilter:null", html)
 
     def test_table_cell_copy_wiring(self):
         html = fofatoto.render_web_html()
@@ -3073,8 +3284,7 @@ class PreviewCacheContractTest(unittest.TestCase):
         )
 
     def test_unnamed_accounts_use_standard_and_dedicated_profile_interfaces(self):
-        fofatoto._reset_account_info_state()
-        self.addCleanup(fofatoto._reset_account_info_state)
+        self.enterContext(_isolated_account_cache())
         cases = [
             ("fofa.info", {"username": "alice"}, "/api/v1/info/my", "FOFA 官方", "alice", True),
             ("fofa.info", {"username": "  "}, "/api/v1/info/my", "FOFA 官方", "  ", True),
@@ -3100,7 +3310,7 @@ class PreviewCacheContractTest(unittest.TestCase):
                     with mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse(payload)) as upstream:
                         handler._handle_info()
                     upstream.assert_called_once()
-                    self.assertEqual(urllib.parse.urlparse(upstream.call_args.args[0]).path, endpoint)
+                    self.assertEqual(urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0])).path, endpoint)
                     info = handler._send_json.call_args.args[0]["data"]
                     self.assertEqual(info["account_id"], status["account_id"])
                     self.assertTrue(info["configured"])
@@ -3113,8 +3323,7 @@ class PreviewCacheContractTest(unittest.TestCase):
 
     def test_standard_account_info_preserves_identity_and_quota_for_relays(self):
         self._write_accounts()
-        fofatoto._reset_account_info_state()
-        self.addCleanup(fofatoto._reset_account_info_state)
+        self.enterContext(_isolated_account_cache())
         handler = self._handler()
         handler._web_auth_check = mock.Mock(return_value=False)
 
@@ -3153,8 +3362,7 @@ class PreviewCacheContractTest(unittest.TestCase):
             '[[accounts]]\nname = "Hunter"\nprovider = "hunter"\nkey = "test+key/example"\n',
             encoding="utf-8",
         )
-        fofatoto._reset_account_info_state()
-        self.addCleanup(fofatoto._reset_account_info_state)
+        self.enterContext(_isolated_account_cache())
         handler = self._handler()
         handler._web_auth_check = mock.Mock(return_value=False)
         responses = [
@@ -3175,7 +3383,7 @@ class PreviewCacheContractTest(unittest.TestCase):
 
         self.assertEqual(upstream.call_count, 2)
         self.assertEqual(
-            upstream.call_args.args[0],
+            _outbound_url(upstream.call_args.args[0]),
             "https://hunter.qianxin.com/openApi/userInfo?api-key=test%2Bkey%2Fexample",
         )
         self.assertEqual(fofa["remain_api_query"], 19)
@@ -3203,8 +3411,7 @@ class PreviewCacheContractTest(unittest.TestCase):
         self.path.write_text(
             '[[accounts]]\nprovider = "hunter"\nkey = "hunter-test-key"\n', encoding="utf-8",
         )
-        fofatoto._reset_account_info_state()
-        self.addCleanup(fofatoto._reset_account_info_state)
+        self.enterContext(_isolated_account_cache())
         handler = self._handler()
         handler.path = "/api/info"
         payload = {"code": 200, "data": {
@@ -3296,7 +3503,7 @@ class PreviewCacheContractTest(unittest.TestCase):
         with mock.patch.object(urllib.request, "urlopen", return_value=response) as upstream:
             handler.do_POST()
         upstream.assert_called_once()
-        requested = urllib.parse.urlparse(upstream.call_args.args[0])
+        requested = urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0]))
         self.assertEqual(requested.path, "/openApi/search")
         self.assertEqual(requested.netloc, "hunter.qianxin.com")
         self.assertEqual(
@@ -3326,7 +3533,7 @@ class PreviewCacheContractTest(unittest.TestCase):
         response = FakeResponse({"code": 200, "data": {"total": 0, "arr": None}})
         with mock.patch.object(urllib.request, "urlopen", return_value=response) as upstream:
             handler._handle_search()
-        requested = urllib.parse.urlparse(upstream.call_args.args[0])
+        requested = urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0]))
         self.assertEqual(urllib.parse.parse_qs(requested.query)["page_size"], ["10"])
         payload = handler._send_json.call_args.args[0]
         self.assertTrue(payload["success"])
@@ -3396,7 +3603,7 @@ class PreviewCacheContractTest(unittest.TestCase):
         with mock.patch.object(
             urllib.request,
             "urlopen",
-            side_effect=lambda url, timeout=None: hunter_resp if "hunter.qianxin.com" in url else fofa_resp,
+            side_effect=lambda url, timeout=None: hunter_resp if "hunter.qianxin.com" in _outbound_url(url) else fofa_resp,
         ):
             handler._handle_aggregate_search()
         payload = handler._send_json.call_args.args[0]
@@ -3447,7 +3654,7 @@ class PreviewCacheContractTest(unittest.TestCase):
                 with mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse(payload)) as upstream:
                     handler.do_POST()
                 upstream.assert_called_once()
-                url = urllib.parse.urlparse(upstream.call_args.args[0])
+                url = urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0]))
                 encoded = urllib.parse.parse_qs(url.query)[parameter][0]
                 self.assertEqual(url.path, endpoint)
                 self.assertEqual(base64.urlsafe_b64decode(encoded).decode(), expected)
@@ -3513,7 +3720,7 @@ class PreviewCacheContractTest(unittest.TestCase):
             upstream.return_value = FakeResponse({"error": False, "size": 0, "results": []})
             handler.do_POST()
             upstream.assert_called_once()
-            self.assertEqual(urllib.parse.urlparse(upstream.call_args.args[0]).netloc, "fofa.info")
+            self.assertEqual(urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0])).netloc, "fofa.info")
             reply = handler._send_json.call_args.args[0]
             self.assertTrue(reply["success"])
             self.assertTrue(reply["data"]["partial"])
@@ -3748,7 +3955,7 @@ class PreviewCacheContractTest(unittest.TestCase):
         self.assertEqual(upstream.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
         self.assertTrue(body_429.closed)
-        requested = urllib.parse.urlparse(upstream.call_args.args[0])
+        requested = urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0]))
         self.assertEqual(urllib.parse.parse_qs(requested.query)["fields"], ["ip"])
 
         body_401 = io.BytesIO(json.dumps({"code": 401, "message": f"Key 无效 {key}"}).encode("utf-8"))
@@ -3795,7 +4002,7 @@ class PreviewCacheContractTest(unittest.TestCase):
             stats = client.search('ip.port="80"', size=20, fields=["ip", "port"])
         self.assertEqual(len(stats.results), 20)
         self.assertFalse(stats.partial)
-        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlparse(upstream.call_args.args[0]).query)["page_size"], ["20"])
+        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0])).query)["page_size"], ["20"])
         sleep.assert_not_called()
 
         # 2. size=200 fetches 2 pages, accumulates quota and keeps latest rest_quota
@@ -3812,7 +4019,7 @@ class PreviewCacheContractTest(unittest.TestCase):
             stats = client.search('ip.port="80"', size=200, fields=["ip", "port"])
         self.assertEqual(upstream.call_count, 2)
         self.assertEqual(sleep.call_count, 1)
-        pages_req = [urllib.parse.parse_qs(urllib.parse.urlparse(c.args[0]).query)["page"][0] for c in upstream.call_args_list]
+        pages_req = [urllib.parse.parse_qs(urllib.parse.urlparse(_outbound_url(c.args[0])).query)["page"][0] for c in upstream.call_args_list]
         self.assertEqual(pages_req, ["1", "2"])
         self.assertEqual(len(stats.results), 200)
         self.assertFalse(stats.partial)
@@ -3851,7 +4058,7 @@ class PreviewCacheContractTest(unittest.TestCase):
             mock.patch.object(fofatoto.time, "sleep"),
         ):
             stats = client.search('ip.port="80"', size=150, fields=["port"])
-        req_sizes = [urllib.parse.parse_qs(urllib.parse.urlparse(c.args[0]).query)["page_size"][0] for c in upstream.call_args_list]
+        req_sizes = [urllib.parse.parse_qs(urllib.parse.urlparse(_outbound_url(c.args[0])).query)["page_size"][0] for c in upstream.call_args_list]
         self.assertEqual(req_sizes, ["100", "100"])
         self.assertEqual([r["port"] for r in stats.results], list(range(100, 250)))
         self.assertEqual(stats.unique_ips, 150)
@@ -3921,7 +4128,7 @@ class PreviewCacheContractTest(unittest.TestCase):
             mock.patch.object(
                 urllib.request,
                 "urlopen",
-                side_effect=lambda url, timeout=None: next(hunter_iter) if "hunter.qianxin.com" in url else fofa_ok,
+                side_effect=lambda url, timeout=None: next(hunter_iter) if "hunter.qianxin.com" in _outbound_url(url) else fofa_ok,
             ),
             mock.patch.object(fofatoto.time, "sleep"),
         ):
@@ -3985,40 +4192,36 @@ class PreviewCacheContractTest(unittest.TestCase):
         self.assertEqual(reply["data"]["columns"], ["source", *fofatoto.AGGREGATE_DEFAULT_FIELD_LIST])
 
     def test_export_and_batch_bind_client_before_config_hot_reload(self):
-        fofatoto._reset_account_info_state()
-        self.addCleanup(fofatoto._reset_account_info_state)
+        self.enterContext(_isolated_account_cache())
         for route, body in (
             ("export", {"query": "q"}),
             ("batch", {"base_query": "q={}", "targets": ["sample"]}),
         ):
-            with self.subTest(route=route):
+            with self.subTest(route=route), _isolated_export_manager():
                 config = self._write_accounts()
                 handler = self._handler()
                 handler.path = f"/api/{route}?account=" + urllib.parse.quote("团队 + 中转")
                 handler._web_auth_check = mock.Mock(return_value=False)
                 handler._read_body = mock.Mock(return_value=body)
-                with mock.patch.object(fofatoto, "_start_export_thread") as start:
+                with mock.patch.object(fofatoto._export_manager, "_start_thread") as start:
                     handler.do_POST()
                 task_id, _, args = start.call_args.args
-                try:
-                    edited = config.replace("test-relay-key", "rotated-test-relay-key").replace("团队 + 中转", "改名中转")
-                    self.path.write_text(edited, encoding="utf-8")
-                    current = self.manager.get_client("改名中转")
-                    self.assertEqual(current.key, "rotated-test-relay-key")
-                    bound_client = args[1]
-                    self.assertEqual(bound_client.key, "test-relay-key")
-                    self.assertEqual(bound_client.account_name, "团队 + 中转")
-                    handler.path = f"/api/progress?task_id={task_id}"
-                    handler.do_GET()
-                    self.assertEqual(handler._send_json.call_args.args[0]["data"]["account_name"], "团队 + 中转")
-                    scope = fofatoto._preview_cache_scope(bound_client.base_url, bound_client.key)
-                    other_scope = self.manager.public_status("工作号")["cache_scope"]
-                    self.assertNotEqual(scope, other_scope)
-                    fofatoto._note_quota_used(3, bound_client)
-                    self.assertGreaterEqual(fofatoto._account_info_states[scope].rows, 3)
-                    self.assertNotIn(other_scope, fofatoto._account_info_states)
-                finally:
-                    fofatoto._export_tasks.pop(task_id, None)
+                edited = config.replace("test-relay-key", "rotated-test-relay-key").replace("团队 + 中转", "改名中转")
+                self.path.write_text(edited, encoding="utf-8")
+                current = self.manager.get_client("改名中转")
+                self.assertEqual(current.key, "rotated-test-relay-key")
+                bound_client = args[1]
+                self.assertEqual(bound_client.key, "test-relay-key")
+                self.assertEqual(bound_client.account_name, "团队 + 中转")
+                handler.path = f"/api/progress?task_id={task_id}"
+                handler.do_GET()
+                self.assertEqual(handler._send_json.call_args.args[0]["data"]["account_name"], "团队 + 中转")
+                scope = fofatoto._preview_cache_scope(bound_client.base_url, bound_client.key)
+                other_scope = self.manager.public_status("工作号")["cache_scope"]
+                self.assertNotEqual(scope, other_scope)
+                fofatoto._account_cache.note_usage(3, bound_client)
+                self.assertGreaterEqual(fofatoto._account_cache._states[scope].rows, 3)
+                self.assertNotIn(other_scope, fofatoto._account_cache._states)
 
     def test_cache_scope_tracks_account_without_exposing_key(self):
         first = self.manager.public_status()
@@ -4161,7 +4364,8 @@ class PreviewCacheContractTest(unittest.TestCase):
         handler.wfile = io.BytesIO()
         output = Path(self._tmp.name) / "export.json"
         output.write_bytes(b'[{"host":"a.example"}]')
-        handler._send_file(output, output.name)
+        with output.open("rb") as stream:
+            handler._send_file(stream, output.name)
         handler.send_header.assert_any_call("Cache-Control", "no-store")
         handler.send_header.assert_any_call("Content-Length", str(output.stat().st_size))
         self.assertEqual(handler.wfile.getvalue(), output.read_bytes())
@@ -4230,107 +4434,204 @@ class RequestBodyLimitTest(unittest.TestCase):
 
 
 class WebExportPrivacyTest(unittest.TestCase):
-    def test_failed_export_removes_completed_and_partial_files(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output_dir = Path(tmp)
-            existing = output_dir / "existing.csv"
-            existing.write_text("keep", encoding="utf-8")
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(tempfile, "tempdir", str(self.temp)))
+        self.manager = self.enterContext(_isolated_export_manager())
 
-            def fail_json(exporter, path):
-                path.write_text("[", encoding="utf-8")
-                raise OSError("disk full")
+    def _snapshot(self, rows, fields):
+        artifact = fofatoto._prepare_web_export("fofa_export", rows, fields)
+        self.addCleanup(artifact.close)
+        return artifact
 
-            with (
-                mock.patch.object(fofatoto, "_web_export_dir", return_value=output_dir),
-                mock.patch.object(fofatoto.Exporter, "export_json", fail_json),
-            ):
-                with self.assertRaisesRegex(OSError, "disk full"):
-                    fofatoto._write_web_exports(
-                        "fofa_test_failure", [make_result(host="a.example")], "host"
-                    )
-            self.assertEqual(list(output_dir.iterdir()), [existing])
-            self.assertEqual(existing.read_text(encoding="utf-8"), "keep")
+    def _download(self, fmt):
+        handler = object.__new__(fofatoto.FofaWebHandler)
+        handler.wfile = io.BytesIO()
+        handler.send_header = mock.Mock()
+        handler.send_response = mock.Mock()
+        handler.end_headers = mock.Mock()
+        handler._handle_export_download(urllib.parse.urlparse(f"/api/export/download?task_id=t&format={fmt}"))
+        return handler
 
-    def test_failed_export_preserves_overlapping_export(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output_dir = Path(tmp)
-            completed_files = {}
-            export_csv = fofatoto.Exporter.export_csv
-            timestamp = fofatoto.datetime(2026, 1, 1)
-
-            def fail_csv(exporter, path):
-                # 让第二个任务在第一个任务选定文件名后完成写入。
-                with mock.patch.object(fofatoto.Exporter, "export_csv", export_csv):
-                    completed_files.update(fofatoto._write_web_exports(
-                        "fofa_test_overlap", [make_result(host="b.example")], "host"
-                    ))
-                raise OSError("disk full")
-
-            with (
-                mock.patch.object(fofatoto, "_web_export_dir", return_value=output_dir),
-                mock.patch.object(fofatoto, "datetime") as clock,
-                mock.patch.object(fofatoto.Exporter, "export_csv", fail_csv),
-            ):
-                clock.now.return_value = timestamp
-                with self.assertRaisesRegex(OSError, "disk full"):
-                    fofatoto._write_web_exports("fofa_test_overlap", [], "host")
-
-            self.assertCountEqual(output_dir.iterdir(), map(Path, completed_files.values()))
-            csv_path = Path(completed_files["csv"])
-            self.assertIn("b.example", csv_path.read_text(encoding="utf-8-sig"))
-
-    def test_export_files_written_and_restricted(self):
-        files = fofatoto._write_web_exports("fofa_test_export", [], "ip")
-        self.addCleanup(self._cleanup, files)
-        self.assertEqual(set(files), {"csv", "json", "txt"})
-        parent = Path(next(iter(files.values()))).parent
-        self.assertEqual(parent.name, "fofa_web_exports")
-        if os.name == "posix":
-            self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
-            for path in files.values():
-                self.assertEqual(Path(path).stat().st_mode & 0o777, 0o600)
-
-    def test_same_second_exports_own_separate_files_and_keep_their_rows(self):
-        hosts = ("first.example", "second.example")
-        ready_to_write = threading.Barrier(2)
-        original_csv = fofatoto.Exporter.export_csv
-
-        def write_csv(exporter, path):
-            ready_to_write.wait(timeout=3)
-            return original_csv(exporter, path)
-
-        def export(host):
-            return fofatoto._write_web_exports("fofa_export", [make_result(host=host)], "host")
-
+    def test_completion_creates_only_one_private_snapshot(self):
+        self.manager.register(fofatoto.ExportTask("t"))
+        rows = [make_result(host="example.test", ip="192.0.2.1")]
         with (
-            tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(fofatoto, "_web_export_dir", return_value=Path(tmp)),
-            mock.patch.object(fofatoto, "datetime") as clock,
-            mock.patch.object(fofatoto.Exporter, "export_csv", write_csv),
-            ThreadPoolExecutor(max_workers=2) as pool,
+            mock.patch.object(tempfile, "TemporaryFile", wraps=tempfile.TemporaryFile) as temp_file,
+            mock.patch.object(fofatoto, "_write_csv_rows") as csv_writer,
+            mock.patch.object(fofatoto, "_write_json_rows") as json_writer,
+            mock.patch.object(fofatoto, "_write_txt_values") as txt_writer,
         ):
-            clock.now.return_value.strftime.return_value = "20261204_120000"
-            exports = list(pool.map(export, hosts))
-            self.assertEqual(len({file for files in exports for file in files.values()}), 6)
-            for host, files in zip(hosts, exports):
-                for file in files.values():
-                    self.assertIn(host, Path(file).read_text(encoding="utf-8-sig"))
+            fofatoto._complete_web_export("t", "host", fofatoto.SearchStats(results=rows))
+            temp_file.assert_called_once()
+            csv_writer.assert_not_called()
+            json_writer.assert_not_called()
+            txt_writer.assert_not_called()
+        self.assertFalse((self.temp / "fofa_web_exports").exists())
+        with self.manager.download("t") as (status, artifact):
+            self.assertEqual(status, "done")
+            self.addCleanup(artifact.close)
+            if os.name == "posix":
+                self.assertEqual(os.fstat(artifact._source.fileno()).st_mode & 0o777, 0o600)
+        rows.clear()
+        with mock.patch.object(fofatoto, "_write_csv_rows", wraps=fofatoto._write_csv_rows) as csv_writer:
+            for fmt in ("json", "txt", "csv", "json"):
+                handler = self._download(fmt)
+                handler.send_response.assert_called_once_with(200)
+                handler.send_header.assert_any_call("Cache-Control", "no-store")
+                handler.send_header.assert_any_call("Content-Disposition", f'attachment; filename="{artifact.name}.{fmt}"')
+                content = handler.wfile.getvalue()
+                handler.send_header.assert_any_call("Content-Length", str(len(content)))
+                self.assertIn(b"example.test", content)
+            csv_writer.assert_called_once()
+        artifact.close()
+        self.assertEqual(list(self.temp.iterdir()), [])
 
-    def test_failed_export_removes_only_its_reserved_files(self):
+    def test_download_error_does_not_destroy_snapshot_or_send_a_partial_response(self):
+        artifact = self._snapshot([make_result(host="example.test")], "host")
+        self.manager.register(fofatoto.ExportTask("t", status="done", artifact=artifact))
+        with mock.patch.object(fofatoto, "_write_json_rows", side_effect=OSError("private-path")):
+            handler = self._download("json")
+        handler.send_response.assert_called_once_with(500)
+        self.assertNotIn(b"private-path", handler.wfile.getvalue())
+        self.assertEqual(self.manager.snapshot("t")["status"], "done")
+        self.assertEqual(json.loads(self._download("json").wfile.getvalue()), [{"host": "example.test"}])
+
+    def test_large_download_spills_and_releases_temporary_file(self):
+        text = "测试" * 200000
+        artifact = self._snapshot([make_result(host="example.test", title=text)], "title")
+        self.manager.register(fofatoto.ExportTask("t", status="done", artifact=artifact))
+        before = set(self.temp.iterdir())
+        with mock.patch.object(tempfile, "TemporaryFile", wraps=tempfile.TemporaryFile) as temp_file:
+            handler = self._download("json")
+            temp_file.assert_called_once()
+        self.assertEqual(json.loads(handler.wfile.getvalue()), [{"title": text}])
+        self.assertEqual(set(self.temp.iterdir()), before)
+
+    def test_empty_and_dynamic_rows_match_cli_bytes_for_all_formats(self):
+        rows = [
+            make_result(host="a.test", title='标题,\n"换行"', ip="192.0.2.1", port="8443",
+                        _extra={"fid": "first", "tag": ["x", "y"]}),
+            make_result(ip="192.0.2.2", domain="b.test", _extra={"note": None, "fid": "second"}),
+        ]
+        for data in ([], rows):
+            for fields in ("ip", "domain", "host", "host,title,url,fid,note", ""):
+                with self.subTest(fields=fields, rows=len(data)):
+                    artifact = self._snapshot(data, fields)
+                    for fmt in ("json", "txt", "csv"):
+                        path = self.temp / ("expected." + fmt)
+                        fofatoto.Exporter(data, fields=fields).write(fmt, path)
+                        output = io.BytesIO()
+                        artifact.render(fmt, output)
+                        self.assertEqual(output.getvalue(), path.read_bytes())
+
+    def test_concurrent_downloads_and_same_second_exports_do_not_mix_rows(self):
+        barrier = threading.Barrier(4, timeout=5)
+        timestamp = fofatoto.datetime(2026, 1, 1)
+        with mock.patch.object(fofatoto, "datetime") as clock:
+            clock.now.return_value = timestamp
+            artifacts = [self._snapshot([make_result(host=host)], "host")
+                         for host in ("first.test", "second.test")]
+        self.assertEqual(artifacts[0].name, artifacts[1].name)
+
+        def render(index):
+            barrier.wait()
+            stream = io.BytesIO()
+            artifacts[index % 2].render("csv" if index < 2 else "json", stream)
+            return stream.getvalue()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for index, content in enumerate(pool.map(render, range(4))):
+                self.assertIn(b"second.test" if index % 2 else b"first.test", content)
+                self.assertNotIn(b"first.test" if index % 2 else b"second.test", content)
+
+    def test_failed_snapshot_releases_only_its_own_file(self):
+        earlier = self._snapshot([make_result(host="first.test")], "host")
+        before = set(self.temp.iterdir())
+        with mock.patch.object(fofatoto.gzip.GzipFile, "write", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                self._snapshot([make_result(host="second.test")], "host")
+        self.assertEqual(set(self.temp.iterdir()), before)
+        stream = io.BytesIO()
+        earlier.render("json", stream)
+        self.assertEqual(json.loads(stream.getvalue()), [{"host": "first.test"}])
+
+
+class LegacyWebExportCleanupTest(unittest.TestCase):
+    def setUp(self):
+        local = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = local / "Temp"
+        self.folder = self.root / "fofa_web_exports"
+        self.folder.mkdir(mode=0o700, parents=True)
+        self.enterContext(mock.patch.dict(os.environ, LOCALAPPDATA=str(local)))
+        self.enterContext(mock.patch.object(tempfile, "tempdir", str(self.root)))
+
+    def _old(self, name):
+        path = self.folder / name
+        path.write_text("old", encoding="utf-8")
+        old = time.time() - 7200
+        os.utime(path, (old, old))
+        return path
+
+    def test_web_startup_only_removes_expired_legacy_exports(self):
+        old = [self._old("fofa_export_20260101_100000.csv"), self._old("fofa_batch_20260101_100001_2.txt")]
+        keep = [self._old("unrelated.csv"), self._old("fofa_export_20260101_100000.json.bak")]
+        recent = self.folder / "fofa_batch_20260101_100002.json"
+        recent.touch()
+        old_dir = self.folder / "fofa_export_20260101_100003.csv"
+        old_dir.mkdir()
+        manager = mock.Mock()
+        snap = manager.snapshot.return_value
+        snap.web_auth_settings.return_value = (False, "", "")
+        snap.icon_settings.return_value = (False, "")
         with (
-            tempfile.TemporaryDirectory() as tmp,
-            mock.patch.object(fofatoto, "_web_export_dir", return_value=Path(tmp)),
-            mock.patch.object(fofatoto.Exporter, "export_json", side_effect=OSError("disk unavailable")),
+            mock.patch.object(fofatoto, "_FofaHTTPServer") as http,
+            mock.patch.object(fofatoto, "announce_update"),
+            mock.patch.object(fofatoto.FofaWebHandler, "config_manager", None, create=True),
+            mock.patch.object(fofatoto.FofaWebHandler, "listen_host", "127.0.0.1", create=True),
+            _isolated_export_manager(),
+            mock.patch.object(sys, "stdout", io.StringIO()),
         ):
-            previous = Path(tmp) / "previous.csv"
-            previous.touch()
-            with self.assertRaises(OSError):
-                fofatoto._write_web_exports("fofa_export", [], "host")
-            self.assertEqual(list(Path(tmp).iterdir()), [previous])
+            http.return_value.server_address = ("127.0.0.1", 17380)
+            http.return_value.serve_forever.side_effect = KeyboardInterrupt
+            fofatoto.FofaWebServer(manager, port=17380, auto_open=False).start()
+        self.assertTrue(all(not path.exists() for path in old))
+        self.assertTrue(all(path.exists() for path in keep + [recent, old_dir]))
 
-    def _cleanup(self, files):
-        for path in files.values():
-            Path(path).unlink(missing_ok=True)
+    def test_skip_links_and_retry_busy_file_on_next_start(self):
+        target = self._old("fofa_batch_20260101_100004.json")
+        linked = self.folder / "fofa_batch_20260101_100005.json"
+        os.link(target, linked)
+        busy = self._old("fofa_export_20260101_100006.txt")
+        with mock.patch.object(os, "unlink", side_effect=PermissionError):
+            fofatoto._cleanup_legacy_web_exports()
+        self.assertTrue(busy.exists())
+        fofatoto._cleanup_legacy_web_exports()
+        self.assertFalse(busy.exists())
+        self.assertTrue(target.exists() and linked.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and symlinks")
+    def test_skip_other_users_public_directories_and_symlinks(self):
+        target = self._old("fofa_export_20260101_100007.csv")
+        with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
+            fofatoto._cleanup_legacy_web_exports()
+        self.assertTrue(target.exists())
+        self.folder.chmod(0o755)
+        fofatoto._cleanup_legacy_web_exports()
+        self.assertTrue(target.exists())
+        self.folder.chmod(0o700)
+        moved = self.root / "unrelated"
+        self.folder.rename(moved)
+        self.folder.symlink_to(moved, target_is_directory=True)
+        fofatoto._cleanup_legacy_web_exports()
+        self.assertTrue(target.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows per-user temp directory")
+    def test_skip_custom_windows_temp_root(self):
+        target = self._old("fofa_export_20260101_100007.csv")
+        with mock.patch.dict(os.environ, LOCALAPPDATA=str(self.root / "another")):
+            fofatoto._cleanup_legacy_web_exports()
+        self.assertTrue(target.exists())
 
 
 class VersionSyncTest(unittest.TestCase):
@@ -4776,11 +5077,8 @@ class ResolveIconTest(unittest.TestCase):
         self.assertNotIn("仅支持", text)
 
         handler, sent = ApiIconEndpointTest._handler({"target": target})
-        fofatoto._ICON_CACHE.clear()
-        try:
+        with mock.patch.object(fofatoto, "_icon_cache", fofatoto._IconCache()):
             handler._handle_icon()
-        finally:
-            fofatoto._ICON_CACHE.clear()
         self.assertEqual(str(sent["error"]), fofatoto._ICON_FETCH_FAIL)
         self.assertNotIn("secret", str(sent["error"]))
         self.assertNotIn("hidden", str(sent["error"]))
@@ -5523,39 +5821,52 @@ class IconCacheTest(unittest.TestCase):
             calls.append(getattr(req, "full_url", req))
             return FakeHTTPResponse(png, "https://example.com/f.png", "image/png")
 
-        fofatoto._ICON_CACHE.clear()
-        try:
+        with mock.patch.object(fofatoto, "_icon_cache", fofatoto._IconCache()):
             with (
                 mock.patch.object(socket, "getaddrinfo", _fake_icon_getaddrinfo()),
                 mock.patch.object(urllib.request, "urlopen", fake_urlopen),
             ):
                 info = fofatoto.resolve_icon_cached("https://example.com/f.png")
                 again = fofatoto.resolve_icon_cached("https://example.com/f.png")
-        finally:
-            fofatoto._ICON_CACHE.clear()
         self.assertNotIn("icon_bytes", info)
         self.assertEqual(info["icon_hash"], fofatoto.favicon_hash(png))
         self.assertEqual(again["icon_hash"], info["icon_hash"])
         self.assertEqual(len(calls), 1)
 
     def test_cache_evicts_oldest_at_max(self):
-        png = b"\x89PNG\r\n\x1a\n" + b"payload"
+        cache = fofatoto._IconCache(capacity=2)
+        with mock.patch.object(fofatoto, "resolve_icon", return_value={}) as resolve:
+            for target in ("a", "b", "a", "c", "b"):
+                cache.resolve(target)
+            self.assertEqual([call.args[0] for call in resolve.call_args_list], ["a", "b", "c"])
+            cache.resolve("a")
+            self.assertEqual(resolve.call_count, 4)
 
-        def fake_urlopen(req, timeout=None, context=None):
-            return FakeHTTPResponse(png, "https://x.test/f.png", "image/png")
+    def test_cache_separates_proxy_settings_and_copies_results(self):
+        cache = fofatoto._IconCache()
+        with mock.patch.object(fofatoto, "resolve_icon", return_value={"icon_hash": 7}) as resolve:
+            cache.resolve(" a ")["icon_hash"] = 0
+            self.assertEqual(cache.resolve("a")["icon_hash"], 7)
+            cache.resolve("a", allow_proxy=True)
+            cache.resolve("a", allow_proxy=True, proxy_url="http://proxy.test")
+            self.assertEqual(resolve.call_count, 3)
+            self.assertTrue(all(call.kwargs["allow_file"] is False for call in resolve.call_args_list))
 
-        fofatoto._ICON_CACHE.clear()
-        try:
-            with (
-                mock.patch.object(socket, "getaddrinfo", _fake_icon_getaddrinfo()),
-                mock.patch.object(urllib.request, "urlopen", fake_urlopen),
-                mock.patch.object(fofatoto, "_ICON_CACHE_MAX", 2),
-            ):
-                for target in ("https://a.test", "https://b.test", "https://c.test"):
-                    fofatoto.resolve_icon_cached(target)
-                self.assertEqual(list(fofatoto._ICON_CACHE.keys()), ["https://b.test", "https://c.test"])
-        finally:
-            fofatoto._ICON_CACHE.clear()
+    def test_concurrent_same_target_does_not_evict_another_entry(self):
+        cache = fofatoto._IconCache(capacity=2)
+        barrier = threading.Barrier(2, timeout=5)
+
+        def resolve(target, **kwargs):
+            if target == "b":
+                barrier.wait()
+            return {"icon_hash": target}
+
+        with mock.patch.object(fofatoto, "resolve_icon", side_effect=resolve) as fetch:
+            cache.resolve("a")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(list(pool.map(cache.resolve, ["b", "b"])), [{"icon_hash": "b"}] * 2)
+            cache.resolve("a")
+            self.assertEqual(fetch.call_count, 3)
 
     def test_failed_resolution_not_cached(self):
         # 瞬时失败不进缓存：下一条请求应重试而不是永久命中错误
@@ -5567,8 +5878,7 @@ class IconCacheTest(unittest.TestCase):
                 raise urllib.error.URLError("transient outage")
             return FakeHTTPResponse(png, "https://y.test/f.png", "image/png")
 
-        fofatoto._ICON_CACHE.clear()
-        try:
+        with mock.patch.object(fofatoto, "_icon_cache", fofatoto._IconCache()):
             with (
                 mock.patch.object(socket, "getaddrinfo", _fake_icon_getaddrinfo()),
                 mock.patch.object(urllib.request, "urlopen", fake_urlopen),
@@ -5578,9 +5888,9 @@ class IconCacheTest(unittest.TestCase):
                 state["fail"] = False
                 info = fofatoto.resolve_icon_cached("y.test")
                 self.assertEqual(info["icon_hash"], fofatoto.favicon_hash(png))
-                self.assertEqual(list(fofatoto._ICON_CACHE.keys()), ["y.test"])
-        finally:
-            fofatoto._ICON_CACHE.clear()
+                with mock.patch.object(fofatoto, "resolve_icon") as resolve:
+                    self.assertEqual(fofatoto.resolve_icon_cached("y.test"), info)
+                    resolve.assert_not_called()
 
 
 class ApiIconEndpointTest(unittest.TestCase):
@@ -5669,12 +5979,9 @@ class ApiIconEndpointTest(unittest.TestCase):
         def boom(*args, **kwargs):
             raise AssertionError("urlopen should not be called")
 
-        fofatoto._ICON_CACHE.clear()
-        try:
+        with mock.patch.object(fofatoto, "_icon_cache", fofatoto._IconCache()):
             with mock.patch.object(urllib.request, "urlopen", boom):
                 handler._handle_icon()
-        finally:
-            fofatoto._ICON_CACHE.clear()
         handler._send_json.assert_not_called()
         self.assertEqual(str(sent["error"]), fofatoto._ICON_FETCH_FAIL)
         self.assertNotIn("169.254", str(sent["error"]))
@@ -5784,7 +6091,7 @@ class MainIconModeTest(unittest.TestCase):
 
     def test_icon_conflicts_with_web_and_batch(self):
         # 缺密钥或缺批量文件也会 sys.exit(1)；必须看到互斥文案，两条臂才算守住。
-        self.addCleanup(fofatoto._reset_update_check_state)
+        self.enterContext(mock.patch.object(fofatoto, "_update_checker", fofatoto._UpdateChecker()))
         for extra in (["-w"], ["-b", "targets.txt"]):
             with self.subTest(extra=extra):
                 stderr = io.StringIO()
@@ -5846,20 +6153,47 @@ class UpdateCheckTest(unittest.TestCase):
         self._cache_patch = mock.patch.object(
             fofatoto, "_update_cache_file", return_value=self.cache_path
         )
-        self._cache_patch.start()
-        fofatoto._reset_update_check_state()
-        self.addCleanup(self._cache_patch.stop)
         self.addCleanup(self._tmpdir.cleanup)
-        self.addCleanup(self._wait_and_reset)
+        self.enterContext(self._cache_patch)
+        self.checker = fofatoto._UpdateChecker()
+        self.enterContext(mock.patch.object(fofatoto, "_update_checker", self.checker))
+        self.addCleanup(self._wait_for_check)
 
-    def _wait_and_reset(self):
-        for _ in range(200):
-            with fofatoto._update_lock:
-                inflight = fofatoto._update_inflight
-            if not inflight:
-                break
-            time.sleep(0.01)
-        fofatoto._reset_update_check_state()
+    def _wait_for_check(self):
+        with self.checker._lock:
+            thread = self.checker._thread
+        if thread is not None:
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+
+    def test_background_check_shares_announcement_but_not_suppression_between_instances(self):
+        with (
+            mock.patch.object(threading.Thread, "start", autospec=True) as start,
+            mock.patch.object(fofatoto, "fetch_latest_release", return_value=None) as fetch,
+            mock.patch.object(fofatoto, "_print_update_notice") as notice,
+        ):
+            self.assertTrue(self.checker.snapshot()["pending"])
+            self.checker.announce(blocking=False)
+            start.assert_called_once()
+            start.call_args.args[0].run()
+            fetch.assert_called_once()
+            notice.assert_called_once()
+            self.checker.suppress()
+            self.assertTrue(self.checker.disabled())
+            self.assertFalse(fofatoto._UpdateChecker().disabled())
+
+    def test_slow_disk_read_does_not_replace_completed_update(self):
+        def read_while_check_finishes(now):
+            self.checker._fetch_and_store()
+            return fofatoto.UpdateStatus(current=fofatoto.APP_VERSION, checked_at=now, ok=False)
+
+        with (
+            mock.patch.object(fofatoto, "_read_disk_cache", side_effect=read_while_check_finishes),
+            mock.patch.object(fofatoto, "fetch_latest_release", return_value=("9.0.0", "mock")) as fetch,
+        ):
+            self.assertEqual(self.checker.snapshot()["latest"], "9.0.0")
+            self.assertEqual(self.checker.snapshot()["latest"], "9.0.0")
+            fetch.assert_called_once()
 
     def test_parse_and_compare_versions(self):
         self.assertEqual(fofatoto.parse_version("v1.2.3"), (1, 2, 3))
@@ -6049,8 +6383,8 @@ class UpdateCheckTest(unittest.TestCase):
         with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("no thread")):
             fofatoto.announce_update(blocking=False)
             self.assertFalse(fofatoto.snapshot_update()["pending"])
-        self.assertFalse(fofatoto._update_inflight)
-        self.assertFalse(fofatoto._update_announce)
+        self.assertFalse(self.checker._thread)
+        self.assertFalse(self.checker._announce)
         with (
             mock.patch.object(threading.Thread, "start", autospec=True, side_effect=lambda thread: thread.run()),
             mock.patch.object(fofatoto, "fetch_latest_release", return_value=None) as fetch,
@@ -6133,7 +6467,7 @@ class UpdateCheckTest(unittest.TestCase):
         seen = {}
 
         def on_start():
-            seen["forced_off"] = fofatoto._update_check_forced_off
+            seen["forced_off"] = fofatoto.update_check_disabled()
 
         with (
             mock.patch.dict(os.environ, {"FOFATOTO_NO_UPDATE_CHECK": ""}),
@@ -6158,7 +6492,7 @@ class WebAccessLogTest(unittest.TestCase):
     """Web UI 启动后的 CLI 访问日志：轮询与浏览器探测静默，操作与错误保留。"""
 
     def setUp(self):
-        fofatoto._web_home_seen.clear()
+        self.log = self.enterContext(mock.patch.object(fofatoto, "_web_log", fofatoto._WebAccessLog()))
 
     def _handler(self, method, path, peer="127.0.0.1"):
         handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
@@ -6178,6 +6512,14 @@ class WebAccessLogTest(unittest.TestCase):
 
     def _at(self, method, target, code, peer="", clock="14:48:02"):
         return _plain_log(fofatoto._format_web_access(method, target, code, peer, clock))
+
+    def test_independent_log_instances_keep_separate_homepage_windows(self):
+        other = fofatoto._WebAccessLog()
+        with mock.patch.object(sys, "stderr", io.StringIO()) as output:
+            for log in (self.log, self.log, other):
+                log.request("GET", "/?secret=private", 200, ("127.0.0.1", 12345))
+            self.assertEqual(output.getvalue().count("[web]"), 2)
+            self.assertNotIn("private", output.getvalue())
 
     def test_access_line_aligns_method_path_and_status(self):
         search = self._at("GET", "/api/search", 200)
@@ -7013,7 +7355,7 @@ class WebAuthHandlerRouteTest(unittest.TestCase):
             with mock.patch.object(handler, "_web_auth_check", side_effect=rotate_after_auth):
                 handler.do_POST()
             self.assertTrue(handler._send_json.call_args.args[0]["success"])
-            params = urllib.parse.parse_qs(urllib.parse.urlparse(upstream.call_args.args[0]).query)
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0])).query)
             self.assertEqual(params["key"], [old["key"]])
 
             handler.do_POST()
@@ -7023,7 +7365,7 @@ class WebAuthHandlerRouteTest(unittest.TestCase):
             handler.headers = {"Cookie": f"{cookie_name}={new_token}"}
             handler.do_POST()
             self.assertTrue(handler._send_json.call_args.args[0]["success"])
-            params = urllib.parse.parse_qs(urllib.parse.urlparse(upstream.call_args.args[0]).query)
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0])).query)
             self.assertEqual(params["key"], [new["key"]])
 
 
@@ -7036,7 +7378,7 @@ class WebAuthLoginLogoutTest(unittest.TestCase):
         self.cm = fofatoto.ConfigManager()
         self.cm.config_file = Path(self._tmp.name) / "config.json"
         # 登录失败计数是进程级全局状态，用例间必须清零
-        fofatoto._web_login_fails.clear()
+        self.throttle = self.enterContext(mock.patch.object(fofatoto, "_login_throttle", fofatoto._LoginThrottle()))
 
     def _write_config(self, enabled, secret):
         self.cm.config_file.write_text(
@@ -7186,7 +7528,7 @@ class WebAuthLoginRateLimitTest(unittest.TestCase):
         self.cm = fofatoto.ConfigManager()
         self.cm.config_file = Path(self._tmp.name) / "config.json"
         self._write_config(True, "sec")
-        fofatoto._web_login_fails.clear()
+        self.throttle = self.enterContext(mock.patch.object(fofatoto, "_login_throttle", fofatoto._LoginThrottle()))
 
     def _write_config(self, enabled, secret):
         self.cm.config_file.write_text(
@@ -7254,17 +7596,25 @@ class WebAuthLoginRateLimitTest(unittest.TestCase):
             self.assertEqual(sent["status"], 429)
             self.assertIn("秒后再试", sent["json"]["error"])
 
+    def test_failure_window_belongs_to_one_throttle_across_handlers(self):
+        now = 1700000000.0
+        for _ in range(fofatoto._WEB_AUTH_LOGIN_MAX_FAILS):
+            self.assertTrue(self.throttle.record_failure(now))
+        self.assertFalse(self.throttle.record_failure(now))
+        self.assertGreater(self.throttle.remaining(now), 0)
+        self.assertEqual(fofatoto._LoginThrottle().remaining(now), 0)
+
     def test_cooldown_expires_when_window_slides(self):
         base = 1700000000.0
         for _ in range(fofatoto._WEB_AUTH_LOGIN_MAX_FAILS):
-            fofatoto._register_login_fail(base)
+            self.throttle.record_failure(base)
         self.assertGreater(
-            fofatoto._login_cooldown_remaining(base + 1),
+            self.throttle.remaining(base + 1),
             0,
         )
         # 冷却时长结束后窗口记录滑出，不再拒绝
         self.assertEqual(
-            fofatoto._login_cooldown_remaining(
+            self.throttle.remaining(
                 base + fofatoto._WEB_AUTH_LOGIN_COOLDOWN + 0.001
             ),
             0.0,
@@ -7279,8 +7629,8 @@ class WebAuthLoginRateLimitTest(unittest.TestCase):
             handler, sent = self._handler({"secret": "sec"})
             handler._handle_login()
             self.assertTrue(sent["json"]["success"])
-            self.assertEqual(fofatoto._login_cooldown_remaining(state["now"]), 0.0)
-            self.assertEqual(list(fofatoto._web_login_fails), [])
+            self.assertEqual(self.throttle.remaining(state["now"]), 0.0)
+            self.assertEqual(list(self.throttle._failures), [])
 
     def test_disabled_and_unconfigured_rejects_do_not_count(self):
         clock, state = self._frozen_clock()
@@ -7291,7 +7641,7 @@ class WebAuthLoginRateLimitTest(unittest.TestCase):
             self._write_config(True, "")
             handler, _ = self._handler({"secret": "whatever"})
             handler._handle_login()
-            self.assertEqual(list(fofatoto._web_login_fails), [])
+            self.assertEqual(list(self.throttle._failures), [])
             msleep.assert_not_called()
 
     def test_parallel_burst_sleeps_only_up_to_cap(self):
@@ -7300,7 +7650,7 @@ class WebAuthLoginRateLimitTest(unittest.TestCase):
         extra = 8
         n = fofatoto._WEB_AUTH_LOGIN_MAX_FAILS + extra
         entered = threading.Barrier(n)
-        real_cooldown = fofatoto._login_cooldown_remaining
+        real_cooldown = self.throttle.remaining
         wave = {"open": False}
 
         def cooldown(now):
@@ -7321,7 +7671,7 @@ class WebAuthLoginRateLimitTest(unittest.TestCase):
 
         with (
             mock.patch.object(
-                fofatoto, "_login_cooldown_remaining", side_effect=cooldown
+                self.throttle, "remaining", side_effect=cooldown
             ),
             mock.patch.object(fofatoto.time, "sleep") as msleep,
         ):
@@ -7337,7 +7687,7 @@ class WebAuthLoginRateLimitTest(unittest.TestCase):
         self.assertEqual(statuses.count(401), fofatoto._WEB_AUTH_LOGIN_MAX_FAILS)
         self.assertEqual(statuses.count(429), extra)
         self.assertEqual(
-            len(fofatoto._web_login_fails), fofatoto._WEB_AUTH_LOGIN_MAX_FAILS
+            len(self.throttle._failures), fofatoto._WEB_AUTH_LOGIN_MAX_FAILS
         )
 
 
@@ -7580,8 +7930,7 @@ class AccountInfoCacheTest(unittest.TestCase):
     }
 
     def setUp(self):
-        fofatoto._reset_account_info_state()
-        self.addCleanup(fofatoto._reset_account_info_state)
+        self.enterContext(_isolated_account_cache())
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
 
@@ -7617,10 +7966,10 @@ class AccountInfoCacheTest(unittest.TestCase):
     @staticmethod
     def _state(client):
         scope = fofatoto._preview_cache_scope(client.base_url, client.key)
-        return fofatoto._account_info_states[scope]
+        return fofatoto._account_cache._states[scope]
 
     def _age_state(self, client, seconds: float) -> None:
-        with fofatoto._account_info_lock:
+        with fofatoto._account_cache._lock:
             self._state(client).fetched_at -= seconds
 
     @staticmethod
@@ -7631,6 +7980,20 @@ class AccountInfoCacheTest(unittest.TestCase):
                 return True
             time.sleep(0.02)
         return condition()
+
+    def test_cache_instances_isolate_usage_and_budget_for_the_same_client(self):
+        client, calls = self._client([dict(self.USAGE, relay=True, today_remaining=5)])
+        left, right = fofatoto._AccountInfoCache(), fofatoto._AccountInfoCache()
+        for cache in (left, right):
+            cache.payload(client, idle=True)
+        self.assertIs(left.budget(client), left.budget(client))
+        self.assertIsNot(left.budget(client), right.budget(client))
+        left.note_usage(3, client)
+        left.note_usage(0, client)
+        for cache, expected in ((left, (97, 3)), (right, (100, 5))):
+            data = cache.payload(client, idle=True)
+            self.assertEqual((data["remain_api_query"], data["today_remaining"]), expected)
+        self.assertEqual(len(calls), 2)
 
     def test_first_call_fetches_and_caches(self):
         client, calls = self._client([self.USAGE])
@@ -7643,7 +8006,6 @@ class AccountInfoCacheTest(unittest.TestCase):
 
     def test_hunter_points_refresh_after_live_queries_including_during_a_balance_read(self):
         client = fofatoto.HunterClient(fofatoto.HUNTER_BASE_URL, "sample-key")
-        handler = self._handler(client)
         query = 'ip="192.0.2.9"'
         balance = iter([12, 8, 0])
 
@@ -7660,13 +8022,13 @@ class AccountInfoCacheTest(unittest.TestCase):
             mock.patch.object(urllib.request, "urlopen", return_value=response) as upstream,
             mock.patch.object(threading.Thread, "start", autospec=True, side_effect=lambda thread: thread.run()),
         ):
-            self.assertEqual(handler._account_info_payload(client)["rest_equity_point"], 12)
+            self.assertEqual(fofatoto._account_cache.payload(client, idle=True)["rest_equity_point"], 12)
             client.search(query, size=10, fields=["ip"])
-            self.assertTrue(handler._account_info_payload(client)["pending_refresh"])
-            snapshot = handler._account_info_payload(client)
+            self.assertTrue(fofatoto._account_cache.payload(client, idle=True)["pending_refresh"])
+            snapshot = fofatoto._account_cache.payload(client, idle=True)
             self.assertEqual(snapshot["rest_equity_point"], 8)
             self.assertTrue(snapshot["pending_refresh"])
-            snapshot = handler._account_info_payload(client)
+            snapshot = fofatoto._account_cache.payload(client, idle=True)
             self.assertEqual(snapshot["rest_equity_point"], 0)
             self.assertFalse(snapshot["pending_refresh"])
             self.assertEqual(upstream.call_count, 2)
@@ -7725,14 +8087,13 @@ class AccountInfoCacheTest(unittest.TestCase):
         client, _ = self._client([dict(self.USAGE, relay=True, remain_api_query=-1)])
         handler = self._handler(client)
         handler._handle_info()
-        fofatoto._note_quota_used(3, client)
+        fofatoto._account_cache.note_usage(3, client)
         handler._handle_info()
         self.assertEqual(self._served(handler)["remain_api_query"], -1)
 
     def test_delayed_refresh_updates_only_its_account(self):
         for failure in (False, True):
-            with self.subTest(failure=failure):
-                fofatoto._reset_account_info_state()
+            with self.subTest(failure=failure), _isolated_account_cache():
                 old, calls_old = self._client([self.USAGE], key="old-key")
                 new, calls_new = self._client(
                     [dict(self.USAGE, remain_api_query=200)], key="new-key"
@@ -7820,7 +8181,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         client, calls = self._client([dict(self.USAGE, relay=True)])
         handler = self._handler(client)
         handler._handle_info()
-        fofatoto._note_quota_used(30, client)
+        fofatoto._account_cache.note_usage(30, client)
         handler._handle_info()
         d = self._served(handler)
         self.assertEqual(len(calls), 1)  # 缓存期内不再打真实接口
@@ -7835,8 +8196,8 @@ class AccountInfoCacheTest(unittest.TestCase):
         ])
         handler = self._handler(client)
         handler._handle_info()
-        fofatoto._note_quota_used(30, client)
-        fofatoto._note_quota_used(0, client)
+        fofatoto._account_cache.note_usage(30, client)
+        fofatoto._account_cache.note_usage(0, client)
         handler._handle_info()
         data = self._served(handler)
         self.assertEqual(data["today_remaining"], 98)
@@ -7886,7 +8247,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         ])
         handler = self._handler(client)
         handler._handle_info()
-        fofatoto._note_quota_used(20, client)
+        fofatoto._account_cache.note_usage(20, client)
         handler._handle_info()
         self.assertEqual(self._served(handler)["today_remaining"], 99)
         self._age_state(client, fofatoto._ACCOUNT_INFO_TTL + 1)
@@ -7894,19 +8255,18 @@ class AccountInfoCacheTest(unittest.TestCase):
         self.assertTrue(self._wait_for(lambda: not self._state(client).inflight))
         handler._handle_info()
         self.assertEqual(self._served(handler)["today_remaining"], 97)
-        fofatoto._note_quota_used(2, client)
+        fofatoto._account_cache.note_usage(2, client)
         handler._handle_info()
         self.assertEqual(self._served(handler)["today_remaining"], 96)
 
     def test_daily_remaining_preserves_unavailable_values_and_clamps_zero(self):
         for value, expected in ((None, None), ("不限", "不限"), (-1, -1), ("0", 0), (1, 0)):
-            with self.subTest(value=value):
-                fofatoto._reset_account_info_state()
+            with self.subTest(value=value), _isolated_account_cache():
                 client, _ = self._client([dict(self.USAGE, relay=True, today_remaining=value)])
                 handler = self._handler(client)
                 handler._handle_info()
-                fofatoto._note_quota_used(10, client)
-                fofatoto._note_quota_used(10, client)
+                fofatoto._account_cache.note_usage(10, client)
+                fofatoto._account_cache.note_usage(10, client)
                 handler._handle_info()
                 self.assertEqual(self._served(handler)["today_remaining"], expected)
 
@@ -7918,7 +8278,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         client, calls = self._client([usage])
         handler = self._handler(client)
         handler._handle_info()
-        fofatoto._note_quota_used(1, client)
+        fofatoto._account_cache.note_usage(1, client)
         handler._handle_info()
         d = self._served(handler)
         for name in ("remain_api_query", "remain_api_data", "remain_free_point", "fofa_point"):
@@ -7933,7 +8293,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         client, calls = self._client([usage])
         handler = self._handler(client)
         handler._handle_info()
-        fofatoto._note_quota_used(10000, client)
+        fofatoto._account_cache.note_usage(10000, client)
         handler._handle_info()
         d = self._served(handler)
         for name in ("remain_api_query", "remain_api_data", "remain_free_point", "fofa_point"):
@@ -7946,7 +8306,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         )
         handler = self._handler(client)
         handler._handle_info()
-        fofatoto._note_quota_used(20, client)
+        fofatoto._account_cache.note_usage(20, client)
         handler._handle_info()
         d = self._served(handler)
         self.assertEqual(d["remain_api_query"], 480)
@@ -7957,7 +8317,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         )
         handler = self._handler(client)
         handler._handle_info()
-        fofatoto._note_quota_used(5, client)
+        fofatoto._account_cache.note_usage(5, client)
         handler._handle_info()
         d = self._served(handler)
         self.assertEqual(d["remain_api_query"], "N/A")
@@ -8000,7 +8360,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         )
         handler = self._handler(client)
         handler._handle_info()
-        fofatoto._note_quota_used(10, client)
+        fofatoto._account_cache.note_usage(10, client)
         self._age_state(client, fofatoto._ACCOUNT_INFO_TTL + 1)
         handler._handle_info()  # 过期且闲时 → 立即回旧值（本地扣减）+ 后台刷新
         d = self._served(handler)
@@ -8023,9 +8383,8 @@ class AccountInfoCacheTest(unittest.TestCase):
         handler._handle_info()
         self._age_state(client, fofatoto._ACCOUNT_INFO_TTL + 1)
         task = fofatoto.ExportTask(task_id="t-info-busy", status="running")
-        with fofatoto._export_lock:
-            fofatoto._export_tasks["t-info-busy"] = task
-        self.addCleanup(lambda: fofatoto._export_tasks.pop("t-info-busy", None))
+        manager = self.enterContext(_isolated_export_manager())
+        self.assertTrue(manager.register(task))
         handler._handle_info()  # 忙时：只回旧值，不触发刷新
         d = self._served(handler)
         self.assertEqual(d["remain_api_query"], 100)
@@ -8083,7 +8442,7 @@ class AccountInfoCacheTest(unittest.TestCase):
         client, calls = self._client([dict(self.USAGE, relay=True), "refresh-error"])
         handler = self._handler(client)
         handler._handle_info()
-        fofatoto._note_quota_used(10, client)
+        fofatoto._account_cache.note_usage(10, client)
         self._age_state(client, fofatoto._ACCOUNT_INFO_TTL + 1)
         handler._handle_info()
         self.assertTrue(self._served(handler)["pending_refresh"])
@@ -8106,8 +8465,7 @@ class AccountInfoCacheTest(unittest.TestCase):
             ("https://fafaapi.info", "https://fafaapi.info", "old-key", "new-longer-key"),
             ("https://fafaapi.info", "https://api.fafaapi.info", "same-key", "same-key"),
         ):
-            with self.subTest(new_url=new_url, key_changed=old_key != new_key):
-                fofatoto._reset_account_info_state()
+            with self.subTest(new_url=new_url, key_changed=old_key != new_key), _isolated_account_cache():
                 path = Path(self._tmp.name) / "selected.json"
                 path.write_text(json.dumps({"url": old_url, "key": old_key}), encoding="utf-8")
                 handler = fofatoto.FofaWebHandler.__new__(fofatoto.FofaWebHandler)
@@ -8125,6 +8483,7 @@ class AccountInfoCacheTest(unittest.TestCase):
                 thread = threading.Thread(target=old_query)
 
                 def urlopen(url, timeout=None):
+                    url = _outbound_url(url)
                     if "/api/v1/search/all" in url:
                         if threading.current_thread() is thread:
                             started.set()
@@ -8169,13 +8528,13 @@ class AccountInfoCacheTest(unittest.TestCase):
         client_b, _ = self._client([dict(self.USAGE, relay=True, remain_api_query=200)], key="key-b")
         handler_a, handler_b = self._handler(client_a), self._handler(client_b)
         handler_a._handle_info()
-        fofatoto._note_quota_used(30, client_a)
+        fofatoto._account_cache.note_usage(30, client_a)
         handler_b._handle_info()
-        fofatoto._note_quota_used(5, client_b)
+        fofatoto._account_cache.note_usage(5, client_b)
         handler_b._handle_info()
         self.assertEqual(self._served(handler_b)["remain_api_query"], 195)
         handler_a._handle_info()
-        fofatoto._note_quota_used(2, client_a)
+        fofatoto._account_cache.note_usage(2, client_a)
         handler_a._handle_info()
         self.assertEqual(self._served(handler_a)["remain_api_query"], 68)
         self.assertEqual(self._served(handler_a)["local_used"], 32)
@@ -8192,7 +8551,7 @@ class AccountInfoCacheTest(unittest.TestCase):
             urllib.request, "urlopen", lambda url, timeout=None: FakeResponse(payload)
         ):
             client.search("q", size=2, fields="host,ip")
-        with fofatoto._account_info_lock:
+        with fofatoto._account_cache._lock:
             used = self._state(client).rows
         self.assertEqual(used, 2)
 
@@ -8287,5 +8646,218 @@ class TerminalColorTest(unittest.TestCase):
         self.assertEqual(set_modes, [(101, 0x0001 | 0x0004), (102, 0x0001 | 0x0004)])
 
 
+def _browser_check_html() -> str:
+    """在真实页面脚本前安装模拟接口，测试不读取配置，也不访问平台。"""
+    mocks = r"""
+<script>
+const initialAccount=location.hash==="#other"?"other":"fofa";
+sessionStorage.setItem("fofatoto_web_account_id_fofa",initialAccount);
+const sampleConfig={config_instance:"smoke",config_revision:1,accounts:[
+  {id:"fofa",name:"First",provider:"fofa",cache_scope:"mock-fofa"},
+  {id:"other",name:"Second",provider:"fofa",cache_scope:"mock-other"},
+  {id:"hunter",name:"Hunter",provider:"hunter",cache_scope:"mock-hunter"}
+]};
+const sample={
+  provider:"hunter",account_id:"hunter",cache_scope:"mock-hunter",
+  total:777,unique_ips:99,consume_quota:13,rest_quota_text:"9",
+  results:[{ip:"192.0.2.2",port:82,component:[{name:"test",version:"2"}]},
+           {ip:"192.0.2.1",port:80,component:[]}],
+  columns:["ip","port","component"]
+};
+let searches=0,forced=0,failed=false,stopAfter=false,errors=[],delayInfo=null;
+window.addEventListener("error",event=>errors.push(event.message));
+window.addEventListener("unhandledrejection",event=>errors.push(String(event.reason)));
+window.fetch=async function(url){
+  let data={};
+  if(url.startsWith("/api/config")){
+    if(url.includes("reload=1"))forced++;
+    if(failed){failed=false;throw Error("offline verification")}
+    data=sampleConfig;
+  }else if(url.startsWith("/api/info")){
+    const id=new URL(url,location.href).searchParams.get("account_id");
+    const account=sampleConfig.accounts.find(item=>item.id===id);
+    data={...sampleConfig,...account,account_id:id,server_ok:true,username:account.name};
+    if(delayInfo&&id==="fofa")await delayInfo;
+  }else if(url.startsWith("/api/search")){
+    searches++;
+    data=sample;
+    if(stopAfter)failed=true;
+  }else if(url!=="/api/update")throw Error("unexpected request "+url);
+  return {json:async()=>({success:true,data})};
+};
+</script>"""
+    checks = r"""
+<pre id="checks" style="position:fixed;top:0;left:0;z-index:10000;background:#fff;color:#111">Running</pre>
+<script>
+window.addEventListener("load",async()=>{
+  const report=document.getElementById("checks");
+  let count=0;
+  function ok(condition,label){if(!condition)throw Error(label);count++}
+  const metrics=()=>document.getElementById("statsBar").textContent;
+  const tip=()=>document.querySelector("#statsBar .stat-item").title;
+  const change=(id,value)=>{
+    const el=document.getElementById(id);
+    if(el.type==="checkbox")el.checked=value;else el.value=value;
+    el.dispatchEvent(new Event("change",{bubbles:true}));
+  };
+  try{
+    await accountSession.read();
+    const buttons=document.querySelectorAll('button[onclick="accountSession.reload(false,true)"]');
+    buttons.forEach(button=>button.click());
+    ok(forced===2,"manual reload");
+    const original=accountSession.fofa.id;
+    ok(original===initialAccount,"tab selection");
+    change("fofaAccountSelect","fofa");
+    let release;
+    delayInfo=new Promise(resolve=>{release=resolve});
+    const late=accountSession.loadInfo(accountSession.fofa);
+    change("fofaAccountSelect","other");
+    release();delayInfo=null;
+    await late;
+    ok(accountSession.fofa.id==="other"&&accountSession.fofa.info?.account_id==="other","late profile");
+    ok(accountSession.hunter.id==="hunter","independent selection");
+    ok(sessionStorage.getItem(accountSession.fofa.storageKey)==="other","save tab selection");
+    accountSession.sync({...sampleConfig,config_revision:0,accounts:[]},"smoke");
+    ok(accountSession.config.accounts.length===3,"ignore stale revision");
+    ok(!accountSession.sync({...sampleConfig,config_instance:"old"},"old"),"ignore old service");
+    change("fofaAccountSelect",original);
+
+    const digest="A".repeat(32);
+    iconPairs.remember("-123",digest);
+    iconPairs.remember("１２３",digest);
+    iconPairs.remember("-456","invalid");
+    ok(iconPairs.active("-123")["-123"]===digest.toLowerCase(),"normalize icon pair");
+    ok(!iconPairs.active("１２３ -456"),"reject invalid icon pair");
+    ok(createIconPairs(WEB_RULES.iconPairs).active(digest)["-123"]===digest.toLowerCase(),"reload icon pair");
+    change("previewCacheEnabled",true);
+    await previewCache.clear();
+    setInstantProvider("hunter");
+    ok(mapQueryField("component")==="app.name","hunter native");
+    setInstantSyntax("fofa");
+    ok(mapQueryField("component")===""&&mapQueryField("domain")==="host","hunter cross");
+    setInstantSyntax("hunter");
+    stopAfter=true;
+    await doInstantSearch("offline",false,"hunter");
+    ok(searches===1&&!preview.data&&previewRequest.pending,"hold on config failure");
+    stopAfter=false;
+    await doInstantSearch("offline",false,"hunter");
+    ok(searches===1&&preview.data&&!previewRequest.pending,"resume pending");
+    ok(metrics().includes("777")&&metrics().includes("99")&&tip().includes("13"),"initial counts");
+    document.querySelector("#resultsTable th").click();
+    ok(preview.view[0].port===80&&preview.data.results[0].port===82,"sort independence");
+    ok(tip().includes("13")&&metrics().includes("99")&&metrics().includes("777"),"sort keeps quota");
+    addExclusion("port","80");
+    ok(preview.view.length===1&&!metrics().includes("99")&&tip().includes("13"),"exclude");
+    let out;
+    downloadPreviewBlob=content=>{out=content};
+    exportPreview("json");
+    ok(JSON.parse(out).length===1&&JSON.parse(out)[0].component[0].name==="test","raw export");
+    removeExclusion(0);
+    ok(metrics().includes("99"),"unfilter");
+    await doInstantSearch("offline",false,"hunter");
+    ok(preview.cached&&searches===1&&!tip().includes("13"),"IndexedDB hit");
+    sortBy("port");
+    ok(!tip().includes("13"),"cached sort");
+    const rate=previewCache.hitRate(),old=previewCache.generation;
+    await previewCache.clear();
+    ok(preview.view.length===2&&previewCache.hitRate()===rate,"clear preserves view and stats");
+    await previewCache.write("old",sample,old);
+    ok(!await previewCache.read("old"),"stale write");
+    const pending=previewCache.write("toggle",sample,previewCache.generation);
+    change("previewCacheEnabled",false);
+    change("previewCacheEnabled",true);
+    await pending;
+    ok(!await previewCache.read("toggle"),"toggle invalidates writes");
+    await previewCache.write("partial",{...sample,partial:true},previewCache.generation);
+    ok(!await previewCache.read("partial"),"partial result");
+    await previewCache.write("empty",{...sample,results:[]},previewCache.generation);
+    ok(!await previewCache.read("empty"),"empty positive page");
+    for(let i=0;i<=50;i++)await previewCache.write("entry"+i,sample,previewCache.generation);
+    ok(!await previewCache.read("entry0")&&await previewCache.read("entry50"),"LRU");
+    await previewCache.clear();
+
+    setInstantProvider("aggregate");
+    ok(!preview.data&&preview.sortColumn===null,"clear");
+    setInstantSyntax("fofa");
+    ok(mapQueryField("domain")==="host"&&mapQueryField("status_code")==="status_code","aggregate mapping");
+    const agg={provider:"aggregate",columns:["source","ip","port"],
+      sources:{fofa:{total:111,returned:2},hunter:{total:222,returned:2}},
+      results:["Hunter","FOFA","FOFA / Hunter"].map((source,i)=>({source,ip:"192.0.2."+(i+1),port:i+10}))};
+    applyInstantResults(agg,false);
+    document.querySelector('[data-source-filter="both"]').click();
+    ok(preview.view.length===1&&preview.view[0].port===12,"source filter");
+    ok(document.querySelector("#resultsTable tbody .src-cell").title==="FOFA / Hunter","source cell");
+    addExclusion("port","12");
+    ok(!preview.view.length&&document.getElementById("emptyState").style.display==="block","empty view");
+    removeExclusion(0);
+    exportPreview("csv");
+    ok(out.includes("FOFA / Hunter")&&!out.includes("192.0.2.1,"),"csv filter");
+    toggleSourceFilter("both");
+    ok(preview.view.length===3&&metrics().includes("111")&&metrics().includes("222"),"restore");
+    switchMode("batch");switchMode("instant");
+    ok(preview.view.length===3&&document.getElementById("resultsArea").style.display==="block","mode");
+
+    setInstantProvider("fofa");setInstantSyntax("hunter");
+    ok(mapQueryField("domain")==="domain.suffix"&&mapQueryField("url")==="domain"&&!mapQueryField("product"),"fofa cross");
+    ok(!preview.sourceFilter&&!preview.excluded.length&&!preview.data,"state reset");
+    ok(buildUrl("example.test","","8443")==="https://example.test:8443","https fallback");
+    ok(buildUrl("example.test","https",443)==="https://example.test","default port");
+    const many=Array.from({length:1000},(_,i)=>({title:"row"+i,port:i===0?1:2}));
+    applyInstantResults({provider:"fofa",columns:["title","port"],total:1000,results:many},false);
+    const cells=()=>Array.from(document.querySelectorAll("#resultsTable tbody tr:not(.vs-spacer) td:first-child"));
+    ok(cells().length<1000&&cells()[0].title==="row0","initial virtual window");
+    const box=getScrollBox();
+    box.scrollTop=box.scrollHeight;
+    previewTable.resize();
+    ok(cells().at(-1).title==="row999","scroll to bottom");
+    addExclusion("port","2");
+    ok(cells().length===1&&cells()[0].title==="row0","shrink while scrolled");
+    change("fitToWindow",false);
+    ok(document.querySelector("#resultsTable col").style.width.endsWith("px"),"fixed width");
+    clearResults();
+    applyInstantResults({provider:"fofa",columns:["title"],results:[many[1]]},false);
+    ok(cells()[0].title==="row1"&&document.querySelector("#resultsTable col").style.width.endsWith("px"),"layout reset");
+    change("fitToWindow",true);
+    ok(document.querySelector("#resultsTable col").style.width.endsWith("%"),"fit width");
+    ok(accountSession.fofa.id===initialAccount&&sessionStorage.getItem(accountSession.fofa.storageKey)===initialAccount,"keep tab selection");
+    ok(!errors.length,errors.join(","));
+    report.textContent="PASS "+count+" checks, "+searches+" mock search, account "+accountSession.fofa.id;
+  }catch(error){report.textContent="FAIL after "+count+" checks: "+error.stack+" "+errors.join(",")}
+  document.title=report.textContent;
+});
+</script>"""
+    page = fofatoto.render_web_html()
+    return page.replace("<script>", mocks + "\n<script>", 1).replace("</body>", checks + "\n</body>")
+
+
+def _serve_browser_checks() -> None:
+    """可选的浏览器回归入口。仅向本机提供模拟页面，不运行应用服务。"""
+    import http.server
+
+    page = _browser_check_html().encode("utf-8")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/":
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(page)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        print(f"http://127.0.0.1:{server.server_port}/", flush=True)
+        server.timeout = 1
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            server.handle_request()
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--browser"]:
+        _serve_browser_checks()
+    else:
+        unittest.main()

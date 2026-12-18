@@ -10,18 +10,18 @@
 
 | 要改什么 | 相关决策 | 状态 |
 | --- | --- | --- |
-| [入口与交付](#入口与交付) | DEC-005 单文件和零依赖、DEC-032 CLI 与 Web 共享执行流程 | 已确认 |
+| [入口与交付](#入口与交付) | DEC-005 单文件和零依赖、DEC-032 CLI 与 Web 共享执行流程、DEC-034 进程内状态与锁 | 已确认 |
 | [查询结果与错误](#查询结果与错误) | DEC-031 结果表示、错误分类和批量统计 | 已确认 |
 | [配置与鉴权](#配置与鉴权) | DEC-006 请求快照、DEC-007 读取失败、DEC-008 登录设置 | 已确认 |
-| [账号与凭据](#账号与凭据) | DEC-003 账号身份、DEC-010 标签页选择、DEC-009 后台任务绑定 | 已确认 |
-| [平台数据与额度](#平台数据与额度) | DEC-001 额度单位、DEC-027 FOFA 响应校验、DEC-002 Hunter 空结果 | 已确认 |
+| [账号与凭据](#账号与凭据) | DEC-003 账号身份、DEC-010 标签页选择与刷新、DEC-009 后台任务绑定 | 已确认 |
+| [平台数据与额度](#平台数据与额度) | DEC-001 额度单位、DEC-027 FOFA 响应校验、DEC-002 Hunter 空结果、DEC-033 API 请求头 | 已确认 |
 | [FOFA 权限与费用](#fofa-权限与费用) | DEC-029 会员与字段权限、DEC-030 F 点阻断 | 已确认 |
-| [语法与聚合](#语法与聚合) | DEC-015 字段映射、DEC-014 合并条件 | 已确认 |
-| [预览与交互](#预览与交互) | DEC-011 缓存身份、DEC-013 待复核结果、DEC-012 缓存操作、DEC-020 界面反馈 | 已确认 |
+| [语法与聚合](#语法与聚合) | DEC-015 返回列与查询字段映射、DEC-014 合并条件 | 已确认 |
+| [预览与交互](#预览与交互) | DEC-035 预览数量、端口和图标配对规则、DEC-011 缓存身份、DEC-013 待复核结果、DEC-012 缓存操作、DEC-020 表格状态与界面反馈 | 已确认 |
 | [结果与文件](#结果与文件) | DEC-017 数量上限与实际获取比例、DEC-016 两次去重、DEC-004 逐行写出 | 已确认 |
-| [后台任务](#后台任务) | DEC-018 取消与完成、DEC-028 进度快照与轮询、DEC-019 文件保留期 | 已确认 |
+| [后台任务](#后台任务) | DEC-018 任务登记与取消、DEC-028 进度快照与轮询、DEC-019 下载窗口、DEC-026 临时文件隔离与旧版清理、DEC-036 按需生成下载格式 | 已确认 |
 | [成品与兼容性](#成品与兼容性) | DEC-021 Nuitka 参数、DEC-022 输出编码 | 已确认 |
-| [待确认的行为](#待确认的行为) | DEC-023 Hunter 非空短页、DEC-024 CLI 批量退出码、DEC-025 CSV 辅助列、DEC-026 跨进程清理 | 待确认 |
+| [待确认的行为](#待确认的行为) | DEC-023 Hunter 非空短页、DEC-024 CLI 批量退出码、DEC-025 CSV 辅助列 | 待确认 |
 
 ## 入口与交付
 
@@ -33,10 +33,10 @@
 
 | 路径 | 主要调用关系 | 结果归属 |
 | --- | --- | --- |
-| CLI 与 Web 账号检查 | `print_account_status` 或 `_fetch_account_info` → `_read_account_status` → 客户端的 `get_usage` | CLI 打印账号信息，Web 管理独立的缓存和刷新 |
+| CLI 与 Web 账号检查 | `print_account_status` 或 `_AccountInfoCache._fetch` → `_read_account_status` → 客户端的 `get_usage` | CLI 打印账号信息，Web 管理独立的缓存和刷新 |
 | CLI 单次、图标、批量 | `handle_single_mode` 或 `handle_batch_mode` → `_ExportPlan.execute` → `export_results` | CLI 在本地写文件，图标模式复用单次处理 |
 | Web 即时预览 | `doInstantSearch` → 本地配置和缓存检查 → 未命中时进入 `_handle_search` 或 `_handle_aggregate_search` | 浏览器显示、筛选和导出当前视图 |
-| Web 深度导出、批量 | `_submit_web_export` → 后台线程 → `_ExportPlan.execute` → `_complete_web_export` | 服务端用 FOFA 账号生成临时文件，浏览器按任务编号下载 |
+| Web 深度导出、批量 | `_submit_web_export` → 后台线程 → `_ExportPlan.execute` → `_complete_web_export` | 服务端为每个任务保留一份压缩快照，浏览器按任务编号和格式下载 |
 
 CLI 的 Hunter 支持范围是账号检查。账号信息接口暂时不可用时，普通 FOFA 操作仍可继续。`--check` 本身以账号信息为结果，获取失败或没有可展示字段时返回失败，余额为零仍可成功。见 `AccountStatusDisplayTest` 和 `CliSmokeTest`。
 
@@ -59,9 +59,24 @@ Web 在受理任务时创建不可变的 `_ExportPlan`，随客户端一起交�
 
 - CLI 批量逐项目标报告异常并继续。Web 批量可继续处理普通 API 错误，其他意外异常会结束任务。两端均保留已定义的阻断规则。CLI 退出码见 DEC-024。
 - `_read_account_status` 统一过滤展示字段并脱敏。CLI 检查要求至少一个可展示字段，Web 缓存仍区分接口调用成功和失败。
-- `Exporter.write` 统一按格式选择写入方法。CLI 无结果时跳过写文件。Web 正常完成时可生成空文件，写入失败只清理本次预留的文件。
+- CLI 通过 `Exporter.write` 写出用户选择的文件，无结果时跳过写文件。Web 按需转换快照，正常完成时可下载空结果。两端共用逐行写出逻辑（DEC-036）。
 
 回归见 `SharedExportTest`、`BatchPerTargetLimitTest`、`ExporterTest`、`AccountStatusDisplayTest` 和 `AccountInfoCacheTest`。
+
+### DEC-034 各管理对象分别持有进程内状态和锁
+
+CLI 和 Web 共享进程内的 `_update_checker` 与 `_account_cache`。两者的有效期、并发规则和数据范围不同，分别持有各自的锁。网络请求、磁盘读写和线程启动都在锁外执行。
+
+- `_UpdateChecker` 管理禁用标志、内存结果、后台线程和是否打印通知。Web 启动提示与页面轮询复用在途检查，线程启动失败后可重试。内存与磁盘共用有效期判断，成功保留 12 小时，失败保留 1 小时。慢磁盘读取不能覆盖其间完成的检查。
+- `_AccountInfoCache` 按平台、接口地址和凭据划分状态。Web 处理器传入当前是否空闲，缓存负责决定何时刷新和返回哪些本地估计值（DEC-001）。同一凭据的客户端共享同一个 `_FofaBudget`，预算对象自行加锁保护预留、结算和阻断（DEC-030）。切换界面账号不清空保护状态。
+
+Web 服务还共享以下对象，各自独立加锁。
+
+- `_ExportTaskManager` 管理任务登记、进度快照、取消、完成及文件过期清理（DEC-018、DEC-028、DEC-019）。
+- `_IconCache` 以目标、是否允许代理和代理地址为键，按插入顺序保留最多 64 项。抓取在锁外执行，失败和原始图标字节不进缓存。并发请求在写入时复查同一个键，避免重复淘汰。调用方拿到副本。
+- `_LoginThrottle` 管理登录失败窗口（DEC-008）。`_WebAccessLog` 按来源和状态码合并短时间内重复的成功首页访问，串行写出日志。
+
+测试按用例替换实例，后台刷新绑定启动时的实例。见 `UpdateCheckTest`、`AccountInfoCacheTest`、`FofaBudgetTest`、`IconCacheTest` 和 `WebAccessLogTest`。
 
 ## 查询结果与错误
 
@@ -118,6 +133,8 @@ Web 在受理任务时创建不可变的 `_ExportPlan`，随客户端一起交�
 | 仍启用登录，明确写入 `secret = ""` | 暂时锁定登录，等待补充密钥 |
 | 明确配置 `enabled = false` | 关闭登录 |
 
+所有客户端共用一个登录失败窗口。60 秒内累计 5 次失败后，后续请求在窗口限制生效时快速返回 429。登记失败时在锁内再次检查，防止并发请求超出上限。成功登录重置记录。见 `WebAuthLoginRateLimitTest`。
+
 登录凭证由当前密钥验证，轮换密钥会让旧凭证失效。登录和登出是鉴权流程本身，普通配置读取和本地语法转换仍需经过访问校验。错误、账号显示和日志中的敏感值要脱敏。见 `WebAuthConfigTest`、`WebAuthGateTest`、`WebAuthHandlerRouteTest` 和 `RedactTest`。
 
 ## 账号与凭据
@@ -137,9 +154,9 @@ Web 在受理任务时创建不可变的 `_ExportPlan`，随客户端一起交�
 
 ### DEC-010 标签页独立选择两个平台的账号
 
-`accountSelections` 分别保存 FOFA 和 Hunter 的选择，通过 `sessionStorage` 在当前标签页内恢复。用户可以在不同标签页使用不同账号。仅配置 Hunter 时，即时预览可以直接使用 Hunter。聚合页分别检查两个来源，缺失的账号不能由其他账号代替。
+`createAccountSession` 集中管理配置版本、账号资料和轮询计时器。页面隐藏时暂停定期检查，恢复可见时立即复核配置。`accountSession.selections` 分别保存 FOFA 和 Hunter 的选择，通过 `sessionStorage` 在当前标签页内恢复。用户可以在不同标签页使用不同账号。仅配置 Hunter 时，即时预览可以直接使用 Hunter。聚合页分别检查两个来源，缺失的账号不能由其他账号代替。
 
-页面显示的接口用户名跟随 `cache_scope`，防止同名账号轮换后沿用旧资料。改动 `syncAccountConfig`、`chooseAccount` 或 `loadAccountInfo` 时，用两个标签页检查各自的选择，并模拟旧账号资料晚到。接口侧见 `test_aggregate_does_not_substitute_an_unselected_or_wrong_provider_account`。
+页面显示的接口用户名跟随 `cache_scope`，防止同名账号轮换后沿用旧资料。改动 `accountSession.sync`、`chooseAccount` 或 `accountSession.loadInfo` 时，用两个标签页检查各自的选择，并模拟旧账号资料晚到。接口侧见 `test_aggregate_does_not_substitute_an_unselected_or_wrong_provider_account`。
 
 ### DEC-009 后台任务在服务端受理时绑定客户端
 
@@ -151,7 +168,7 @@ Web 在受理任务时创建不可变的 `_ExportPlan`，随客户端一起交�
 
 ### DEC-001 分开统计行数、请求次数和积分
 
-`_note_quota_used` 按凭据范围记账。`_AccountInfo` 在成功刷新余额时记录基准，`_account_cached_payload` 据此计算本地估计值。
+`_account_cache.note_usage` 按凭据范围记账。`_AccountInfo` 在成功刷新余额时记录基准，`_account_cached_payload` 据此计算本地估计值。
 
 | 量 | 单位 | 用途 |
 | --- | --- | --- |
@@ -167,7 +184,7 @@ Web 在受理任务时创建不可变的 `_ExportPlan`，随客户端一起交�
 
 过去，`FofaClient.search` 将缺少的 `size` 和 `results` 分别补成 0 和空列表。这样一来，`{}` 也会计为一次成功查询，浏览器可能持续 24 小时显示错误的零结果。
 
-客户端先处理平台明确返回的错误，再由 `_parse_search_results` 解析成功响应。总量须为非负整数，也接受十进制数字字符串。记录列表须为数组，保留字符串行和短行补空的兼容行为。只有整页解析成功后才调用 `_note_quota_used`。
+客户端先处理平台明确返回的错误，再由 `_parse_search_results` 解析成功响应。总量须为非负整数，也接受十进制数字字符串。记录列表须为数组，保留字符串行和短行补空的兼容行为。只有整页解析成功后才调用 `_account_cache.note_usage`。
 
 | FOFA 响应 | 本地成功计次 | Web 预览 |
 | --- | --- | --- |
@@ -190,6 +207,10 @@ Web 在受理任务时创建不可变的 `_ExportPlan`，随客户端一起交�
 | 非空短页已经达到报告总量 | 正常结束。总量仍较大时见 DEC-023 |
 
 不要仅根据空表推断账户权限、剩余积分或平台实际命中数。测试见 `test_hunter_preview_handles_null_arr_with_positive_total_and_reports_quota`、`test_aggregate_forwards_hunter_quota_and_accepts_null_arr_with_positive_total` 和 `test_hunter_multipage_pagination_and_partial_recovery`。
+
+### DEC-033 API 请求携带客户端标识
+
+FOFA 前置的 Cloudflare 会以 HTTP 403 拒绝 `Python-urllib` 默认 `User-Agent`，即使密钥和网络正常。`_read_api_json`、`FofaClient.search` 与 `HunterClient._get` 统一通过 `_api_request` 构造 `urllib.request.Request`，发送 `Accept: application/json` 和 `User-Agent: fofatoto/<APP_VERSION>`。测试中的 `urlopen` mock 通过 `_outbound_url` 兼容 `Request` 对象，回归见 `ApiRequestHeadersTest`。
 
 ## FOFA 权限与费用
 
@@ -247,7 +268,9 @@ Web 在受理任务时创建不可变的 `_ExportPlan`，随客户端一起交�
 | --- | --- | --- |
 | 查询语法 | `_QUERY_FIELDS`、`_QueryConverter` | 原生语法透传。跨平台只转换可等价表达的条件，保留括号和字面量，失败时给出位置 |
 | 返回列 | `FofaResult`、`HUNTER_FIELD_CATEGORIES`、`AGGREGATE_FIELD_MAP` | 按平台读取实际字段，再生成用于展示的列 |
-| 界面操作 | `mapQueryField`、`applyQueryPick` | 依据当前输入语法处理拖拽和点选，聚合表的地名显示值可能需要反向转换 |
+| 界面操作 | `_web_query_fields`、`mapQueryField`、`applyQueryPick` | 依据当前输入语法处理拖拽和点选，聚合表的地名显示值可能需要反向转换 |
+
+`_web_query_fields()` 为每个来源指定可用的列，按语义从 `_QUERY_FIELDS` 取两端的规范查询名，通过 `render_web_html()` 注入。输入别名只用于解析。FOFA 主域名列和聚合的完整主机名列分别对应不同查询字段。聚合状态码取解析后的值，不能直接使用返回列映射里的原始响应头。Hunter 独有列仅保留原生操作。新增转换规则不会自动开放新的跨语法拖拽列。见 `test_query_column_mapping_uses_canonical_syntax_and_preserves_native_exceptions`。
 
 来源决定使用哪个平台，语法决定如何理解输入。手动切换语法保留原文，点击转换按钮才替换文本。聚合模式要求明确语法。编辑器允许的空占位符只用于编辑场景。
 
@@ -266,6 +289,14 @@ FOFA 图标值和 Hunter 图标值来自不同算法，跨平台转换依赖已�
 
 ## 预览与交互
 
+### DEC-035 预览数量、端口和图标配对规则由 Python 提供
+
+`_preview_limits` 同时用于生成下拉选项和校验请求数量。FOFA 默认 100 条，上限 10000 条。Hunter 默认 10 条，上限 1000 条。聚合沿用 Hunter 默认值，取两端较小的上限。Hunter 的单页大小只决定分页和界面提示，不能用作预览总上限。
+
+`render_web_html` 将单页大小、缺省协议时采用 HTTPS 的端口和 HTTP(S) 默认端口注入 `WEB_RULES`。`build_url` 与 `buildUrl` 共用这些值，分别处理各自输入的类型。见 `test_preview_options_and_url_rules_follow_backend_constants`。
+
+`iconPairs` 从 `WEB_RULES.iconPairs` 读取配对数量上限和校验模式。本地恢复与新配对使用同一校验，MD5 统一转为小写。`_normalize_icon_pairs` 在服务端独立校验输入。修改模式时保持 Python 和 JavaScript 正则兼容。见 `test_icon_pair_limit_and_patterns_come_from_backend`。
+
 ### DEC-011 缓存跟随实际执行的语义
 
 `doInstantSearch` 先读取本地 `/api/config`。它受登录保护，但无需请求平台账号信息。跨语法或聚合预览可经本地 `/api/query/convert` 计算目标语句。命中 IndexedDB 时跳过平台搜索接口，仍会核对本地配置。
@@ -276,16 +307,16 @@ FOFA 图标值和 Hunter 图标值来自不同算法，跨平台转换依赖已�
 
 ### DEC-013 收到结果后再核对账号
 
-远端查询可能已经消耗额度。本地配置复核短暂失败时，`pendingPreview` 在当前页面内保留响应，下一次配置读取可继续核对。重新发起相同预览时也可以复用这份待核对的结果。
+远端查询可能已经消耗额度。本地配置复核短暂失败时，`previewRequest.pending` 在当前页面内保留响应，下一次配置读取可继续核对。重新发起相同预览时也可以复用这份待核对的结果。
 
 | 判断依据 | 防止的错误 |
 | --- | --- |
-| `instantSearchRequestId` 和待处理请求的身份 | 较早的响应覆盖新的查询 |
+| `previewRequest.id` 和待处理请求的身份 | 较早的响应覆盖新的查询 |
 | 账号 ID 与 `cache_scope` | 同名换密钥或切换账号后展示旧数据 |
 | `config_instance` 和 `config_revision` | 过时的配置响应覆盖较新选择 |
-| `previewCacheGeneration` | 清空或切换缓存后，旧请求又把数据写回 |
+| `previewCache.generation` | 清空或切换缓存后，旧请求又把数据写回 |
 
-复核请求须在收到结果后发起。改动 `readAccountConfig`、`finishPendingPreview` 时，应分别模拟复核失败后恢复、切换账号、切换来源和清空缓存。参考 v1.11.0 的预览重试记录与提交 `95acb79`。
+复核请求须在收到结果后发起。改动 `accountSession.read`、`finishPendingPreview` 时，应分别模拟复核失败后恢复、切换账号、切换来源和清空缓存。参考 v1.11.0 的预览重试记录与提交 `95acb79`。
 
 ### DEC-012 清缓存、重新查询、删除历史是不同操作
 
@@ -296,21 +327,25 @@ FOFA 图标值和 Hunter 图标值来自不同算法，跨平台转换依赖已�
 | `localStorage` | 查询历史、累计命中统计、图标配对等 | 保留 |
 | `sessionStorage` | 当前标签页的账号选择 | 保留 |
 
-预览缓存保留 24 小时，最多 50 条、合计 50 MiB、单条 5 MiB。超限或浏览器存储不可用时仍展示可用响应。过期清理与按最近使用时间淘汰只扫描索引元数据，避免为清理而读取全部结果。
+`createPreviewCache` 集中管理 IndexedDB 连接、清理计时器、命中统计和缓存开关。写入事务开始时及索引扫描完成后都要核对缓存版本。预览缓存保留 24 小时，最多 50 条、合计 50 MiB、单条 5 MiB。超限或浏览器存储不可用时仍展示可用响应。过期清理与按最近使用时间淘汰只扫描索引元数据，避免为清理而读取全部结果。
 
 `canCachePreview` 在读取和写入时逐个检查来源。正常零结果可以缓存。部分完成、任一来源报告有匹配却没有记录的预览，以及后台导出文件都不进入该缓存。页面、接口与文件下载的 HTTP `no-store` 和应用主动管理的 IndexedDB 分属不同机制。
 
 旧条目没有 `fofaValidated` 标记，无法区分合法零结果和 DEC-027 中的缺字段响应。单源或聚合中的 FOFA 总量和返回数都为正时，仍可复用旧条目。其他含 FOFA 的旧条目在下次主动查询时按未命中处理，成功后按新规则缓存。升级不会在后台发起查询或清空 Hunter 缓存。见 `test_preview_cache_checks_each_source_on_read_and_write`。
 
-命中后才显示「重新查询」。点击后删除对应条目并跳过此次查缓存，主动刷新和关闭缓存时的请求不计入命中率。命中时不显示旧响应里的实时积分消耗。相关入口为 `clearPreviewCache`、`writePreviewCache` 和 `formatHunterQuotaNote`。下载响应见 `test_download_does_not_enter_browser_http_cache`。
+命中后才显示「重新查询」。点击后删除对应条目并跳过此次查缓存，主动刷新和关闭缓存时的请求不计入命中率。命中时不显示旧响应里的实时积分消耗。相关入口为 `previewCache.clear`、`previewCache.write` 和 `formatHunterQuotaNote`。下载响应见 `test_download_does_not_enter_browser_http_cache`。
 
 ### DEC-020 区分查询反馈、统计和表格操作
 
 蓝色 `queryLoading` 保留在结果区下方，仅在即时查询期间出现。查询错误在输入框旁的 `queryFeedback` 显示纯文本。清缓存只更新相关状态，复制和预览导出反馈显示在表格工具栏。
 
-排序保留平台命中数和已知的独立 IP 数。来源筛选和「不看」改变可见行，独立 IP 随视图重新统计。无法统计时显示「—」，空表显示零。预览导出遵循当前筛选。表格和 CSV 可把组件、标签转成可读文字，JSON 保留数组。
+`createPreviewState` 统一初始化和重置表格。`preview.data` 保存原始响应，`preview.rows` 只复制行引用供排序，`preview.view` 是表格、复制和导出共用的可见行。清表不会丢弃等待复核的响应。切换来源、语法或离开即时模式时由 `invalidatePreviewRequest` 作废旧请求（DEC-013）。
 
-见 `renderCurrentView`、`filteredPreviewRows`、`exportPreview` 和 `WebHtmlRenderTest`。模板断言能检查事件绑定和文案，异步顺序与交互仍要在页面验证。
+排序保留平台命中数和已知的独立 IP 数。来源筛选和「不看」改变可见行，独立 IP 随视图重新统计。无法统计时显示「—」，空表显示零。Hunter 实时积分提示在重绘时保留，命中缓存时隐藏。预览导出遵循当前筛选。表格和 CSV 可把组件、标签转成可读文字，JSON 保留数组。
+
+`createPreviewTable` 管理列宽、行高、滚动事件和当前渲染窗口。筛选后按新行数限制窗口起点，清表时取消待执行的滚动重绘，保留适应窗口的设置。见 `renderCurrentView`、`filteredPreviewRows`、`exportPreview` 和 `WebHtmlRenderTest`。
+
+运行 `python test_fofatoto.py --browser`，在 180 秒内打开终端给出的本机地址。页面加载真实内嵌脚本，接口由模拟数据替代，不读取配置。等待标题和页面报告显示 `PASS`。保留第一页，在第二个标签页打开同一地址并附加 `#other`。两页应分别保留 First 和 Second。检查覆盖迟到的资料、待复核结果、缓存读写与淘汰、排序筛选、导出和长表滚动。
 
 ## 结果与文件
 
@@ -344,25 +379,27 @@ FOFA 图标值和 Hunter 图标值来自不同算法，跨平台转换依赖已�
 
 ### DEC-018 取消请求与最终结果分开处理
 
-Web 的导出和批量共用 `_export_tasks`。`_submit_web_export` 在同一把 `_export_lock` 下检查并登记任务，避免多标签页同时通过检查。已请求取消的任务不再占用并发名额，旧线程仍可能在等待网络请求返回或收尾。线程启动失败时 `_start_export_thread` 把任务置为失败，释放名额。
+Web 导出和批量共用进程内的 `_ExportTaskManager` 实例。`_submit_web_export` 把任务和已绑定的执行参数交给 `submit`。管理器通过 `register` 在同一把锁下检查并登记任务，避免多标签页同时通过检查。已请求取消的任务不再占用并发名额，旧线程仍可能在等待网络请求返回或收尾。管理器在任务锁外创建和启动工作线程。任一步失败时，`submit` 把任务置为失败，释放名额。账号缓存通过 `busy()` 判断是否适合后台刷新。
 
-运行中由 `EVENT_*` 事件通知控制台和 Web 回调。`_sleep_interruptible` 可以打断等待，已经发出的网络请求可能稍后才返回。`_complete_web_export` 在写文件前检查取消、放弃和失败状态。写文件期间也可能收到取消，因此 `_finish_export_task` 在锁内再次核对取消标志，和结果字段、完成时间一起发布终态。
+运行中由 `EVENT_*` 事件通知控制台和 Web 回调。`_sleep_interruptible` 可以打断等待，已经发出的网络请求可能稍后才返回。`_complete_web_export` 在写文件前检查取消、放弃和失败状态。写文件期间也可能收到取消，因此 `_ExportTaskManager.finish` 在锁内再次核对取消标志，和结果字段、完成时间一起发布终态。已发布的终态不会被迟到的进度、取消或重复完成覆盖。放弃标志一旦设置就不能被后续保存请求撤销。
 
 | 情况 | Web 任务结果 | 文件 |
 | --- | --- | --- |
-| 正常完成，包括成功但零条 | `done` | 生成文件，数据可为空 |
+| 正常完成，包括成功但零条 | `done` | 生成快照，数据可为空 |
 | 批量中每个目标都发生 API 错误 | `error` | 不生成 |
-| 一部分目标发生 API 错误，另一部分成功但零条 | `done`，`partial=True` | 仍生成文件 |
+| 一部分目标发生 API 错误，另一部分成功但零条 | `done`，`partial=True` | 仍生成快照 |
 | 子任务已返回部分结果 | 最终批量结果保留 `partial=True` | 保留可用结果 |
 | 保存并取消，已有记录且写入成功 | `done`，`partial=True` | 可下载 |
-| 放弃本次导出，或取消时没有记录 | `error` | 清理本次文件 |
-| 文件写入失败 | `error` | 清理本次已写和未写完的文件 |
+| 放弃本次导出，或取消时没有记录 | `error` | 释放本次快照 |
+| 快照写入失败 | `error` | 关闭本次未写完的快照 |
 
-以上规则适用于 Web。CLI 无结果时不写文件，批量退出码见 DEC-024。相关历史为 `3933a78` 和 `2522f2b`。回归见 `BatchPerTargetLimitTest`、`ExportCancellationTest` 和 `SleepInterruptibleTest`。
+以上规则适用于 Web。CLI 无结果时不写文件，批量退出码见 DEC-024。相关历史为 `3933a78` 和 `2522f2b`。回归见 `ExportTaskTest`、`BatchPerTargetLimitTest`、`ExportCancellationTest` 和 `SleepInterruptibleTest`。
 
 ### DEC-028 进度快照与轮询绑定同一任务
 
-`_handle_progress` 持有 `_export_lock` 时调用 `ExportTask.progress_snapshot`，一次读取状态、行数、耗时等公开字段，再释放锁发送响应。运行中按当前时间计算耗时，结束后用 `finished_at` 固定耗时。内部文件路径留在服务端。
+管理器在任务锁内调用 `ExportTask.apply_progress` 和 `apply_batch_progress`。单次导出先更新计数再检查取消，批量子任务先检查取消再累计。保留部分结果时允许中断与完成事件收尾。
+
+`_handle_progress` 调用管理器的 `snapshot`。管理器在锁内通过 `ExportTask.progress_snapshot` 一次读取状态、行数、耗时等公开字段，释放锁后才由处理器发送响应。运行中按当前时间计算耗时，结束后用 `finished_at` 固定耗时。快照与下载计数留在服务端。
 
 浏览器原先每 800 毫秒发起一次请求，慢响应可能晚于完成响应到达，覆盖下载入口。深度导出和批量现在共用 `submitExport`。提交开始即登记 `activeExport`，`pollProgress` 处理完上次响应，再等待 800 毫秒请求下一次进度。只有当前任务可以更新面板、处理取消失败或解除忙碌状态。
 
@@ -370,11 +407,25 @@ Web 的导出和批量共用 `_export_tasks`。`_submit_web_export` 在同一把
 
 ### DEC-019 下载窗口从任务完成时算起
 
-长任务可能运行超过 30 分钟。若从创建时间起算，用户可能刚收到完成通知就无法下载。`_cleanup_export_tasks` 只处理已结束的任务，优先使用 `finished_at`，缺少完成时间才回退到 `created_at`。服务运行时每 60 秒检查一次，保留期为 30 分钟。
+长任务可能运行超过 30 分钟。若从创建时间起算，用户可能刚收到完成通知就无法下载。
 
-`_write_web_exports` 为每个格式独占预留路径，并记录当前任务拥有的文件。写入失败时只能清理本次预留的路径，尤其要保护同一秒内其他任务生成的同名文件。任务表位于进程内，重启后的边界见 DEC-026。
+`_ExportTaskManager.cleanup` 只处理已结束的任务，优先使用 `finished_at`，缺少完成时间才回退到 `created_at`。服务运行时每 60 秒检查一次，保留期为 30 分钟。清理线程由管理器启停，每次启动使用独立的停止信号。任务在锁内移出，快照在锁外关闭。`download` 在任务锁内登记和释放下载引用，转换与发送都在锁外执行。到期清理后不再接受新下载，已有下载由最后一个使用者关闭快照。
 
-回归见 `test_cleanup_anchors_to_finished_at`、`test_cleanup_removes_expired_and_files` 和 `WebExportPrivacyTest`。
+回归见 `test_cleanup_anchors_to_finished_at`、`test_cleanup_removes_expired_and_files`、`test_expiry_during_download_closes_only_after_last_reader` 和 `test_cleanup_timer_can_stop_and_restart_without_reusing_stop_signal`。
+
+### DEC-026 新任务独占临时文件，Web 启动时清理旧版过期文件
+
+旧版所有实例都在系统临时目录下使用 `fofa_web_exports`，共享临时目录的不同 Linux 用户可能因目录归属不同而无法导出。新任务直接使用 `tempfile.TemporaryFile`，独占创建、关闭即删除。POSIX 下文件没有可供其他进程按名称打开的目录项。下载名称只用于 HTTP 响应。服务重启后不恢复下载入口。
+
+`_cleanup_legacy_web_exports` 在 Web 绑定成功后、处理请求前检查旧目录。旧版没有实例标记，因此只处理最后修改距今超过 30 分钟保留期及一次 60 秒清理间隔、符合旧导出命名规则的普通单链接文件。跳过符号链接、重解析点、无关文件和子目录。POSIX 要求旧目录归当前有效用户所有且无组及其他用户权限，按目录描述符检查并删除当前用户的文件。Windows 仅处理用户默认的 `%LOCALAPPDATA%\Temp`。不能确认或正在占用的文件保留，后续启动再检查。用户另存的文件和 CLI 输出不属于该清理范围。
+
+回归见 `LegacyWebExportCleanupTest`。测试必须把临时目录和 Windows 用户本地目录指向隔离目录。跨进程验证时同时保留另一实例的下载，检查两个用户的文件独立性。
+
+### DEC-036 后台任务只保留一份压缩快照，下载时按需转换
+
+`_prepare_web_export` 在完成时通过 `Exporter` 去重，记录 CSV 列序和用户字段。`_WebExport` 把输出所需的字典和 TXT 值逐行写入 gzip 压缩快照。显式 JSON 选择的列可能无法还原 CSV 动态列和 TXT 值（DEC-025），因此保留两者需要的信息。任务管理器不长期持有结果列表。
+
+下载 CSV、JSON 或 TXT 时，`render` 在当前快照的独立锁下读取并转换。CLI 与 Web 共用 `_write_csv_rows`、`_write_json_rows`、`_write_txt_values`。每次下载使用独立的 `SpooledTemporaryFile`，超过 1 MiB 时转到系统临时文件，发送或断开后关闭。先生成所选格式再发送长度及响应头，转换失败可以在保留期内重试。重复下载会重新转换，无需重新查询。回归见 `WebExportPrivacyTest` 和 `ExporterTest`。
 
 ## 成品与兼容性
 
@@ -414,12 +465,6 @@ Web 的导出和批量共用 `_export_tasks`。`_submit_web_export` 在同一把
 
 需要确认动态辅助字段是否属于例外，尤其要考虑已有 CSV 使用者。已确认的去重取值和列顺序规则见 `DedupTest` 与 `MergeDedupFieldsTest`，这些测试没有单独约定该场景的最终表头。
 
-### DEC-026 服务重启后由谁清理过期文件
-
-可复现的边界是服务在保留期内退出，新进程无法从内存任务表找到上一进程的文件。原任务下载入口不再可用，文件可能仍留在临时目录中。当前定时清理覆盖本进程登记的任务。
-
-需要确认是否承诺跨进程清理，以及多个实例共用临时目录时如何判断文件归属。验证时使用隔离临时目录和独立进程，保留其他实例的有效文件作为对照。
-
 ## 如何验证和更新
 
 ### 回归检查
@@ -430,6 +475,8 @@ Web 的导出和批量共用 `_export_tasks`。`_submit_web_export` 在同一把
 
 | 场景 | 观察点 |
 | --- | --- |
+| 模拟 Hunter 响应后首次配置复核失败，再次提交相同预览，排序、排除、恢复并命中缓存 | 只发生一次平台查询，实时积分提示在排序和筛选后仍可见，命中缓存后隐藏 |
+| 聚合结果仅看双源，再排除全部可见行，恢复后导出并切换来源 | 空视图可恢复，导出与可见行一致，切换来源后清空排序和筛选 |
 | 分别用 `{}` 和 `{"size": 0, "results": []}` 模拟 FOFA 响应，每组重复查询两次 | 前者两次都报错，后者第二次命中缓存。旧版零结果须重新核实一次 |
 | 延迟首个进度响应超过两个轮询间隔，再依次返回运行中和完成 | 同时最多一个进度请求。完成后轮询停止，三个下载按钮都使用完成任务的编号 |
 | 保存并取消，先返回运行中再返回部分完成，下一任务开始后才返回旧取消请求的错误 | 运行中响应保留「取消中」提示，部分完成可以下载。旧错误不影响新任务的面板和轮询 |

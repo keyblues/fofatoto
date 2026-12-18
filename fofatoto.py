@@ -11,12 +11,14 @@ import argparse
 import base64
 import csv
 import errno
+import gzip
 import hashlib
 import hmac
 import html
 import http.client
 import http.cookies
 import http.server
+import io
 import ipaddress
 import json
 import math
@@ -25,6 +27,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,6 +40,7 @@ import uuid
 import webbrowser
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -90,6 +94,9 @@ LEGACY_CONFIG_JSON = json.dumps(
 ) + "\n"
 DEFAULT_WEB_PORT = 17380
 FOFA_PAGE_MAX_SIZE = 10000
+FOFA_PREVIEW_DEFAULT_SIZE = 100
+_URL_DEFAULT_PORTS = {"http": "80", "https": "443"}
+_URL_HTTPS_PORTS = (_URL_DEFAULT_PORTS["https"], "8443", "4443")
 DEFAULT_FIELD_LIST = [
     "host",
     "ip",
@@ -743,7 +750,7 @@ td{max-width:240px}
 </div>
 <div class="account-popup-actions">
 <button type="button" class="mini-btn" id="accountDetailsToggle" onclick="toggleAccountPopupDetails()" hidden>查看详情</button>
-<button type="button" class="mini-btn" onclick="reloadAccountConfig(false,true)">重新读取账号配置</button>
+<button type="button" class="mini-btn" onclick="accountSession.reload(false,true)">重新读取账号配置</button>
 </div>
 </div>
 </details>
@@ -762,7 +769,7 @@ td{max-width:240px}
 <ul id="configIssues" hidden></ul>
 <code id="configPath"></code>
 <details><summary id="configExampleTitle">查看配置示例</summary><pre id="configTemplate"></pre></details>
-<button type="button" class="mini-btn" onclick="reloadAccountConfig(false,true)">重新读取配置</button>
+<button type="button" class="mini-btn" onclick="accountSession.reload(false,true)">重新读取配置</button>
 </div>
 <div class="card search-card">
 <div class="search-row">
@@ -793,17 +800,17 @@ td{max-width:240px}
 <label class="option-control" data-fofa-preview>数量<span class="select-field">
 <select id="instantSize">
 <button type="button"><selectedcontent></selectedcontent></button>
-<option value="10">10</option><option value="20">20</option><option value="50">50</option><option value="100" selected>100</option><option value="200">200</option><option value="500">500</option><option value="1000">1000</option><option value="2000">2000</option><option value="5000">5000</option><option value="10000">10000</option>
+__FOFA_PREVIEW_OPTIONS__
 </select></span></label>
 <label class="option-control" id="hunterPreviewSize" hidden>数量<span class="select-field">
 <select id="instantHunterSize">
 <button type="button"><selectedcontent></selectedcontent></button>
-<option value="10" selected>10</option><option value="20">20</option><option value="50">50</option><option value="100">100</option><option value="200">200</option><option value="500">500</option><option value="1000">1000</option>
+__HUNTER_PREVIEW_OPTIONS__
 </select></span></label>
 <label class="option-control" id="aggregatePreviewSize" hidden>每源数量<span class="select-field">
 <select id="instantAggregateSize">
 <button type="button"><selectedcontent></selectedcontent></button>
-<option value="10" selected>10</option><option value="20">20</option><option value="50">50</option><option value="100">100</option><option value="200">200</option><option value="500">500</option><option value="1000">1000</option>
+__AGGREGATE_PREVIEW_OPTIONS__
 </select></span></label>
 </div>
 <div class="instant-selectors">
@@ -816,7 +823,7 @@ td{max-width:240px}
 </div>
 <div class="instant-actions">
 <button class="mini-btn" data-icon-extract onclick="openIconModal()">Icon 提取</button>
-<div class="settings-wrap"><button class="mini-btn" onclick="toggleSettings(event)">设置</button><div class="settings-popup" id="settingsPopup"><label><input type="checkbox" id="fitToWindow" checked onchange="toggleFitToWindow(this)"> 适应窗口宽度</label><label data-fofa-preview><input type="checkbox" id="instantFull"> 全部数据</label><label data-pick-query><input type="checkbox" id="instantAutoQuery"> 选取查询后自动搜索</label><label><input type="checkbox" id="showHistory" checked onchange="toggleShowHistory(this)"> 显示历史记录</label><div class="cache-settings"><label><input type="checkbox" id="previewCacheEnabled" checked onchange="togglePreviewCache(this)"> 缓存预览结果</label><div class="cache-summary" id="previewCacheSummary">正在读取缓存...</div><div class="cache-summary" id="previewCacheStats">缓存命中 0 次，命中率 0%</div><div class="cache-hint">24 小时过期；单条最多 5 MiB，总计最多 50 MiB。深度、批量导出不缓存。</div><button type="button" class="mini-btn" onclick="clearPreviewCache()">清空查询缓存</button></div>
+<div class="settings-wrap"><button class="mini-btn" onclick="toggleSettings(event)">设置</button><div class="settings-popup" id="settingsPopup"><label><input type="checkbox" id="fitToWindow" checked onchange="previewTable.setFit(this.checked)"> 适应窗口宽度</label><label data-fofa-preview><input type="checkbox" id="instantFull"> 全部数据</label><label data-pick-query><input type="checkbox" id="instantAutoQuery"> 选取查询后自动搜索</label><label><input type="checkbox" id="showHistory" checked onchange="toggleShowHistory(this)"> 显示历史记录</label><div class="cache-settings"><label><input type="checkbox" id="previewCacheEnabled" checked onchange="previewCache.toggle(this.checked)"> 缓存预览结果</label><div class="cache-summary" id="previewCacheSummary">正在读取缓存...</div><div class="cache-summary" id="previewCacheStats">缓存命中 0 次，命中率 0%</div><div class="cache-hint">24 小时过期；单条最多 5 MiB，总计最多 50 MiB。深度、批量导出不缓存。</div><button type="button" class="mini-btn" onclick="previewCache.clear()">清空查询缓存</button></div>
 <button type="button" class="mini-btn" id="logoutBtn" style="display:none;margin-top:6px" onclick="logoutWebAuth()">退出登录</button></div></div>
 </div>
 <span class="cache-status" hidden><span class="cache-note" id="previewCacheSource"></span><button class="mini-btn" id="refreshPreviewBtn" style="display:none" onclick="executeSearch(true)" title="跳过缓存，重新查询会使用当前账号的额度">重新查询</button></span>
@@ -885,128 +892,71 @@ var searchForms={
   hunter:{categories:__HUNTER_FIELD_CATEGORIES_JSON__,fields:__HUNTER_DEFAULT_FIELDS_JSON__,draft:"",inputSyntax:"",sizeInputId:"instantHunterSize"},
   aggregate:{categories:__AGGREGATE_FIELD_CATEGORIES_JSON__,fields:__AGGREGATE_DEFAULT_FIELDS_JSON__,inputSyntax:"",sizeInputId:"instantAggregateSize"}
 };
-var FOFA_TO_HUNTER_QUERY_FIELDS={
-  ip:"ip",port:"ip.port",domain:"domain.suffix",host:"domain",url:"domain",
-  title:"web.title",header:"header",server:"header.server",
-  protocol:"protocol",base_protocol:"protocol.transport",banner:"protocol.banner",
-  os:"ip.os",asn:"as.number",org:"as.org",country:"ip.country",
-  region:"ip.province",city:"ip.city",icp:"icp.number",cert:"cert"
-};
-var HUNTER_QUERY_FIELDS={
-  ip:"ip",port:"ip.port",domain:"domain",url:"domain",protocol:"protocol",
-  base_protocol:"protocol.transport",is_web:"is_web",web_title:"web.title",
-  status_code:"header.status_code",header_server:"header.server",
-  header:"header",banner:"protocol.banner",component:"app.name",os:"ip.os",
-  ip_tag:"ip.tag",asset_tag:"asset.tag",is_risk_protocol:"is_risk_protocol",
-  isp:"ip.isp",as_org:"as.org",country:"ip.country",province:"ip.province",
-  city:"ip.city",company:"icp.name",number:"icp.number",
-  icp_exception:"icp.exception",cert_sha256:"cert.sha-256",ssl_certificate:"cert"
-};
-var HUNTER_TO_FOFA_QUERY_FIELDS={
-  ip:"ip",port:"port",domain:"host",url:"host",protocol:"protocol",
-  base_protocol:"base_protocol",web_title:"title",status_code:"status_code",
-  header_server:"server",header:"header",banner:"banner",os:"os",
-  as_org:"org",country:"country",province:"region",city:"city",
-  number:"icp",ssl_certificate:"cert"
-};
-var AGGREGATE_QUERY_FIELDS={
-  ip:{fofa:"ip",hunter:"ip"},
-  port:{fofa:"port",hunter:"ip.port"},
-  protocol:{fofa:"protocol",hunter:"protocol"},
-  base_protocol:{fofa:"base_protocol",hunter:"protocol.transport"},
-  domain:{fofa:"host",hunter:"domain"},
-  url:{fofa:"host",hunter:"domain"},
-  title:{fofa:"title",hunter:"web.title"},
-  status_code:{fofa:"status_code",hunter:"header.status_code"},
-  server:{fofa:"server",hunter:"header.server"},
-  os:{fofa:"os",hunter:"ip.os"},
-  header:{fofa:"header",hunter:"header"},
-  banner:{fofa:"banner",hunter:"protocol.banner"},
-  cert:{fofa:"cert",hunter:"cert"},
-  org:{fofa:"org",hunter:"as.org"},
-  icp:{fofa:"icp",hunter:"icp.number"},
-  country:{fofa:"country",hunter:"ip.country"},
-  region:{fofa:"region",hunter:"ip.province"},
-  city:{fofa:"city",hunter:"ip.city"}
-};
-var QUERY_BOOL_FIELDS=new Set(["is_web","is_risk_protocol","icp.exception","cert.is_expired","is_ipv6"]);
+var WEB_RULES=__WEB_RULES_JSON__;
+var QUERY_FIELDS=__WEB_QUERY_FIELDS_JSON__;
+var QUERY_BOOL_FIELDS=new Set(QUERY_FIELDS.booleans);
 var COUNTRY_ZH_TO_CODE=__COUNTRY_ZH_TO_CODE_JSON__;
 var REGION_ZH_TO_EN=__REGION_ZH_TO_EN_JSON__;
 var CITY_ZH_TO_EN=__CITY_ZH_TO_EN_JSON__;
-var iconPairMap=new Map();
-function loadIconPairs(){
+function createIconPairs(rules){
+  var pairs=new Map(),storageKey="fofa_icon_pairs";
+  var hashPattern=new RegExp("^(?:"+rules.hashPattern+")$");
+  var md5Pattern=new RegExp("^(?:"+rules.md5Pattern+")$");
+  function add(hash,md5,refresh){
+    var fh=String(hash||"").trim(),hm=String(md5||"").trim().toLowerCase();
+    if(!hashPattern.test(fh)||!md5Pattern.test(hm))return false;
+    if(refresh)pairs.delete(fh);
+    pairs.set(fh,hm);
+    return true;
+  }
+  function trim(){
+    while(pairs.size>rules.limit)pairs.delete(pairs.keys().next().value);
+  }
   try{
-    var raw=JSON.parse(localStorage.getItem("fofa_icon_pairs")||"[]");
-    if(!Array.isArray(raw))return;
-    raw.forEach(function(item){
-      if(!Array.isArray(item)||item.length!==2)return;
-      var fh=String(item[0]||"").trim(),hm=String(item[1]||"").trim().toLowerCase();
-      if(/^-?\d{1,12}$/.test(fh)&&/^[0-9a-f]{32}$/.test(hm))iconPairMap.set(fh,hm);
+    var raw=JSON.parse(localStorage.getItem(storageKey)||"[]");
+    if(Array.isArray(raw))raw.forEach(function(item){
+      if(Array.isArray(item)&&item.length===2)add(item[0],item[1],false);
     });
-    while(iconPairMap.size>32){var oldest=iconPairMap.keys().next().value;iconPairMap.delete(oldest)}
+    trim();
   }catch(e){}
-}
-function saveIconPairs(){
-  try{localStorage.setItem("fofa_icon_pairs",JSON.stringify(Array.from(iconPairMap.entries())))}catch(e){}
-}
-function rememberIconPair(hash,md5){
-  var fh=String(hash||"").trim(),hm=String(md5||"").trim().toLowerCase();
-  if(!/^-?\d{1,12}$/.test(fh)||!/^[0-9a-f]{32}$/.test(hm))return;
-  iconPairMap.delete(fh);
-  iconPairMap.set(fh,hm);
-  while(iconPairMap.size>32){var oldest=iconPairMap.keys().next().value;iconPairMap.delete(oldest)}
-  saveIconPairs();
-}
-loadIconPairs();
-function activeIconPairs(query){
-  if(!iconPairMap.size||!query)return null;
-  var lower=query.toLowerCase(),out={},count=0;
-  iconPairMap.forEach(function(md5,hash){
-    if(query.indexOf(hash)>-1||lower.indexOf(md5)>-1){out[hash]=md5;count++}
-  });
-  return count?out:null;
-}
-var instantProvider="fofa",searchFormProvider="fofa",queryEditorSyntax="fofa";
-var currentMode="instant",currentResults=[],currentTotal=0,currentColumns=[],currentView=[],rowHeight=0,OVERSCAN=10,previewRendered=false,sortColumn=null,sortAsc=true,historyActiveIndex=-1,historyVisibleItems=[],vsLastWindow=null;
-var activeExport=null,downloadTaskId=null;
-var currentPreviewSources=null,currentUniqueIps=null,currentPreviewCached=false;
-var instantSearchRequestId=0;
-var pendingPreview=null;
-var ACCOUNT_CONFIG_INTERVAL=5000,ACCOUNT_REFRESH_INTERVAL=180000;
-var accountRefreshTimer=null,accountConfig=null,legacyAccountId="";
-var accountSelections={fofa:makeAccountSelection("fofa","FOFA"),hunter:makeAccountSelection("hunter","Hunter")};
-var fofaAccount=accountSelections.fofa,hunterAccount=accountSelections.hunter;
-var accountPopupProvider="fofa",accountPopupShowsDetails=false;
-var accountProfileNames=new Map(),accountProfileRetryAt=new Map(),accountProfileLoading=false;
-var PREVIEW_CACHE_TTL=24*60*60*1000,PREVIEW_CACHE_MAX_BYTES=50*1024*1024,PREVIEW_CACHE_ENTRY_BYTES=5*1024*1024,PREVIEW_CACHE_MAX_ENTRIES=50;
-var previewCacheDbPromise=null,previewCacheEnabled=true,previewCacheGeneration=0;
-var previewCacheStats={hits:0,lookups:0};
-function loadPreviewCacheStats(){try{var stats=JSON.parse(localStorage.getItem("fofa_preview_cache_stats")||"null");if(stats)previewCacheStats={hits:Number(stats.hits)||0,lookups:Number(stats.lookups)||0}}catch(e){}}
-function savePreviewCacheStats(){try{localStorage.setItem("fofa_preview_cache_stats",JSON.stringify(previewCacheStats))}catch(e){}}
-function previewCacheHitRate(){return (previewCacheStats.lookups?Math.round(previewCacheStats.hits*1000/previewCacheStats.lookups)/10:0)+"%"}
-function updatePreviewCacheStats(){var el=document.getElementById("previewCacheStats");if(el)el.textContent="缓存命中 "+previewCacheStats.hits+" 次，命中率 "+previewCacheHitRate()}
-function notePreviewCacheLookup(hit){loadPreviewCacheStats();previewCacheStats.lookups++;if(hit)previewCacheStats.hits++;savePreviewCacheStats();updatePreviewCacheStats()}
-function openPreviewCache(){
-  if(typeof indexedDB==="undefined")return Promise.resolve(null);
-  if(!previewCacheDbPromise)previewCacheDbPromise=new Promise(function(resolve){
-    var request;try{request=indexedDB.open("fofatoto_preview_cache",1)}catch(e){resolve(null);return}
-    request.onupgradeneeded=function(){var store=request.result.createObjectStore("queries",{keyPath:"key"});store.createIndex("by_lru",["last_used","bytes","expires_at"])};
-    request.onsuccess=function(){var db=request.result;db.onversionchange=function(){db.close();previewCacheDbPromise=null};resolve(db)};
-    request.onerror=function(){resolve(null)};
-  });
-  return previewCacheDbPromise;
-}
-function previewCacheTransaction(mode,action){
-  return openPreviewCache().then(function(db){
-    if(!db)return null;
-    return new Promise(function(resolve,reject){
-      var tx=db.transaction("queries",mode),result=null;
-      tx.oncomplete=function(){resolve(result)};
-      tx.onabort=tx.onerror=function(){reject(tx.error)};
-      action(tx.objectStore("queries"),function(value){result=value});
+  function remember(hash,md5){
+    if(!add(hash,md5,true))return;
+    trim();
+    try{localStorage.setItem(storageKey,JSON.stringify(Array.from(pairs)))}catch(e){}
+  }
+  function active(query){
+    if(!pairs.size||!query)return null;
+    var lower=query.toLowerCase(),out=null;
+    pairs.forEach(function(md5,hash){
+      if(query.includes(hash)||lower.includes(md5)){
+        if(!out)out={};
+        out[hash]=md5;
+      }
     });
-  }).catch(function(){return null});
+    return out;
+  }
+  return {remember,active};
 }
+var iconPairs=createIconPairs(WEB_RULES.iconPairs);
+var instantProvider="fofa",searchFormProvider="fofa",queryEditorSyntax="fofa";
+var currentMode="instant",historyActiveIndex=-1,historyVisibleItems=[];
+var activeExport=null,downloadTaskId=null;
+// 配置复核可能晚于清表，待确认响应与已展示的表格分开管理。
+var previewRequest={id:0,pending:null};
+function invalidatePreviewRequest(keepPending=false){
+  previewRequest.id++;
+  if(!keepPending)previewRequest.pending=null;
+}
+function createPreviewState(data=null,cached=false){
+  // 排序只修改行引用的副本，原始响应仍可用于缓存和重绘统计。
+  var rows=data?.results?.slice()||[];
+  return {
+    data:data,cached:cached,rows:rows,view:rows,
+    columns:data?.columns?.length?data.columns:Object.keys(rows[0]||{}),
+    excluded:[],sourceFilter:null,sortColumn:null,sortAsc:true
+  };
+}
+var preview=createPreviewState();
 function normalizeCacheQuery(query,syntax){
   var text=String(query||"").trim();
   if(!text)return "";
@@ -1061,9 +1011,9 @@ function normalizeCacheQuery(query,syntax){
   if(needsCond||depth!==0)return text;
   return parts.join("");
 }
-async function convertQueryForCache(query,source,target,iconPairs){
+async function convertQueryForCache(query,source,target,matchedPairs){
   var payload={query:query,source:source,target:target};
-  if(iconPairs)payload.icon_pairs=iconPairs;
+  if(matchedPairs)payload.icon_pairs=matchedPairs;
   try{
     var resp=await fetch("/api/query/convert",{
       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
@@ -1079,7 +1029,7 @@ async function resolvePreviewCacheKey(provider,scope,params,requestId){
     var targetQuery=params.query;
     if(syntax!==provider){
       var converted=await convertQueryForCache(params.query,syntax,provider,params.icon_pairs);
-      if(requestId!==instantSearchRequestId)return "";
+      if(requestId!==previewRequest.id)return "";
       if(!converted)return previewCacheKey(scope,params);
       targetQuery=converted;
     }
@@ -1090,7 +1040,7 @@ async function resolvePreviewCacheKey(provider,scope,params,requestId){
   }
   var other=syntax==="fofa"?"hunter":"fofa";
   var convertedOther=await convertQueryForCache(params.query,syntax,other,params.icon_pairs);
-  if(requestId!==instantSearchRequestId)return "";
+  if(requestId!==previewRequest.id)return "";
   if(!convertedOther)return previewCacheKey(scope,params);
   var fofaQuery=syntax==="fofa"?params.query:convertedOther;
   var hunterQuery=syntax==="hunter"?params.query:convertedOther;
@@ -1111,31 +1061,6 @@ function previewCacheKey(scope,params){
   if(pairList)key.push(pairList);
   return JSON.stringify(key);
 }
-function previewCachePlan(entries,now,incoming){
-  var remove=[],keep=[];
-  entries.forEach(function(entry){if(entry.expires_at<=now||(incoming&&entry.key===incoming.key))remove.push(entry.key);else keep.push(entry)});
-  if(incoming)keep.push({key:incoming.key,last_used:incoming.last_used,bytes:incoming.bytes,expires_at:incoming.expires_at});
-  keep.sort(function(a,b){return a.last_used-b.last_used});
-  var bytes=keep.reduce(function(sum,entry){return sum+entry.bytes},0);
-  while(keep.length>PREVIEW_CACHE_MAX_ENTRIES||bytes>PREVIEW_CACHE_MAX_BYTES){var old=keep.shift();bytes-=old.bytes;remove.push(old.key)}
-  return {remove:remove,count:keep.length,bytes:bytes,stored:!!incoming&&keep.some(function(entry){return entry.key===incoming.key})};
-}
-function prunePreviewCacheStore(store,incoming,finish){
-  var entries=[],cursor=store.index("by_lru").openKeyCursor();
-  cursor.onsuccess=function(){
-    var item=cursor.result;
-    if(item){entries.push({key:item.primaryKey,last_used:item.key[0],bytes:item.key[1],expires_at:item.key[2]});item.continue();return}
-    var plan=previewCachePlan(entries,Date.now(),incoming);
-    plan.remove.forEach(function(key){store.delete(key)});
-    if(incoming&&plan.stored)store.put(incoming);
-    finish(plan);
-  };
-}
-function updatePreviewCacheSummary(stats){
-  var el=document.getElementById("previewCacheSummary");
-  if(el)el.textContent=stats?("缓存 "+stats.count+" 条 · 数据 "+(stats.bytes/1024/1024).toFixed(1)+" / 50 MiB"):"浏览器缓存不可用";
-}
-function cleanPreviewCache(){return previewCacheTransaction("readwrite",function(store,finish){prunePreviewCacheStore(store,null,finish)}).then(updatePreviewCacheSummary)}
 function canCachePreview(data,fofaValidated){
   if(!data||data.partial||!Array.isArray(data.results))return false;
   function complete(provider,total,returned){
@@ -1149,38 +1074,141 @@ function canCachePreview(data,fofaValidated){
     return source&&!source.error&&complete(provider,source.total,source.returned);
   });
 }
-function readPreviewCache(key){
-  if(!previewCacheEnabled||!key)return Promise.resolve(null);
-  return previewCacheTransaction("readwrite",function(store,finish){
-    var request=store.get(key);
-    request.onsuccess=function(){
-      var entry=request.result;
-      if(!entry)return;
-      if(entry.expires_at<=Date.now()){store.delete(key);return}
-      entry.last_used=Date.now();store.put(entry);finish(entry);
+function createPreviewCache(){
+  var dbPromise=null,enabled=true,generation=0,cleanupTimer=null;
+  var totals={hits:0,lookups:0};
+  var ttl=24*60*60*1000,maxEntries=50,maxBytes=50*1024*1024,entryBytes=5*1024*1024;
+
+  function active(token){return enabled&&token===generation}
+  function loadStats(){
+    try{
+      var saved=JSON.parse(localStorage.getItem("fofa_preview_cache_stats")||"null");
+      if(saved)totals={hits:Number(saved.hits)||0,lookups:Number(saved.lookups)||0};
+    }catch(e){}
+  }
+  function hitRate(){
+    return (totals.lookups?Math.round(totals.hits*1000/totals.lookups)/10:0)+"%";
+  }
+  function showStats(){
+    var el=document.getElementById("previewCacheStats");
+    if(el)el.textContent="缓存命中 "+totals.hits+" 次，命中率 "+hitRate();
+  }
+  function noteLookup(hit){
+    loadStats();
+    totals.lookups++;
+    if(hit)totals.hits++;
+    try{localStorage.setItem("fofa_preview_cache_stats",JSON.stringify(totals))}catch(e){}
+    showStats();
+  }
+  function open(){
+    if(typeof indexedDB==="undefined")return Promise.resolve(null);
+    if(!dbPromise)dbPromise=new Promise(function(resolve){
+      var request;try{request=indexedDB.open("fofatoto_preview_cache",1)}catch(e){resolve(null);return}
+      request.onupgradeneeded=function(){var store=request.result.createObjectStore("queries",{keyPath:"key"});store.createIndex("by_lru",["last_used","bytes","expires_at"])};
+      request.onsuccess=function(){var db=request.result;db.onversionchange=function(){db.close();dbPromise=null};resolve(db)};
+      request.onerror=function(){resolve(null)};
+    });
+    return dbPromise;
+  }
+  function transaction(action){
+    return open().then(function(db){
+      if(!db)return null;
+      return new Promise(function(resolve,reject){
+        var tx=db.transaction("queries","readwrite"),result=null;
+        tx.oncomplete=function(){resolve(result)};
+        tx.onabort=tx.onerror=function(){reject(tx.error)};
+        action(tx.objectStore("queries"),function(value){result=value});
+      });
+    }).catch(function(){return null});
+  }
+  function planEviction(entries,now,incoming){
+    var remove=[],keep=[];
+    entries.forEach(function(entry){if(entry.expires_at<=now||(incoming&&entry.key===incoming.key))remove.push(entry.key);else keep.push(entry)});
+    if(incoming)keep.push({key:incoming.key,last_used:incoming.last_used,bytes:incoming.bytes,expires_at:incoming.expires_at});
+    keep.sort(function(a,b){return a.last_used-b.last_used});
+    var bytes=keep.reduce(function(sum,entry){return sum+entry.bytes},0);
+    while(keep.length>maxEntries||bytes>maxBytes){var old=keep.shift();bytes-=old.bytes;remove.push(old.key)}
+    return {remove:remove,count:keep.length,bytes:bytes,stored:!!incoming&&keep.some(function(entry){return entry.key===incoming.key})};
+  }
+  function prune(store,incoming,finish,token){
+    var entries=[],cursor=store.index("by_lru").openKeyCursor();
+    cursor.onsuccess=function(){
+      var item=cursor.result;
+      if(item){entries.push({key:item.primaryKey,last_used:item.key[0],bytes:item.key[1],expires_at:item.key[2]});item.continue();return}
+      if(incoming&&!active(token)){finish({skipped:true});return}
+      var plan=planEviction(entries,Date.now(),incoming);
+      plan.remove.forEach(function(key){store.delete(key)});
+      if(incoming&&plan.stored)store.put(incoming);
+      finish(plan);
     };
-  }).then(async function(entry){
-    if(!entry)return null;
-    var data=JSON.parse(await entry.body.text());
-    return canCachePreview(data,entry.fofaValidated)?{data:data,created_at:entry.created_at}:null;
-  }).catch(function(){return null});
+  }
+  function showSummary(stats){
+    var el=document.getElementById("previewCacheSummary");
+    if(el)el.textContent=stats?("缓存 "+stats.count+" 条 · 数据 "+(stats.bytes/1024/1024).toFixed(1)+" / 50 MiB"):"浏览器缓存不可用";
+  }
+  function clean(){return transaction(function(store,finish){prune(store,null,finish)}).then(showSummary)}
+  function read(key){
+    if(!enabled||!key)return Promise.resolve(null);
+    return transaction(function(store,finish){
+      var request=store.get(key);
+      request.onsuccess=function(){
+        var entry=request.result;
+        if(!entry)return;
+        if(entry.expires_at<=Date.now()){store.delete(key);return}
+        entry.last_used=Date.now();store.put(entry);finish(entry);
+      };
+    }).then(async function(entry){
+      if(!entry)return null;
+      var data=JSON.parse(await entry.body.text());
+      return canCachePreview(data,entry.fofaValidated)?{data:data,created_at:entry.created_at}:null;
+    }).catch(function(){return null});
+  }
+  function remove(key){return transaction(function(store,finish){store.delete(key);finish(true)})}
+  function write(key,data,token){
+    if(!key||!active(token)||!canCachePreview(data,true))return Promise.resolve("disabled");
+    var body;try{body=new Blob([JSON.stringify(data)],{type:"application/json"})}catch(e){return Promise.resolve("unavailable")}
+    var bytes=body.size+new Blob([key]).size;
+    if(bytes>entryBytes)return remove(key).then(function(){return "too_large"});
+    var now=Date.now(),entry={key:key,body:body,bytes:bytes,created_at:now,last_used:now,expires_at:now+ttl,fofaValidated:true};
+    return transaction(function(store,finish){
+      if(!active(token)){finish({skipped:true});return}
+      prune(store,entry,finish,token);
+    }).then(function(stats){
+      if(!active(token)||stats?.skipped)return "disabled";
+      showSummary(stats);
+      return stats&&stats.stored?"stored":"unavailable";
+    });
+  }
+  function toggle(checked){
+    enabled=checked;generation++;
+    if(!enabled)setPreviewCacheSource("");
+    try{localStorage.setItem("fofa_preview_cache_enabled",enabled?"1":"0")}catch(e){}
+  }
+  function clear(){
+    generation++;
+    return transaction(function(store,finish){
+      store.clear();finish({count:0,bytes:0});
+    }).then(function(stats){
+      if(stats)setPreviewCacheSource("");
+      showSummary(stats);
+    });
+  }
+  function refresh(){
+    loadStats();showStats();return clean();
+  }
+  function init(){
+    try{enabled=localStorage.getItem("fofa_preview_cache_enabled")!=="0"}catch(e){}
+    var el=document.getElementById("previewCacheEnabled");if(el)el.checked=enabled;
+    refresh();
+    if(cleanupTimer===null)cleanupTimer=setInterval(clean,60000);
+  }
+  return {
+    init,refresh,clear,toggle,active,read,write,remove,noteLookup,hitRate,
+    get enabled(){return enabled},
+    get generation(){return generation}
+  };
 }
-function deletePreviewCacheEntry(key){return previewCacheTransaction("readwrite",function(store,finish){store.delete(key);finish(true)})}
-function writePreviewCache(key,data,generation){
-  if(!previewCacheEnabled||!key||generation!==previewCacheGeneration)return Promise.resolve("disabled");
-  var body;try{body=new Blob([JSON.stringify(data)],{type:"application/json"})}catch(e){return Promise.resolve("unavailable")}
-  var bytes=body.size+new Blob([key]).size;
-  if(bytes>PREVIEW_CACHE_ENTRY_BYTES)return deletePreviewCacheEntry(key).then(function(){return "too_large"});
-  var now=Date.now(),entry={key:key,body:body,bytes:bytes,created_at:now,last_used:now,expires_at:now+PREVIEW_CACHE_TTL,fofaValidated:true};
-  return previewCacheTransaction("readwrite",function(store,finish){
-    if(!previewCacheEnabled||generation!==previewCacheGeneration){finish({skipped:true});return}
-    prunePreviewCacheStore(store,entry,finish);
-  }).then(function(stats){
-    if(stats&&stats.skipped)return "disabled";
-    updatePreviewCacheSummary(stats);
-    return stats&&stats.stored?"stored":"unavailable";
-  });
-}
+var previewCache=createPreviewCache();
 function setPreviewCacheSource(text,cacheHit){
   var el=document.getElementById("previewCacheSource"),btn=document.getElementById("refreshPreviewBtn");
   var msg=text||"";
@@ -1189,20 +1217,6 @@ function setPreviewCacheSource(text,cacheHit){
   el.parentElement.hidden=!msg;
   btn.style.display=cacheHit?"":"none";
   fitResultsHeight();
-}
-function togglePreviewCache(el){previewCacheEnabled=el.checked;previewCacheGeneration++;if(!previewCacheEnabled)setPreviewCacheSource("");try{localStorage.setItem("fofa_preview_cache_enabled",previewCacheEnabled?"1":"0")}catch(e){}}
-function clearPreviewCache(){
-  previewCacheGeneration++;
-  return previewCacheTransaction("readwrite",function(store,finish){store.clear();finish({count:0,bytes:0})}).then(function(stats){
-    if(stats)setPreviewCacheSource("");
-    updatePreviewCacheSummary(stats);
-  });
-}
-function initPreviewCache(){
-  try{previewCacheEnabled=localStorage.getItem("fofa_preview_cache_enabled")!=="0"}catch(e){}
-  var el=document.getElementById("previewCacheEnabled");if(el)el.checked=previewCacheEnabled;
-  loadPreviewCacheStats();updatePreviewCacheStats();
-  cleanPreviewCache();setInterval(cleanPreviewCache,60000);
 }
 function initFieldSelector(){renderChips();renderFieldPanel();var ctrl=document.getElementById("fieldControl");var trig=document.createElement("div");trig.className="field-trigger";trig.id="fieldTrigger";trig.textContent="+";trig.addEventListener("click",function(e){e.stopPropagation();toggleFieldPanel()});ctrl.appendChild(trig);document.getElementById("fpSearch").addEventListener("input",filterFields);var fieldRowDown=false;document.addEventListener("mousedown",function(e){fieldRowDown=!!(e.target.closest&&e.target.closest(".field-row"))},true);document.addEventListener("click",function(){var p=document.getElementById("fieldPanel");if(p.classList.contains("open")&&!fieldRowDown)p.classList.remove("open")});document.addEventListener("keydown",function(e){if(e.key==="Escape")document.getElementById("fieldPanel").classList.remove("open")})}
 var dragField=null,dragFromPanel=false;
@@ -1252,7 +1266,15 @@ function toggleField(f){var i=selectedFields.indexOf(f);if(i>-1)selectedFields.s
 function removeField(f){var i=selectedFields.indexOf(f);if(i>-1){selectedFields.splice(i,1);renderChips();renderFieldPanel()}}
 function filterFields(){var q=document.getElementById("fpSearch").value.trim().toLowerCase();var total=0;document.querySelectorAll("#fpBody .fp-category").forEach(function(cat){var v=0;cat.querySelectorAll(".fp-field").forEach(function(b){var m=!q||b.dataset.field.indexOf(q)>-1;b.classList.toggle("hidden",!m);if(m){v++;total++}});cat.style.display=v>0?"":"none"});var old=document.getElementById("fpEmpty");if(total===0&&q){if(!old){var el=document.createElement("div");el.id="fpEmpty";el.className="fp-empty";el.textContent="无匹配字段";document.getElementById("fpBody").appendChild(el)}}else if(old)old.remove()}
 function getSelectedFields(){return selectedFields.join(",")}
-document.addEventListener("DOMContentLoaded",function(){checkUpdate();initFieldSelector();initPreviewCache();setupAccountPicker();setupModeTabs();setupSearchShortcut();setupQueryDropTarget();setupTableCopy();var sh=document.getElementById("showHistory");if(sh)sh.checked=getShowHistory();updateLayout();startAccountRefresh();document.addEventListener("visibilitychange",onVisibilityChange);window.addEventListener("resize",function(){autoResizeQueryInput();updateLayout();if(previewRendered&&currentResults.length){if(!isResultsTableVisible()){colWidthsRef=null}else if(fitToWindow){var box=getScrollBox(),avail=Math.max(box.clientWidth,760);if(avail!==lastTableAvail){colWidthsRef=null;stabilizeColumnWidths()}}}renderVirtual()})});
+document.addEventListener("DOMContentLoaded",function(){
+  checkUpdate();initFieldSelector();previewCache.init();accountSession.init();
+  setupModeTabs();setupSearchShortcut();setupQueryDropTarget();setupTableCopy();
+  var sh=document.getElementById("showHistory");if(sh)sh.checked=getShowHistory();
+  updateLayout();
+  window.addEventListener("resize",function(){
+    autoResizeQueryInput();updateLayout();previewTable.resize();
+  });
+});
 function setupModeTabs(){document.querySelectorAll(".mode-tab").forEach(function(t){t.addEventListener("click",function(){switchMode(this.dataset.mode)})})}
 function modeButtonText(){return currentMode==="instant"?"搜索":(currentMode==="export"?"导出":"批量查询")}
 function refreshModeButton(){var btn=document.getElementById("searchBtn");btn.textContent=modeButtonText();btn.className="btn btn-primary"}
@@ -1264,15 +1286,10 @@ function inputQuerySyntax(){
 function canInsertNativeIcon(){return searchFormProvider==="aggregate"||searchFormProvider===queryEditorSyntax}
 function canPickQuery(){return searchFormProvider==="aggregate"||searchFormProvider===queryEditorSyntax}
 function mapQueryField(field){
-  if(searchFormProvider==="fofa"){
-    if(queryEditorSyntax==="fofa")return field==="url"?"host":(field==="lastupdatetime"?"":field);
-    return FOFA_TO_HUNTER_QUERY_FIELDS[field]||"";
+  if(searchFormProvider==="fofa"&&queryEditorSyntax==="fofa"){
+    return field==="url"?"host":(field==="lastupdatetime"?"":field);
   }
-  if(searchFormProvider==="hunter"){
-    return queryEditorSyntax==="hunter"?(HUNTER_QUERY_FIELDS[field]||""):(HUNTER_TO_FOFA_QUERY_FIELDS[field]||"");
-  }
-  var entry=AGGREGATE_QUERY_FIELDS[field];
-  return entry?(entry[queryEditorSyntax]||""):"";
+  return QUERY_FIELDS[searchFormProvider][field]?.[queryEditorSyntax]||"";
 }
 function syncSearchForm(keepInput=false){
   var provider=searchProvider(),syntax=inputQuerySyntax(),aggregate=provider==="aggregate";
@@ -1324,8 +1341,7 @@ function setInstantProvider(provider){
   if(provider==="aggregate"&&!searchForms.aggregate.inputSyntax)searchForms.aggregate.inputSyntax=queryEditorSyntax;
   instantProvider=provider;
   document.getElementById("instantProvider").value=provider;
-  pendingPreview=null;
-  instantSearchRequestId++;
+  invalidatePreviewRequest();
   clearResults();
   if(currentMode==="instant")clearMessage();
   syncSearchForm();
@@ -1335,8 +1351,7 @@ function setInstantSyntax(syntax){
   var previous=inputQuerySyntax();
   searchForms[instantProvider].inputSyntax=syntax;
   if(inputQuerySyntax()!==previous){
-    pendingPreview=null;
-    instantSearchRequestId++;
+    invalidatePreviewRequest();
     clearResults();
     clearMessage();
   }
@@ -1347,11 +1362,11 @@ async function convertPreviewQuery(){
   var target=aggregate?(source==="fofa"?"hunter":"fofa"):instantProvider;
   if(currentMode!=="instant"||source===target)return;
   if(!query.trim()){showMessage("error","请先输入查询语句");return}
-  var requestId=instantSearchRequestId,payload={query:query,source:source,target:target,allow_empty:true};
-  var pairs=activeIconPairs(query);
+  var requestId=previewRequest.id,payload={query:query,source:source,target:target,allow_empty:true};
+  var pairs=iconPairs.active(query);
   if(pairs)payload.icon_pairs=pairs;
   function stillEditing(){
-    return currentMode==="instant"&&requestId===instantSearchRequestId&&input.value===query;
+    return currentMode==="instant"&&requestId===previewRequest.id&&input.value===query;
   }
   try{
     var response=await fetch("/api/query/convert",{
@@ -1372,7 +1387,7 @@ async function convertPreviewQuery(){
 }
 function switchMode(mode){
   if(activeExport&&currentMode!==mode){showMessage("error","已有导出任务正在运行，请先取消或等待完成");return}
-  if(currentMode==="instant"&&mode!=="instant"){pendingPreview=null;instantSearchRequestId++}
+  if(currentMode==="instant"&&mode!=="instant")invalidatePreviewRequest();
   currentMode=mode;
   document.querySelectorAll(".mode-tab").forEach(function(t){t.classList.toggle("active",t.dataset.mode===mode)});
   document.getElementById("instantOptions").style.display=mode==="instant"?"":"none";
@@ -1381,9 +1396,9 @@ function switchMode(mode){
   if(!document.getElementById("searchBtn").disabled)refreshModeButton();
   syncSearchForm();
   clearMessage();
-  if(mode==="instant"&&previewRendered&&currentView.length){stabilizeColumnWidths();renderVirtual()}
+  if(mode==="instant"&&preview.view.length)previewTable.resize();
 }
-function syncModeContent(){var results=document.getElementById("resultsArea"),panel=document.getElementById("exportPanel");if(results)results.style.display=currentMode==="instant"&&previewRendered?"block":"none";if(panel)panel.style.display=(currentMode==="export"||currentMode==="batch")&&panel.classList.contains("show")?"":"none"}
+function syncModeContent(){var results=document.getElementById("resultsArea"),panel=document.getElementById("exportPanel");if(results)results.style.display=currentMode==="instant"&&preview.data?"block":"none";if(panel)panel.style.display=(currentMode==="export"||currentMode==="batch")&&panel.classList.contains("show")?"":"none"}
 function autoResizeQueryInput(){var el=document.getElementById("queryInput");if(!el)return;el.style.height="auto";var h=el.scrollHeight;var maxH=el===document.activeElement?Math.floor(window.innerHeight-160):200;el.style.height=Math.max(34,Math.min(h,maxH))+"px";var dd=document.getElementById("historyDropdown");if(dd&&dd.classList.contains("show")){dd.style.top=el.getBoundingClientRect().height+4+"px";fitHistoryDropdown()}updateLayout()}
 function setupSearchShortcut(){var input=document.getElementById("queryInput");input.addEventListener("focus",function(){renderHistorySuggestions(true);autoResizeQueryInput()});input.addEventListener("input",function(){renderHistorySuggestions(false);autoResizeQueryInput()});input.addEventListener("blur",function(){input.style.height="calc(1.5em + 18px)";var dd=document.getElementById("historyDropdown");if(dd)dd.style.top="";updateLayout()});input.addEventListener("keydown",function(e){var dd=document.getElementById("historyDropdown"),open=dd&&dd.classList.contains("show");if(e.key==="ArrowDown"){e.preventDefault();if(!open)renderHistorySuggestions(true);moveHistorySelection(1)}else if(e.key==="ArrowUp"){e.preventDefault();if(!open)renderHistorySuggestions(true);moveHistorySelection(-1)}else if(e.key==="Escape"){closeHistorySuggestions()}else if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();if(open&&historyActiveIndex>-1&&pickActiveHistory()){return}closeHistorySuggestions();executeSearch()}})}
 function hasTopLevelOr(query){
@@ -1477,8 +1492,8 @@ function renderAccountOptions(state){
   var section=document.getElementById(state.provider+"Accounts"),select=state.view.select;
   var accounts=state.accounts,id=state.scope?state.id:"";
   var labels=accounts.map(function(account){
-    if(state===fofaAccount&&!account.use_profile_name)return account.name;
-    return accountProfileNames.get(account.cache_scope)||account.name;
+    if(state===accountSession.fofa&&!account.use_profile_name)return account.name;
+    return accountSession.profileName(account.cache_scope)||account.name;
   });
   var counts=new Map(),displayName="";
   var usedLabels=new Set(labels);
@@ -1513,20 +1528,6 @@ function renderAccountOptions(state){
   var content=select.querySelector("selectedcontent"),text=select.selectedOptions[0]?.textContent||"";
   if(content&&content.textContent!==text)content.textContent=text;
 }
-function rememberAccountUsername(d){
-  var username=typeof d.username==="string"?accountValueText(d.username):"—";
-  if(username==="-")username="—";
-  if((d.account_use_profile_name||d.provider==="hunter")&&d.server_ok===true){
-    if(username!=="—"){
-      accountProfileNames.set(d.cache_scope,username);
-      accountProfileRetryAt.delete(d.cache_scope);
-    }else{
-      accountProfileNames.delete(d.cache_scope);
-      accountProfileRetryAt.set(d.cache_scope,Date.now()+ACCOUNT_REFRESH_INTERVAL);
-    }
-  }
-  return username;
-}
 function renderFofaAvatar(d){
   var avatar=document.getElementById("accountAvatar"),url=String(d.avatar||"").trim();
   if(url&&avatar.getAttribute("src")!==url){
@@ -1553,10 +1554,10 @@ function fofaVipText(d){
 function renderAccountFacts(state,d,username){
   var facts=[];
   if(username!=="—"&&username!==state.view.select.title){
-    facts.push([state===fofaAccount?"接口用户名":"账号名称",username,true]);
+    facts.push([state===accountSession.fofa?"接口用户名":"账号名称",username,true]);
   }
   facts.push(["服务地址",d.service_url,true],["服务器",d.server_ok?"正常":"异常",false,d.server_ok?"ok":"fail"]);
-  if(state!==fofaAccount){
+  if(state!==accountSession.fofa){
     facts.push(["账号类型",d.hunter_account_type],["剩余权益积分",d.rest_equity_point]);
     if("rest_free_point" in d||"day_free_point" in d){
       facts.push(["今日免费积分",accountValueText(d.rest_free_point)+" / "+accountValueText(d.day_free_point)]);
@@ -1580,33 +1581,6 @@ function renderAccountFacts(state,d,username){
   }
   state.view.facts.replaceChildren(...facts.map(function(fact){return createAccountFact(...fact)}));
 }
-async function loadAccountProfileNames(){
-  if(accountProfileLoading||document.hidden||!accountConfig)return;
-  accountProfileLoading=true;
-  try{
-    for(var account of accountConfig.accounts){
-      if(document.hidden||!accountConfig)break;
-      var id=account.id,scope=account.cache_scope,state=accountSelections[account.provider];
-      if(!account.use_profile_name&&(state===fofaAccount||!document.getElementById("accountPicker").open))continue;
-      if(accountProfileNames.has(scope)||(id===state.id&&accountInfoVisible(state)))continue;
-      if(Date.now()<(accountProfileRetryAt.get(scope)||0))continue;
-      accountProfileRetryAt.set(scope,Date.now()+ACCOUNT_REFRESH_INTERVAL);
-      try{
-        var result=await(await fetch(accountUrl("/api/info",id))).json(),d=result.data;
-        if(!result.success||!d||d.account_id!==id||d.cache_scope!==scope||accountProfileNames.has(scope))continue;
-        if(!state.accounts.some(function(a){return a.id===id&&a.cache_scope===scope}))continue;
-        if(d.server_ok===true){
-          rememberAccountUsername(d);
-          renderAccountOptions(state);
-          renderAccountHeader();
-          updateLayout();
-        }else if(d.pending_refresh){
-          accountProfileRetryAt.set(scope,Date.now()+ACCOUNT_CONFIG_INTERVAL);
-        }
-      }catch(e){}
-    }
-  }finally{accountProfileLoading=false}
-}
 function accountQuotaHtml(d,dual){
   var fields=[["remain_api_query","剩余查询次数"]];
   if(!dual)fields.push(["remain_api_data","剩余查询数量"]);
@@ -1627,8 +1601,8 @@ function accountStatusHtml(d,dual){
   var vipBadge=d.official&&vipText?'<span class="vip-badge '+vipClass+'">'+escHtml(vipText)+'</span> ':"";
   return relayBadge+vipBadge+serverStatus+' | '+accountQuotaHtml(d,dual)+expiration;
 }
-function primaryHeaderAccount(){return fofaAccount.accounts.length?fofaAccount:(hunterAccount.accounts.length?hunterAccount:fofaAccount)}
-function dualAccountSelected(){return !!(fofaAccount.scope&&hunterAccount.scope)}
+function primaryHeaderAccount(){return accountSession.fofa.accounts.length?accountSession.fofa:(accountSession.hunter.accounts.length?accountSession.hunter:accountSession.fofa)}
+function dualAccountSelected(){return !!(accountSession.fofa.scope&&accountSession.hunter.scope)}
 function renderAccountHeader(){
   var primary=primaryHeaderAccount(),label=document.getElementById("accountName");
   label.textContent=primary.displayName||"选择账号";
@@ -1636,12 +1610,12 @@ function renderAccountHeader(){
   var status=document.getElementById("accountStatus");
   status.hidden=false;
   if(!primary.scope){
-    var message=accountConfig.accounts.length?missingAccountMessage(primary):"没有可用账号";
+    var message=accountSession.config.accounts.length?missingAccountMessage(primary):"没有可用账号";
     if(status.textContent!==message)status.textContent=message;
     return;
   }
   var info=primary.info,html;
-  if(primary===hunterAccount){
+  if(primary===accountSession.hunter){
     if(info&&info.server_ok!==null){
       var serverText=info.server_ok?"正常":"异常",serverClass=info.server_ok?"ok":"fail";
       html='服务器: <span class="server-status '+serverClass+'">'+serverText+'</span> | <span>Hunter 权益积分: <strong>'+escHtml(accountAmountText(info.rest_equity_point))+'</strong></span>';
@@ -1654,7 +1628,7 @@ function renderAccountHeader(){
     html=info&&info.server_ok!==null?accountStatusHtml(info,dual):
       info?.error?"账户信息不可用":"加载账号信息...";
     if(dual){
-      html+=' | <span>Hunter 权益积分: <strong>'+escHtml(accountAmountText(hunterAccount.info?.rest_equity_point))+'</strong></span>';
+      html+=' | <span>Hunter 权益积分: <strong>'+escHtml(accountAmountText(accountSession.hunter.info?.rest_equity_point))+'</strong></span>';
     }
   }
   if(status.innerHTML!==html)status.innerHTML=html;
@@ -1663,180 +1637,265 @@ function makeAccountSelection(provider,label){
   return {provider:provider,label:label,id:"",scope:"",displayName:"",accounts:[],storageKey:"fofatoto_web_account_id_"+provider,
     view:null,info:null,infoRequestId:0,lastRefresh:0,repoll:null};
 }
-function accountUrl(path,id=fofaAccount.id){return id?path+(path.includes("?")?"&":"?")+"account_id="+encodeURIComponent(id):path}
-function rememberAccount(state,id){
-  state.id=id;
-  try{sessionStorage.setItem(state.storageKey,id)}catch(e){}
-}
-function showAccountDetailMessage(state,message){
-  state.view.message.textContent=message;
-  state.view.message.hidden=!message;
-  state.view.facts.hidden=!!message;
-}
-function resetAccountProfile(state){
-  state.infoRequestId++;state.lastRefresh=0;state.info=null;
-  clearTimeout(state.repoll);state.repoll=null;
-  state.view.facts.replaceChildren();
-  showAccountDetailMessage(state,"");
-  state.view.error.hidden=true;
-  if(state===fofaAccount)renderFofaAvatar({});
-}
+function accountUrl(path,id=accountSession.fofa.id){return id?path+(path.includes("?")?"&":"?")+"account_id="+encodeURIComponent(id):path}
 function missingAccountMessage(state){
   return state.accounts.length?"所选 "+state.label+" 账号不可用，请重新选择":"请先配置 "+state.label+" 账号";
 }
-function refreshAccountSelection(state){
-  var account=state.accounts.find(function(entry){return entry.id===state.id});
-  var scope=account?account.cache_scope:"";
-  var changed=scope!==state.scope;
-  if(changed){
-    state.scope=scope;
-    resetAccountProfile(state);
-  }
-  renderAccountOptions(state);
-  return changed;
-}
-function clearAccountPreview(configChanged){
-  if(!configChanged)pendingPreview=null;
-  var pending=!document.getElementById("queryLoading").hidden||!!pendingPreview;
-  instantSearchRequestId++;
-  clearResults();
-  if(currentMode!=="instant")return;
-  if(configChanged&&pending)showMessage("error","账号配置已更新，请重新查询");
-  else clearMessage();
-}
-function accountInfoVisible(state){
-  return state===primaryHeaderAccount()||dualAccountSelected()||document.getElementById("accountPicker").open;
-}
-function refreshAccountInfo(state){
-  if(state.scope&&accountInfoVisible(state)&&Date.now()-state.lastRefresh>=ACCOUNT_REFRESH_INTERVAL){
-    if(!state.lastRefresh){
-      showAccountDetailMessage(state,"加载账号信息...");
+// 每个标签页独立维护选择、配置版本和刷新计时，资料按凭据范围复用。
+function createAccountSession(){
+  var ACCOUNT_CONFIG_INTERVAL=5000,ACCOUNT_REFRESH_INTERVAL=180000;
+  var accountRefreshTimer=null,accountConfig=null,legacyAccountId="";
+  var accountSelections={fofa:makeAccountSelection("fofa","FOFA"),hunter:makeAccountSelection("hunter","Hunter")};
+  var fofaAccount=accountSelections.fofa,hunterAccount=accountSelections.hunter;
+  var popup={provider:"fofa",details:false};
+  var accountProfileNames=new Map(),accountProfileRetryAt=new Map(),accountProfileLoading=false;
+  function rememberAccountUsername(d){
+    var username=typeof d.username==="string"?accountValueText(d.username):"—";
+    if(username==="-")username="—";
+    if((d.account_use_profile_name||d.provider==="hunter")&&d.server_ok===true){
+      if(username!=="—"){
+        accountProfileNames.set(d.cache_scope,username);
+        accountProfileRetryAt.delete(d.cache_scope);
+      }else{
+        accountProfileNames.delete(d.cache_scope);
+        accountProfileRetryAt.set(d.cache_scope,Date.now()+ACCOUNT_REFRESH_INTERVAL);
+      }
     }
-    return loadAccountInfo(state);
+    return username;
   }
-}
-function currentConfigInstance(){return accountConfig&&accountConfig.config_instance}
-function syncAccountConfig(d,requestInstance){
-  if(!d||!Array.isArray(d.accounts)||!Number.isSafeInteger(d.config_revision))return false;
-  // 各接口返回的是同一配置快照中的账号列表。只接受更新的快照，保留各服务的选择。
-  if(accountConfig){
-    var current=currentConfigInstance();
-    // 版本只在同一服务实例内有序。跨越实例切换的在途响应交给新请求确认。
-    if(d.config_instance!==current&&requestInstance!==current)return false;
-    if(d.config_instance===current&&d.config_revision<=accountConfig.config_revision)return true;
+  async function loadAccountProfileNames(){
+    if(accountProfileLoading||document.hidden||!accountConfig)return;
+    accountProfileLoading=true;
+    try{
+      for(var account of accountConfig.accounts){
+        if(document.hidden||!accountConfig)break;
+        var id=account.id,scope=account.cache_scope,state=accountSelections[account.provider];
+        if(!account.use_profile_name&&(state===fofaAccount||!document.getElementById("accountPicker").open))continue;
+        if(accountProfileNames.has(scope)||(id===state.id&&accountInfoVisible(state)))continue;
+        if(Date.now()<(accountProfileRetryAt.get(scope)||0))continue;
+        accountProfileRetryAt.set(scope,Date.now()+ACCOUNT_REFRESH_INTERVAL);
+        try{
+          var result=await(await fetch(accountUrl("/api/info",id))).json(),d=result.data;
+          if(!result.success||!d||d.account_id!==id||d.cache_scope!==scope||accountProfileNames.has(scope))continue;
+          if(!state.accounts.some(function(a){return a.id===id&&a.cache_scope===scope}))continue;
+          if(d.server_ok===true){
+            rememberAccountUsername(d);
+            renderAccountOptions(state);
+            renderAccountHeader();
+            updateLayout();
+          }else if(d.pending_refresh){
+            accountProfileRetryAt.set(scope,Date.now()+ACCOUNT_CONFIG_INTERVAL);
+          }
+        }catch(e){}
+      }
+    }finally{accountProfileLoading=false}
   }
-  var hadAccounts=!!accountConfig?.accounts.length,previewChanged=false;
-  accountConfig=d;
-  for(var state of Object.values(accountSelections)){
-    state.accounts=d.accounts.filter(function(account){return account.provider===state.provider});
+  function rememberAccount(state,id){
+    state.id=id;
+    try{sessionStorage.setItem(state.storageKey,id)}catch(e){}
   }
-  for(var state of Object.values(accountSelections)){
-    if(!state.id&&state.accounts.length){
-      var initial=state.accounts.find(function(account){return account.id===legacyAccountId})
-        ||state.accounts.find(function(account){return account.id===d.default_account_id})||state.accounts[0];
-      rememberAccount(state,initial.id);
+  function showAccountDetailMessage(state,message){
+    state.view.message.textContent=message;
+    state.view.message.hidden=!message;
+    state.view.facts.hidden=!!message;
+  }
+  function resetAccountProfile(state){
+    state.infoRequestId++;state.lastRefresh=0;state.info=null;
+    clearTimeout(state.repoll);state.repoll=null;
+    state.view.facts.replaceChildren();
+    showAccountDetailMessage(state,"");
+    state.view.error.hidden=true;
+    if(state===fofaAccount)renderFofaAvatar({});
+  }
+  function refreshAccountSelection(state){
+    var account=state.accounts.find(function(entry){return entry.id===state.id});
+    var scope=account?account.cache_scope:"";
+    var changed=scope!==state.scope;
+    if(changed){
+      state.scope=scope;
+      resetAccountProfile(state);
     }
-    if(refreshAccountSelection(state)&&(state.provider===instantProvider||instantProvider==="aggregate"))previewChanged=true;
-  }
-  if(previewChanged)clearAccountPreview(true);
-  if(!hadAccounts&&instantProvider==="fofa"&&!fofaAccount.accounts.length&&hunterAccount.accounts.length)setInstantProvider("hunter");
-  var picker=document.getElementById("accountPicker");
-  picker.hidden=!d.accounts.length;
-  if(picker.hidden)picker.open=false;
-  if((d.config_issues||[]).length||!d.accounts.length)showConfigNotice(d);else hideConfigNotice();
-  toggleLogoutItem(!!d.web_auth_enabled);
-  renderAccountHeader();
-  var refreshes=Object.values(accountSelections).map(refreshAccountInfo).filter(Boolean);
-  if(refreshes.length)Promise.allSettled(refreshes).then(loadAccountProfileNames);
-  else loadAccountProfileNames();
-  updateLayout();
-  return true;
-}
-function chooseAccount(state,id){
-  if(id!==state.id&&state.accounts.some(function(account){return account.id===id})){
-    rememberAccount(state,id);
-    state.scope="";
-    refreshAccountSelection(state);
-    if(state.provider===instantProvider||instantProvider==="aggregate")clearAccountPreview(false);
-    renderAccountHeader();
-    refreshAccountInfo(state);
-    updateLayout();
-  }
-}
-function setupAccountPicker(){
-  try{
-    var previousName=sessionStorage.getItem("fofatoto_web_account_name");
-    legacyAccountId=sessionStorage.getItem("fofatoto_web_account_id")||(previousName?"name:"+previousName:"");
-  }catch(e){}
-  for(const state of Object.values(accountSelections)){
-    const prefix=state===fofaAccount?"account":"hunterAccount";
-    state.view={
-      detail:document.getElementById(prefix+"Detail"),
-      select:document.getElementById(state.provider+"AccountSelect"),
-      facts:document.getElementById(prefix+"Facts"),
-      message:document.getElementById(prefix+"DetailMessage"),
-      error:document.getElementById(prefix+"DetailError")
-    };
-    state.view.select.addEventListener("change",function(){chooseAccount(state,state.view.select.value)});
-    try{state.id=sessionStorage.getItem(state.storageKey)||""}catch(e){}
-  }
-  var picker=document.getElementById("accountPicker");
-  picker.addEventListener("toggle",function(){if(picker.open){positionAccountPopup();reloadAccountConfig(true)}});
-  picker.addEventListener("keydown",function(e){
-    if(e.key==="Escape"&&picker.open){picker.open=false;picker.querySelector("summary").focus()}
-  });
-  reloadAccountConfig();
-}
-async function reloadAccountConfig(silent,force=false){
-  try{await readAccountConfig(force)}catch(e){if(!silent)showMessage("error",e.message)}
-}
-async function loadAccountInfo(state=fofaAccount){
-  if(!state.id||!state.scope)return;
-  clearTimeout(state.repoll);state.repoll=null;
-  if(!accountInfoVisible(state)){state.lastRefresh=0;return}
-  var id=state.id,requestId=++state.infoRequestId,instance=currentConfigInstance();
-  var error=state.view.error;
-  state.lastRefresh=Date.now();
-  try{
-    var data=await(await fetch(accountUrl("/api/info",id))).json();
-    if(data.success&&!syncAccountConfig(data.data,instance))return;
-    if(requestId!==state.infoRequestId)return;
-    if(!data.success)throw new Error(formatApiError(data,"账户信息不可用"));
-    var d=data.data;
-    if(d.provider!==state.provider||d.cache_scope!==state.scope||d.account_id!==state.id)return;
-    state.info=d;
-    if(d.pending_refresh)state.repoll=setTimeout(function(){loadAccountInfo(state)},2000);
-    var username=rememberAccountUsername(d);
-    if(state===fofaAccount)renderFofaAvatar(d);
     renderAccountOptions(state);
-    if(d.server_ok===null){
-      showAccountDetailMessage(state,"加载账号信息...");
-    }else{
-      renderAccountFacts(state,d,username);
-      showAccountDetailMessage(state,"");
-    }
-    error.textContent=d.error||"";error.title=error.textContent;error.hidden=!d.error;
-    renderAccountHeader();
-  }catch(e){
-    if(requestId===state.infoRequestId){
-      state.info={server_ok:null,error:true};
-      showAccountDetailMessage(state,"账户信息不可用");
-      error.textContent=e.message;error.title=e.message;error.hidden=false;
-      renderAccountHeader();
-    }
-  }finally{
-    if(requestId===state.infoRequestId)updateLayout();
+    return changed;
   }
+  function clearAccountPreview(configChanged){
+    invalidatePreviewRequest(configChanged);
+    var pending=!document.getElementById("queryLoading").hidden||!!previewRequest.pending;
+    clearResults();
+    if(currentMode!=="instant")return;
+    if(configChanged&&pending)showMessage("error","账号配置已更新，请重新查询");
+    else clearMessage();
+  }
+  function accountInfoVisible(state){
+    return state===primaryHeaderAccount()||dualAccountSelected()||document.getElementById("accountPicker").open;
+  }
+  function refreshAccountInfo(state){
+    if(state.scope&&accountInfoVisible(state)&&Date.now()-state.lastRefresh>=ACCOUNT_REFRESH_INTERVAL){
+      if(!state.lastRefresh){
+        showAccountDetailMessage(state,"加载账号信息...");
+      }
+      return loadAccountInfo(state);
+    }
+  }
+  function currentConfigInstance(){return accountConfig&&accountConfig.config_instance}
+  function syncAccountConfig(d,requestInstance){
+    if(!d||!Array.isArray(d.accounts)||!Number.isSafeInteger(d.config_revision))return false;
+    // 各接口返回的是同一配置快照中的账号列表。只接受更新的快照，保留各服务的选择。
+    if(accountConfig){
+      var current=currentConfigInstance();
+      // 版本只在同一服务实例内有序。跨越实例切换的在途响应交给新请求确认。
+      if(d.config_instance!==current&&requestInstance!==current)return false;
+      if(d.config_instance===current&&d.config_revision<=accountConfig.config_revision)return true;
+    }
+    var hadAccounts=!!accountConfig?.accounts.length,previewChanged=false;
+    accountConfig=d;
+    for(var state of Object.values(accountSelections)){
+      state.accounts=d.accounts.filter(function(account){return account.provider===state.provider});
+    }
+    for(var state of Object.values(accountSelections)){
+      if(!state.id&&state.accounts.length){
+        var initial=state.accounts.find(function(account){return account.id===legacyAccountId})
+          ||state.accounts.find(function(account){return account.id===d.default_account_id})||state.accounts[0];
+        rememberAccount(state,initial.id);
+      }
+      if(refreshAccountSelection(state)&&(state.provider===instantProvider||instantProvider==="aggregate"))previewChanged=true;
+    }
+    if(previewChanged)clearAccountPreview(true);
+    if(!hadAccounts&&instantProvider==="fofa"&&!fofaAccount.accounts.length&&hunterAccount.accounts.length)setInstantProvider("hunter");
+    var picker=document.getElementById("accountPicker");
+    picker.hidden=!d.accounts.length;
+    if(picker.hidden)picker.open=false;
+    if((d.config_issues||[]).length||!d.accounts.length)showConfigNotice(d);else hideConfigNotice();
+    toggleLogoutItem(!!d.web_auth_enabled);
+    renderAccountHeader();
+    var refreshes=Object.values(accountSelections).map(refreshAccountInfo).filter(Boolean);
+    if(refreshes.length)Promise.allSettled(refreshes).then(loadAccountProfileNames);
+    else loadAccountProfileNames();
+    updateLayout();
+    return true;
+  }
+  function chooseAccount(state,id){
+    if(id!==state.id&&state.accounts.some(function(account){return account.id===id})){
+      rememberAccount(state,id);
+      state.scope="";
+      refreshAccountSelection(state);
+      if(state.provider===instantProvider||instantProvider==="aggregate")clearAccountPreview(false);
+      renderAccountHeader();
+      refreshAccountInfo(state);
+      updateLayout();
+    }
+  }
+  function setupAccountPicker(){
+    try{
+      var previousName=sessionStorage.getItem("fofatoto_web_account_name");
+      legacyAccountId=sessionStorage.getItem("fofatoto_web_account_id")||(previousName?"name:"+previousName:"");
+    }catch(e){}
+    for(const state of Object.values(accountSelections)){
+      const prefix=state===fofaAccount?"account":"hunterAccount";
+      state.view={
+        detail:document.getElementById(prefix+"Detail"),
+        select:document.getElementById(state.provider+"AccountSelect"),
+        facts:document.getElementById(prefix+"Facts"),
+        message:document.getElementById(prefix+"DetailMessage"),
+        error:document.getElementById(prefix+"DetailError")
+      };
+      state.view.select.addEventListener("change",function(){chooseAccount(state,state.view.select.value)});
+      try{state.id=sessionStorage.getItem(state.storageKey)||""}catch(e){}
+    }
+    var picker=document.getElementById("accountPicker");
+    picker.addEventListener("toggle",function(){if(picker.open){positionAccountPopup();reloadAccountConfig(true)}});
+    picker.addEventListener("keydown",function(e){
+      if(e.key==="Escape"&&picker.open){picker.open=false;picker.querySelector("summary").focus()}
+    });
+    reloadAccountConfig();
+    startAccountRefresh();
+    document.addEventListener("visibilitychange",onVisibilityChange);
+  }
+  async function reloadAccountConfig(silent,force=false){
+    try{await readAccountConfig(force)}catch(e){if(!silent)showMessage("error",e.message)}
+  }
+  async function loadAccountInfo(state=fofaAccount){
+    if(!state.id||!state.scope)return;
+    clearTimeout(state.repoll);state.repoll=null;
+    if(!accountInfoVisible(state)){state.lastRefresh=0;return}
+    var id=state.id,requestId=++state.infoRequestId,instance=currentConfigInstance();
+    var error=state.view.error;
+    state.lastRefresh=Date.now();
+    try{
+      var data=await(await fetch(accountUrl("/api/info",id))).json();
+      if(data.success&&!syncAccountConfig(data.data,instance))return;
+      if(requestId!==state.infoRequestId)return;
+      if(!data.success)throw new Error(formatApiError(data,"账户信息不可用"));
+      var d=data.data;
+      if(d.provider!==state.provider||d.cache_scope!==state.scope||d.account_id!==state.id)return;
+      state.info=d;
+      if(d.pending_refresh)state.repoll=setTimeout(function(){loadAccountInfo(state)},2000);
+      var username=rememberAccountUsername(d);
+      if(state===fofaAccount)renderFofaAvatar(d);
+      renderAccountOptions(state);
+      if(d.server_ok===null){
+        showAccountDetailMessage(state,"加载账号信息...");
+      }else{
+        renderAccountFacts(state,d,username);
+        showAccountDetailMessage(state,"");
+      }
+      error.textContent=d.error||"";error.title=error.textContent;error.hidden=!d.error;
+      renderAccountHeader();
+    }catch(e){
+      if(requestId===state.infoRequestId){
+        state.info={server_ok:null,error:true};
+        showAccountDetailMessage(state,"账户信息不可用");
+        error.textContent=e.message;error.title=e.message;error.hidden=false;
+        renderAccountHeader();
+      }
+    }finally{
+      if(requestId===state.infoRequestId)updateLayout();
+    }
+  }
+  async function readAccountConfig(force=false){
+    var pending=previewRequest.pending;
+    var url=force?"/api/config?reload=1":"/api/config";
+    for(var attempt=0;attempt<2;attempt++){
+      var instance=currentConfigInstance();
+      var result=await(await fetch(url)).json();
+      if(!result.success)throw new Error(formatApiError(result,"无法读取配置"));
+      if(syncAccountConfig(result.data,instance)){
+        // 只有在收到查询结果后发起的配置请求才能确认这份结果。
+        if(pending&&pending===previewRequest.pending)finishPendingPreview(pending);
+        return;
+      }
+    }
+    throw new Error("配置已变化，请重新读取账号配置");
+  }
+
+  function startAccountRefresh(){
+    if(accountRefreshTimer!==null||document.hidden)return;
+    accountRefreshTimer=setInterval(function(){reloadAccountConfig(true)},ACCOUNT_CONFIG_INTERVAL);
+  }
+  function onVisibilityChange(){
+    if(document.hidden){
+      clearInterval(accountRefreshTimer);
+      accountRefreshTimer=null;
+    }else{
+      reloadAccountConfig(true);
+      startAccountRefresh();
+    }
+  }
+  return {
+    selections:accountSelections,fofa:fofaAccount,hunter:hunterAccount,popup,
+    init:setupAccountPicker,read:readAccountConfig,reload:reloadAccountConfig,
+    sync:syncAccountConfig,instance:currentConfigInstance,loadInfo:loadAccountInfo,
+    profileName(scope){return accountProfileNames.get(scope)},
+    get config(){return accountConfig}
+  };
 }
-function startAccountRefresh(){if(accountRefreshTimer||document.hidden)return;accountRefreshTimer=setInterval(function(){reloadAccountConfig(true)},ACCOUNT_CONFIG_INTERVAL)}
-function stopAccountRefresh(){if(accountRefreshTimer){clearInterval(accountRefreshTimer);accountRefreshTimer=null}}
-function onVisibilityChange(){if(document.hidden)stopAccountRefresh();else{reloadAccountConfig(true);startAccountRefresh()}}
+var accountSession=createAccountSession();
 function executeSearch(forceRefresh){
-  var q=document.getElementById("queryInput").value.trim(),provider=searchProvider(),account=accountSelections[provider];
+  var q=document.getElementById("queryInput").value.trim(),provider=searchProvider(),account=accountSession.selections[provider];
   if(!q||document.getElementById("searchBtn").disabled)return;
-  if(!accountConfig||(account&&(!account.id||(!account.scope&&currentMode!=="instant")))){
-    showMessage("error",accountConfig?missingAccountMessage(account):"正在读取账号配置，请稍候");
-    reloadAccountConfig(true);return;
+  if(!accountSession.config||(account&&(!account.id||(!account.scope&&currentMode!=="instant")))){
+    showMessage("error",accountSession.config?missingAccountMessage(account):"正在读取账号配置，请稍候");
+    accountSession.reload(true);return;
   }
   closeHistorySuggestions();addToHistory(q);
   if(currentMode==="instant")doInstantSearch(q,!!forceRefresh,provider);
@@ -1848,17 +1907,12 @@ function resetIconExtractBtn(){var btn=document.getElementById("iconExtractBtn")
 function openIconModal(){iconExtractRequestId++;iconExtractPending=false;resetIconExtractBtn();var ov=document.getElementById("iconOverlay"),inp=document.getElementById("iconTargetInput"),title=document.getElementById("iconModalTitle");if(title)title.textContent=searchFormProvider==="aggregate"?"提取 Icon 指纹（FOFA / Hunter 配对）":(queryEditorSyntax==="hunter"?"提取 Icon MD5（Hunter）":"提取 Icon Hash");document.getElementById("iconModalError").style.display="none";inp.value="";inp.onkeydown=function(e){if(e.key==="Enter"){e.preventDefault();submitIconExtract()}else if(e.key==="Escape"){closeIconModal()}};ov.classList.add("show");setTimeout(function(){inp.focus()},50)}
 function closeIconModal(){iconExtractRequestId++;iconExtractPending=false;resetIconExtractBtn();document.getElementById("iconOverlay").classList.remove("show")}
 function iconModalError(msg){var el=document.getElementById("iconModalError");el.textContent=msg;el.style.display="block"}
-function submitIconExtract(){var btn=document.getElementById("iconExtractBtn");if(iconExtractPending||(btn&&btn.disabled))return;var inp=document.getElementById("iconTargetInput"),target=inp.value.trim(),syntax=queryEditorSyntax;if(!target){iconModalError("请输入网站地址");return}var requestId=++iconExtractRequestId;iconExtractPending=true;btn.disabled=true;btn.textContent="提取中...";fetch("/api/icon",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:target})}).then(function(r){return r.json()}).then(function(data){if(requestId!==iconExtractRequestId)return;if(!data.success){iconModalError(formatApiError(data,"icon 提取失败"));return}var info=data.data||{},q="";rememberIconPair(info.icon_hash,info.icon_md5);if(syntax==="hunter"){var md5=info.icon_md5;if(!md5){iconModalError("请输入网站地址以提取 Hunter 图标 MD5");return}q='web.icon="'+md5+'"'}else{var hash=info.icon_hash;if(!hash){iconModalError("服务器返回数据缺少 icon_hash，请重试");return}q='icon_hash="'+hash+'"'}if(queryEditorSyntax!==syntax||(searchFormProvider!=="aggregate"&&searchFormProvider!==syntax)){searchForms[syntax].draft=q;closeIconModal();return}var qin=document.getElementById("queryInput");qin.value=q;autoResizeQueryInput();closeIconModal();qin.focus()}).catch(function(e){if(requestId!==iconExtractRequestId)return;iconModalError("网络错误: "+e.message)}).finally(function(){if(requestId!==iconExtractRequestId)return;iconExtractPending=false;resetIconExtractBtn()})}
+function submitIconExtract(){var btn=document.getElementById("iconExtractBtn");if(iconExtractPending||(btn&&btn.disabled))return;var inp=document.getElementById("iconTargetInput"),target=inp.value.trim(),syntax=queryEditorSyntax;if(!target){iconModalError("请输入网站地址");return}var requestId=++iconExtractRequestId;iconExtractPending=true;btn.disabled=true;btn.textContent="提取中...";fetch("/api/icon",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:target})}).then(function(r){return r.json()}).then(function(data){if(requestId!==iconExtractRequestId)return;if(!data.success){iconModalError(formatApiError(data,"icon 提取失败"));return}var info=data.data||{},q="";iconPairs.remember(info.icon_hash,info.icon_md5);if(syntax==="hunter"){var md5=info.icon_md5;if(!md5){iconModalError("请输入网站地址以提取 Hunter 图标 MD5");return}q='web.icon="'+md5+'"'}else{var hash=info.icon_hash;if(!hash){iconModalError("服务器返回数据缺少 icon_hash，请重试");return}q='icon_hash="'+hash+'"'}if(queryEditorSyntax!==syntax||(searchFormProvider!=="aggregate"&&searchFormProvider!==syntax)){searchForms[syntax].draft=q;closeIconModal();return}var qin=document.getElementById("queryInput");qin.value=q;autoResizeQueryInput();closeIconModal();qin.focus()}).catch(function(e){if(requestId!==iconExtractRequestId)return;iconModalError("网络错误: "+e.message)}).finally(function(){if(requestId!==iconExtractRequestId)return;iconExtractPending=false;resetIconExtractBtn()})}
 function applyInstantResults(data,fromCache){
   clearMessage();
-  currentResults=data.data.results||[];
-  currentColumns=data.data.columns||[];
-  currentTotal=(data.data&&data.data.total)||0;
-  currentUniqueIps=data.data.unique_ips;
-  currentPreviewSources=data.data.sources||null;
-  currentPreviewCached=!!fromCache;
+  preview=createPreviewState(data,fromCache);
   var box=getScrollBox();if(box)box.scrollTop=0;
-  renderResults(data.data);
+  renderCurrentView();
 }
 function formatHunterQuota(source,prefix){
   if(!source||(source.error&&!source.returned))return "";
@@ -1880,23 +1934,8 @@ function formatHunterQuotaNote(data){
 function pendingPreviewRequestKey(provider,accounts,params){
   return JSON.stringify([provider,accounts.map(function(account){return [account.id,account.scope]}),params.query,params.size,params.fields,params.full,params.syntax||"",params.icon_pairs||null]);
 }
-async function readAccountConfig(force=false){
-  var pending=pendingPreview;
-  var url=force?"/api/config?reload=1":"/api/config";
-  for(var attempt=0;attempt<2;attempt++){
-    var instance=currentConfigInstance();
-    var result=await(await fetch(url)).json();
-    if(!result.success)throw new Error(formatApiError(result,"无法读取配置"));
-    if(syncAccountConfig(result.data,instance)){
-      // 只有在收到查询结果后发起的配置请求才能确认这份结果。
-      if(pending&&pending===pendingPreview)finishPendingPreview(pending);
-      return;
-    }
-  }
-  throw new Error("配置已变化，请重新读取账号配置");
-}
 function finishPendingPreview(pending){
-  pendingPreview=null;
+  previewRequest.pending=null;
   pending.finished=true;
   var data=pending.result,provider=pending.provider,accounts=pending.accounts,aggregate=provider==="aggregate";
   if(!aggregate&&!previewAccountScope(provider,accounts)){
@@ -1906,7 +1945,7 @@ function finishPendingPreview(pending){
     showMessage("error","账号配置已更新，请重新查询");return;
   }
   if(data.success)refreshPreviewAccounts(data.data,accounts);
-  applyInstantResults(data,false);
+  applyInstantResults(data.data,false);
   var quotaNote=formatHunterQuotaNote(data.data);
   var liveLabel=quotaNote?"实时查询 · "+quotaNote:"实时查询";
   if(!data.success)return;
@@ -1920,8 +1959,8 @@ function finishPendingPreview(pending){
   }
   setPreviewCacheSource(liveLabel);
   var responseScope=previewAccountScope(provider,accounts);
-  if(!responseScope||!previewCacheEnabled||pending.generation!==previewCacheGeneration)return;
-  var requestId=instantSearchRequestId,writeKey=pending.resolvedCacheKey;
+  if(!responseScope||!previewCache.active(pending.generation))return;
+  var requestId=previewRequest.id,writeKey=pending.resolvedCacheKey;
   if(data.data.provider==="aggregate"&&data.data.sources?.fofa?.query&&data.data.sources?.hunter?.query){
     writeKey=previewCacheKey(responseScope,{
       canonicalQueries:[
@@ -1934,10 +1973,10 @@ function finishPendingPreview(pending){
     writeKey=resolvePreviewCacheKey(provider,responseScope,pending.params,requestId);
   }
   Promise.resolve(writeKey).then(function(key){
-    if(!key||requestId!==instantSearchRequestId||!previewRendered||previewAccountScope(provider,accounts)!==responseScope)return;
-    return writePreviewCache(key,data.data,pending.generation);
+    if(!key||requestId!==previewRequest.id||!preview.data||previewAccountScope(provider,accounts)!==responseScope)return;
+    return previewCache.write(key,data.data,pending.generation);
   }).then(function(status){
-    if(status&&requestId===instantSearchRequestId&&previewRendered&&previewAccountScope(provider,accounts)===responseScope){
+    if(status&&previewCache.active(pending.generation)&&requestId===previewRequest.id&&preview.data&&previewAccountScope(provider,accounts)===responseScope){
       setPreviewCacheSource(status==="stored"?liveLabel+" · 已缓存":status==="too_large"?liveLabel+" · 结果超过 5 MiB，未缓存":status==="unavailable"?liveLabel+" · 浏览器缓存不可用":liveLabel);
     }
   });
@@ -1955,69 +1994,69 @@ function previewSourceForAccount(data,account){
 function refreshPreviewAccounts(data,accounts){
   accounts.forEach(function(account){
     var source=previewSourceForAccount(data,account);
-    if(source&&source.cache_scope&&(!source.error||source.returned>0))loadAccountInfo(account);
+    if(source&&source.cache_scope&&(!source.error||source.returned>0))accountSession.loadInfo(account);
   });
 }
 async function doInstantSearch(query,forceRefresh,provider){
-  var requestId=++instantSearchRequestId,generation=previewCacheGeneration;
+  var requestId=++previewRequest.id,generation=previewCache.generation;
   var aggregate=provider==="aggregate",usingFofa=provider==="fofa";
-  var accounts=aggregate?[fofaAccount,hunterAccount]:[accountSelections[provider]];
+  var accounts=aggregate?[accountSession.fofa,accountSession.hunter]:[accountSession.selections[provider]];
   var sizeInput=document.getElementById(searchForms[provider].sizeInputId);
   var params={query:query,size:parseInt(sizeInput.value,10),fields:getSelectedFields(),full:usingFofa&&document.getElementById("instantFull").checked};
   if(queryEditorSyntax!==provider)params.syntax=queryEditorSyntax;
-  var iconPairs=activeIconPairs(query);
-  if(iconPairs&&(aggregate||queryEditorSyntax!==provider))params.icon_pairs=iconPairs;
+  var matchedPairs=iconPairs.active(query);
+  if(matchedPairs&&(aggregate||queryEditorSyntax!==provider))params.icon_pairs=matchedPairs;
   var currentScope=previewAccountScope(provider,accounts);
   var requestKey=pendingPreviewRequestKey(provider,accounts,params);
-  var pending=pendingPreview;
+  var pending=previewRequest.pending;
   if(pending&&(forceRefresh||pending.requestKey!==requestKey||pending.scope!==currentScope)){
-    pending=pendingPreview=null;
+    pending=previewRequest.pending=null;
   }
-  clearResults();showMessage("info",(provider!=="fofa"&&params.size>100)?"查询中...（Hunter 分页拉取中，请稍候）":"查询中...");
+  clearResults();showMessage("info",(provider!=="fofa"&&params.size>WEB_RULES.hunterPageSize)?"查询中...（Hunter 分页拉取中，请稍候）":"查询中...");
   try{
-    await readAccountConfig();
-    if(requestId!==instantSearchRequestId||pending)return;
+    await accountSession.read();
+    if(requestId!==previewRequest.id||pending)return;
     var scope=previewAccountScope(provider,accounts);
     if(!aggregate&&!scope){showMessage("error",missingAccountMessage(accounts[0]));return}
     if(aggregate){
-      params.accounts={fofa:fofaAccount.id,hunter:hunterAccount.id};
-      params.account_scopes={fofa:fofaAccount.scope,hunter:hunterAccount.scope};
+      params.accounts={fofa:accountSession.fofa.id,hunter:accountSession.hunter.id};
+      params.account_scopes={fofa:accountSession.fofa.scope,hunter:accountSession.hunter.scope};
     }else params.account_scope=scope;
     var endpoint=aggregate?"/api/search/aggregate":accountUrl("/api/search",accounts[0].id);
     var resolvedCacheKey="";
-    if(previewCacheEnabled&&scope){
+    if(previewCache.enabled&&scope){
       resolvedCacheKey=await resolvePreviewCacheKey(provider,scope,params,requestId);
-      if(requestId!==instantSearchRequestId)return;
-      if(forceRefresh)await deletePreviewCacheEntry(resolvedCacheKey);
+      if(requestId!==previewRequest.id)return;
+      if(forceRefresh)await previewCache.remove(resolvedCacheKey);
       else{
-        var cached=await readPreviewCache(resolvedCacheKey);
-        if(requestId!==instantSearchRequestId)return;
-        if(cached&&previewCacheEnabled&&generation===previewCacheGeneration){
-          await readAccountConfig();
-          if(requestId!==instantSearchRequestId)return;
+        var cached=await previewCache.read(resolvedCacheKey);
+        if(requestId!==previewRequest.id)return;
+        if(cached&&previewCache.active(generation)){
+          await accountSession.read();
+          if(requestId!==previewRequest.id)return;
           if(previewAccountScope(provider,accounts)!==scope){showMessage("error","账号配置已更新，请重新查询");return}
         }
-        if(previewCacheEnabled&&generation===previewCacheGeneration){
-          notePreviewCacheLookup(!!cached);
-          if(cached){applyInstantResults({data:cached.data},true);setPreviewCacheSource("缓存已命中，命中率 "+previewCacheHitRate(),true);return}
+        if(previewCache.active(generation)){
+          previewCache.noteLookup(!!cached);
+          if(cached){applyInstantResults(cached.data,true);setPreviewCacheSource("缓存已命中，命中率 "+previewCache.hitRate(),true);return}
         }
       }
     }
-    if(requestId!==instantSearchRequestId)return;
-    var instance=currentConfigInstance();
+    if(requestId!==previewRequest.id)return;
+    var instance=accountSession.instance();
     var data=await(await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)})).json();
-    if(!data.success)syncAccountConfig(data.data,instance);
-    if(requestId!==instantSearchRequestId){
+    if(!data.success)accountSession.sync(data.data,instance);
+    if(requestId!==previewRequest.id){
       if(data.success)refreshPreviewAccounts(data.data,accounts);
       return;
     }
     var aggregateReport=aggregate&&data.data?.provider==="aggregate";
     if(data.success||aggregateReport){
       pending={result:data,provider:provider,accounts:accounts,params:params,scope:scope,resolvedCacheKey:resolvedCacheKey,generation:generation,requestKey:requestKey};
-      pendingPreview=pending;
+      previewRequest.pending=pending;
     }
-    await readAccountConfig();
-    if(requestId!==instantSearchRequestId){
+    await accountSession.read();
+    if(requestId!==previewRequest.id){
       if(data.success&&(!pending||!pending.finished))refreshPreviewAccounts(data.data,accounts);
       return;
     }
@@ -2026,9 +2065,9 @@ async function doInstantSearch(query,forceRefresh,provider){
     if(previewAccountScope(provider,accounts)!==scope){showMessage("error","账号配置已更新，请重新查询");return}
     showMessage("error",formatApiError(data,"搜索失败"));
   }catch(e){
-    if(requestId!==instantSearchRequestId)return;
+    if(requestId!==previewRequest.id)return;
     if(!pending)showMessage("error","请求失败: "+e.message);
-    else if(pending===pendingPreview){
+    else if(pending===previewRequest.pending){
       showMessage("error","已收到查询结果，等待重新核对账号配置："+e.message);
     }
   }
@@ -2076,7 +2115,7 @@ async function submitExport(kind,params){
     var data=await response.json();
     if(activeExport!==job)return;
     if(!data.success||!data.task_id){
-      if(data.data?.configured===false)reloadAccountConfig();
+      if(data.data?.configured===false)accountSession.reload();
       showExportPanelError(formatApiError(data,batch?"批量导出失败":"导出失败"));
       return;
     }
@@ -2095,7 +2134,7 @@ async function submitExport(kind,params){
 }
 function exportMetaItem(label,value){return '<div class="export-meta-item"><span class="export-meta-label">'+escHtml(label)+'</span><span class="export-meta-value">'+escHtml(value)+'</span></div>'}
 function exportTarget(d){return d.target_count||d.total_estimated||0}
-function exportPanelTitle(kind){var name=fofaAccount.displayName||"";return (kind==="batch"?"批量查询":"深度导出")+(name?" · "+name:"")}
+function exportPanelTitle(kind){var name=accountSession.fofa.displayName||"";return (kind==="batch"?"批量查询":"深度导出")+(name?" · "+name:"")}
 function showExportPanelStart(kind,params){
   var batch=kind==="batch",limit=params.max_size>0?params.max_size.toLocaleString():"不限制";
   document.getElementById("exportPanel").classList.add("show");
@@ -2166,7 +2205,7 @@ async function pollProgress(job){
     if(job.cancelling&&d.status==="running")continue;
     if(d.status==="done")downloadTaskId=job.id;
     updateExportPanel(d);
-    if(d.status!=="running"){loadAccountInfo();return}
+    if(d.status!=="running"){accountSession.loadInfo();return}
   }
 }
 function showCancelAction(){
@@ -2212,18 +2251,18 @@ function matchesSourceFilter(row,filter){
   var target=filter==="fofa"?"FOFA":"Hunter";
   return src===target||src==="FOFA / Hunter";
 }
-function hasActiveFilters(){return excludedFilters.length>0||!!sourceFilter}
+function hasActiveFilters(){return preview.excluded.length>0||!!preview.sourceFilter}
 function activeFilterStatusText(visibleCount){
   var parts=[];
-  if(sourceFilter)parts.push("仅看 "+sourceFilterLabel(sourceFilter));
-  if(excludedFilters.length)parts.push("已排除 "+excludedFilters.length+" 项");
+  if(preview.sourceFilter)parts.push("仅看 "+sourceFilterLabel(preview.sourceFilter));
+  if(preview.excluded.length)parts.push("已排除 "+preview.excluded.length+" 项");
   if(!parts.length)return "";
-  return parts.join(" · ")+"，显示 "+visibleCount+"/"+currentResults.length;
+  return parts.join(" · ")+"，显示 "+visibleCount+"/"+preview.rows.length;
 }
 function toggleSourceFilter(filter){
-  if(!currentPreviewSources||!currentResults.length)return;
+  if(!preview.data?.sources||!preview.rows.length)return;
   exitPickMode();
-  sourceFilter=sourceFilter===filter?null:filter;
+  preview.sourceFilter=preview.sourceFilter===filter?null:filter;
   var box=getScrollBox();if(box)box.scrollTop=0;
   renderCurrentView();
 }
@@ -2231,7 +2270,7 @@ function previewStat(label,value,color,title,filterKey){
   var tip=title?' title="'+escAttr(title)+'"':"";
   var body='<span class="stat-dot" style="background:var(--'+color+')"></span>'+escHtml(label)+': <span class="stat-value">'+escHtml(value==null?"—":value.toLocaleString())+'</span>';
   if(filterKey){
-    var active=sourceFilter===filterKey;
+    var active=preview.sourceFilter===filterKey;
     return '<button type="button" class="stat-item stat-filter'+(active?" active":"")+'" data-source-filter="'+escAttr(filterKey)+'" aria-pressed="'+(active?"true":"false")+'" onclick="toggleSourceFilter(&quot;'+escAttr(filterKey)+'&quot;)"'+tip+'>'+body+'</button>';
   }
   return '<span class="stat-item"'+tip+'>'+body+'</span>';
@@ -2240,7 +2279,7 @@ function renderAggregateErrors(sources){
   var panel=document.getElementById("aggregateErrors");
   var issues=Object.entries(sources||{}).filter(function(entry){return entry[1].error});
   panel.replaceChildren(...issues.map(function(entry){
-    var item=document.createElement("div"),label=accountSelections[entry[0]].label,error=entry[1].error;
+    var item=document.createElement("div"),label=accountSession.selections[entry[0]].label,error=entry[1].error;
     item.textContent=error.startsWith(label+" ")?error:label+" · "+error;
     return item;
   }));
@@ -2253,46 +2292,42 @@ function previewIpCount(rows,columns,reported){
   if(!columns.includes("ip")&&!rows.some(function(row){return "ip" in row}))return null;
   return new Set(rows.map(function(row){return row.ip}).filter(Boolean)).size;
 }
-function renderResults(data){
-  var rows=data.results||[],table=document.getElementById("resultsTable"),empty=document.getElementById("emptyState");
+function renderResults(){
+  var data=preview.data,rows=preview.view,cols=preview.columns;
+  var reportedIps=hasActiveFilters()?null:data.unique_ips;
+  var table=document.getElementById("resultsTable"),empty=document.getElementById("emptyState");
   var sources=data.sources,issueCount=renderAggregateErrors(sources);
-  previewRendered=true;
   syncModeContent();
   var pickBtns='<button class="mini-btn" id="pickFilterBtn" onclick="enterPickMode(\'filter\')">不看</button>';
   if(canPickQuery())pickBtns+='<button class="mini-btn" id="pickQueryBtn" onclick="enterPickMode(\'query\')">选取查询</button>';
   var actions=rows.length>0?'<div class="stats-actions"><span class="preview-status" id="previewStatus"></span>'+pickBtns+'<button class="mini-btn" onclick="exportPreview(&quot;csv&quot;)">导出 CSV</button><button class="mini-btn" onclick="exportPreview(&quot;json&quot;)">JSON</button><button class="mini-btn" onclick="exportPreview(&quot;txt&quot;)">TXT</button></div>':(hasActiveFilters()?'<div class="stats-actions"><span class="preview-status" id="previewStatus"></span></div>':"");
-  var canFilterSource=!!(sources&&currentResults.length>0);
+  var canFilterSource=!!(sources&&preview.rows.length>0);
   var totals=sources?Object.entries(sources).map(function(entry){
     var key=entry[0],info=entry[1];
     var tip=(info.error&&!info.returned)?"":"本次返回 "+(info.returned||0).toLocaleString()+" 条";
-    if(!currentPreviewCached&&key==="hunter"){
+    if(!preview.cached&&key==="hunter"){
       var hq=formatHunterQuota(info,"");
       if(hq)tip=tip?tip+" · "+hq:hq;
     }
     if(info.query)tip=(tip?tip+"\n":"")+"实际查询: "+info.query;
     if(canFilterSource){
-      var actionHint=sourceFilter===key?"点击取消来源筛选":"点击仅看 "+accountSelections[key].label+" 返回的结果";
+      var actionHint=preview.sourceFilter===key?"点击取消来源筛选":"点击仅看 "+accountSession.selections[key].label+" 返回的结果";
       tip=(tip?tip+"\n":"")+actionHint;
     }
-    return previewStat(accountSelections[key].label+" 命中",info.total,sourceStatColor(key),tip,canFilterSource?key:"");
-  }).join(""):previewStat("总计",data.total||0,"accent",!currentPreviewCached&&data.provider==="hunter"?formatHunterQuota(data,""):"");
+    return previewStat(accountSession.selections[key].label+" 命中",info.total,sourceStatColor(key),tip,canFilterSource?key:"");
+  }).join(""):previewStat("总计",data.total||0,"accent",!preview.cached&&data.provider==="hunter"?formatHunterQuota(data,""):"");
   var overlap=sources?rows.filter(function(r){return r.source==="FOFA / Hunter"}).length:0;
-  var overlapTip="FOFA 与 Hunter 均返回的结果"+(canFilterSource?("\n"+(sourceFilter==="both"?"点击取消来源筛选":"点击仅看双源结果")):"");
-  var overlapStat=(overlap>0||sourceFilter==="both")?previewStat("双源",overlap,"src-both",overlapTip,canFilterSource?"both":""):"";
-  var cols=data.columns||[];
-  if(cols.length===0&&rows.length>0)cols=Object.keys(rows[0]);
-  document.getElementById("statsBar").innerHTML='<div class="stats-metrics">'+totals+overlapStat+previewStat("独立IP",previewIpCount(rows,cols,data.unique_ips),"success")+previewStat("结果",rows.length,"warning")+'</div>'+actions;
-  currentColumns=cols;
-  currentView=rows;
-  vsLastWindow=null;
+  var overlapTip="FOFA 与 Hunter 均返回的结果"+(canFilterSource?("\n"+(preview.sourceFilter==="both"?"点击取消来源筛选":"点击仅看双源结果")):"");
+  var overlapStat=(overlap>0||preview.sourceFilter==="both")?previewStat("双源",overlap,"src-both",overlapTip,canFilterSource?"both":""):"";
+  document.getElementById("statsBar").innerHTML='<div class="stats-metrics">'+totals+overlapStat+previewStat("独立IP",previewIpCount(rows,cols,reportedIps),"success")+previewStat("结果",rows.length,"warning")+'</div>'+actions;
   if(rows.length===0){
-    colWidthsRef=null;
+    previewTable.reset();
     table.style.display="none";
     empty.style.display="block";
     var hasMatches=sources?Object.values(sources).some(function(source){return source.total>0}):data.total>0;
-    if(sourceFilter&&excludedFilters.length)empty.textContent="当前来源筛选和「不看」条件下没有可显示的结果，点击统计栏筛选项或移除排除项可恢复显示。";
-    else if(sourceFilter)empty.textContent="当前来源筛选（"+sourceFilterLabel(sourceFilter)+"）下没有可显示的结果，再次点击统计栏筛选项可取消。";
-    else if(excludedFilters.length)empty.textContent="所有结果已被「不看」排除，移除排除项可恢复显示。";
+    if(preview.sourceFilter&&preview.excluded.length)empty.textContent="当前来源筛选和「不看」条件下没有可显示的结果，点击统计栏筛选项或移除排除项可恢复显示。";
+    else if(preview.sourceFilter)empty.textContent="当前来源筛选（"+sourceFilterLabel(preview.sourceFilter)+"）下没有可显示的结果，再次点击统计栏筛选项可取消。";
+    else if(preview.excluded.length)empty.textContent="所有结果已被「不看」排除，移除排除项可恢复显示。";
     else if(sources&&issueCount===Object.keys(sources).length)empty.textContent="两个来源均未能完成查询。";
     else if(hasMatches)empty.textContent=instantProvider==="hunter"?"当前预览没有返回记录，可能受账号积分或权限限制，也可调整条件后重试。":"当前预览没有返回记录，可调大数量或更换字段后重试。";
     else empty.textContent=issueCount?"可用来源没有匹配结果。":"没有匹配结果。";
@@ -2305,108 +2340,199 @@ function renderResults(data){
   empty.style.display="none";
   var headerRow=document.createElement("tr");
   cols.forEach(function(col){
-    var th=document.createElement("th"),sorted=sortColumn===col,label=displayColName(col);
+    var th=document.createElement("th"),sorted=preview.sortColumn===col,label=displayColName(col);
     th.classList.toggle("sorted",sorted);
     th.classList.toggle("src-cell",col==="source"&&!!sources);
-    th.textContent=(sorted?(sortAsc?"▲ ":"▼ "):"")+label;
+    th.textContent=(sorted?(preview.sortAsc?"▲ ":"▼ "):"")+label;
     if(label!==col)th.title=col;
     th.addEventListener("click",function(){sortBy(col)});
     headerRow.appendChild(th);
   });
   table.tHead.replaceChildren(headerRow);
-  stabilizeColumnWidths();
-  setupVirtualScroll();
-  updateLayout();
-  renderVirtual();
+  previewTable.render();
 }
-function buildUrl(host,protocol,port){host=host==null?"":String(host);if(!host)return"";if(/^https?:\/\//i.test(host))return host;var hasPort=false,rb=host.lastIndexOf("]"),tail=rb>=0?host.slice(rb+1):host,colon=tail.lastIndexOf(":");if(colon>=0&&(rb>=0||host.indexOf(":")===colon)){var ps=tail.slice(colon+1),n=+ps;hasPort=/^\d+$/.test(ps)&&n<=65535}port=port==null||port===""?"":String(port);protocol=protocol?String(protocol).toLowerCase():(port==="443"||port==="8443"||port==="4443"?"https":"http");if(protocol.indexOf(",")>-1)protocol=protocol.split(",")[0];if(!hasPort&&port){if((protocol==="http"&&port==="80")||(protocol==="https"&&port==="443"))return protocol+"://"+host;return protocol+"://"+host+":"+port}return protocol+"://"+host}
-function buildRowsHtml(pageRows,cols){var html="";pageRows.forEach(function(row){html+="<tr>";cols.forEach(function(col){var val=previewValue(row[col]),isSource=col==="source"&&currentPreviewSources,cls=isSource?"src-cell":((col==="ip"||col==="port"||col==="host")?" mono":"");var linkUrl="";if(!isSource&&(col==="host"||col==="url")&&val){var candidate=instantProvider==="fofa"?buildUrl(val,row.protocol,row.port):val;if(/^https?:\/\//i.test(candidate))linkUrl=candidate}if(isSource){html+='<td class="src-cell" title="'+escAttr(val)+'">'+sourceCellHtml(val)+"</td>"}else if(linkUrl){html+='<td class="'+escAttr(cls)+'" title="'+escAttr(val)+'"><a href="'+escAttr(linkUrl)+'" target="_blank" rel="noopener">'+escHtml(val)+"</a></td>"}else html+='<td class="'+escAttr(cls)+'" title="'+escAttr(val)+'">'+escHtml(val)+"</td>"});html+="</tr>"});return html}
+function buildUrl(host,protocol,port){host=host==null?"":String(host);if(!host)return"";if(/^https?:\/\//i.test(host))return host;var hasPort=false,rb=host.lastIndexOf("]"),tail=rb>=0?host.slice(rb+1):host,colon=tail.lastIndexOf(":");if(colon>=0&&(rb>=0||host.indexOf(":")===colon)){var ps=tail.slice(colon+1),n=+ps;hasPort=/^\d+$/.test(ps)&&n<=65535}port=port==null||port===""?"":String(port);protocol=protocol?String(protocol).toLowerCase():(WEB_RULES.httpsPorts.includes(port)?"https":"http");if(protocol.indexOf(",")>-1)protocol=protocol.split(",")[0];if(!hasPort&&port){if(WEB_RULES.defaultPorts[protocol]===port)return protocol+"://"+host;return protocol+"://"+host+":"+port}return protocol+"://"+host}
+function buildRowsHtml(pageRows,cols){var html="";pageRows.forEach(function(row){html+="<tr>";cols.forEach(function(col){var val=previewValue(row[col]),isSource=col==="source"&&preview.data?.sources,cls=isSource?"src-cell":((col==="ip"||col==="port"||col==="host")?" mono":"");var linkUrl="";if(!isSource&&(col==="host"||col==="url")&&val){var candidate=instantProvider==="fofa"?buildUrl(val,row.protocol,row.port):val;if(/^https?:\/\//i.test(candidate))linkUrl=candidate}if(isSource){html+='<td class="src-cell" title="'+escAttr(val)+'">'+sourceCellHtml(val)+"</td>"}else if(linkUrl){html+='<td class="'+escAttr(cls)+'" title="'+escAttr(val)+'"><a href="'+escAttr(linkUrl)+'" target="_blank" rel="noopener">'+escHtml(val)+"</a></td>"}else html+='<td class="'+escAttr(cls)+'" title="'+escAttr(val)+'">'+escHtml(val)+"</td>"});html+="</tr>"});return html}
 function getScrollBox(){return document.getElementById("resultsTable").parentElement}
-function isResultsTableVisible(){var area=document.getElementById("resultsArea"),table=document.getElementById("resultsTable"),box=getScrollBox();return !!(area&&area.style.display!=="none"&&table&&table.style.display!=="none"&&box&&box.clientWidth>0)}
-function measureRowHeight(){var cols=currentColumns,probe=currentView[0]||{},tbody=document.querySelector("#resultsTable tbody");var n=Math.min(8,currentView.length||1),rows=[];for(var k=0;k<n;k++)rows.push(probe);tbody.innerHTML=buildRowsHtml(rows,cols);vsLastWindow=null;var h=tbody.offsetHeight;return h>0?h/n:31}
-var colWidthsRef=null,lastTableAvail=0;var fitToWindow=true;function toggleFitToWindow(el){fitToWindow=el.checked;colWidthsRef=null;stabilizeColumnWidths();renderVirtual()}
-var COMPACT_COL_FLOOR={port:70,protocol:96,status_code:82,country:90,ip:128};
-function stabilizeColumnWidths(){
-  var table=document.getElementById("resultsTable"),oldCg=table.querySelector("colgroup");
-  if(!isResultsTableVisible()){colWidthsRef=null;return}
-  var availBox=getScrollBox(),availWidth=Math.max(availBox&&availBox.clientWidth?availBox.clientWidth:0,760);
-  if(colWidthsRef===currentResults&&oldCg&&(!fitToWindow||availWidth===lastTableAvail))return;
-  colWidthsRef=currentResults;
-  var cols=currentColumns;
-  if(oldCg)oldCg.remove();
-  if(!cols.length||!currentResults.length){table.style.tableLayout="";table.style.width="";lastTableAvail=0;return}
-  var tbody=document.querySelector("#resultsTable tbody");
-  var probeRows=currentResults.slice(0,Math.min(100,currentResults.length));
-  tbody.innerHTML=buildRowsHtml(probeRows,cols);
-  var firstRow=tbody.querySelector("tr");
-  if(!firstRow){table.style.tableLayout="";table.style.width="";lastTableAvail=0;return}
-  table.style.width="max-content";table.style.tableLayout="auto";
-  var stackH=tbody.offsetHeight;
-  if(stackH>0&&probeRows.length>1){var eff=stackH/probeRows.length;if(eff>0)rowHeight=eff}
-  else{var h=firstRow.offsetHeight;if(h>0)rowHeight=h}
-  var widths=[];
-  firstRow.querySelectorAll("td").forEach(function(td){widths.push(Math.ceil(td.getBoundingClientRect().width)+1)});
-  table.style.width="";
-  var sourceFloor=0,sourceIdx=-1;
-  if(currentPreviewSources&&cols.includes("source")){
-    sourceFloor=80;
-    sourceIdx=cols.indexOf("source");
-    if(sourceIdx>=0&&widths[sourceIdx]<sourceFloor)widths[sourceIdx]=sourceFloor;
+function createPreviewTable(){
+  var rowHeight=0,overscan=10,lastWindow=null,colWidthsRef=null,lastTableAvail=0;
+  var fitToWindow=true,bound=false,frame=null,scrollTimer=null;
+  function isResultsTableVisible(){var area=document.getElementById("resultsArea"),table=document.getElementById("resultsTable"),box=getScrollBox();return !!(area&&area.style.display!=="none"&&table&&table.style.display!=="none"&&box&&box.clientWidth>0)}
+  function measureRowHeight(){
+    var tbody=document.querySelector("#resultsTable tbody");
+    var n=Math.min(8,preview.view.length||1);
+    var rows=Array(n).fill(preview.view[0]||{});
+    tbody.innerHTML=buildRowsHtml(rows,preview.columns);
+    lastWindow=null;
+    var h=tbody.offsetHeight;
+    return h>0?h/n:31;
   }
-  var cg=document.createElement("colgroup");
-  if(fitToWindow){
-    var total=widths.reduce(function(sum,w){return sum+w},0);
-    var box=getScrollBox(),avail=Math.max(box&&box.clientWidth?box.clientWidth:0,760);
-    lastTableAvail=avail;
-    var allocated=widths.slice();
-    var srcW=sourceIdx>=0?Math.max(widths[sourceIdx]+2,sourceFloor):0;
-    if(total>avail){
-      var floors=cols.map(function(col,i){
-        var w=widths[i]||100;
-        if(i===sourceIdx)return srcW;
-        if(col==="ip")return Math.min(Math.max(w+2,124),COMPACT_COL_FLOOR.ip);
-        return Math.min(w+2,COMPACT_COL_FLOOR[col]||64);
+  var COMPACT_COL_FLOOR={port:70,protocol:96,status_code:82,country:90,ip:128};
+  function stabilizeColumnWidths(){
+    var table=document.getElementById("resultsTable"),oldCg=table.querySelector("colgroup");
+    if(!isResultsTableVisible()){colWidthsRef=null;return}
+    var availBox=getScrollBox(),availWidth=Math.max(availBox&&availBox.clientWidth?availBox.clientWidth:0,760);
+    if(colWidthsRef===preview.rows&&oldCg&&(!fitToWindow||availWidth===lastTableAvail))return;
+    colWidthsRef=preview.rows;
+    var cols=preview.columns;
+    if(oldCg)oldCg.remove();
+    if(!cols.length||!preview.rows.length){table.style.tableLayout="";table.style.width="";lastTableAvail=0;return}
+    var tbody=document.querySelector("#resultsTable tbody");
+    var probeRows=preview.rows.slice(0,Math.min(100,preview.rows.length));
+    tbody.innerHTML=buildRowsHtml(probeRows,cols);
+    var firstRow=tbody.querySelector("tr");
+    if(!firstRow){table.style.tableLayout="";table.style.width="";lastTableAvail=0;return}
+    table.style.width="max-content";table.style.tableLayout="auto";
+    var stackH=tbody.offsetHeight;
+    if(stackH>0&&probeRows.length>1){var eff=stackH/probeRows.length;if(eff>0)rowHeight=eff}
+    else{var h=firstRow.offsetHeight;if(h>0)rowHeight=h}
+    var widths=[];
+    firstRow.querySelectorAll("td").forEach(function(td){widths.push(Math.ceil(td.getBoundingClientRect().width)+1)});
+    table.style.width="";
+    var sourceFloor=0,sourceIdx=-1;
+    if(preview.data?.sources&&cols.includes("source")){
+      sourceFloor=80;
+      sourceIdx=cols.indexOf("source");
+      if(sourceIdx>=0&&widths[sourceIdx]<sourceFloor)widths[sourceIdx]=sourceFloor;
+    }
+    var cg=document.createElement("colgroup");
+    if(fitToWindow){
+      var total=widths.reduce(function(sum,w){return sum+w},0);
+      var box=getScrollBox(),avail=Math.max(box&&box.clientWidth?box.clientWidth:0,760);
+      lastTableAvail=avail;
+      var allocated=widths.slice();
+      var srcW=sourceIdx>=0?Math.max(widths[sourceIdx]+2,sourceFloor):0;
+      if(total>avail){
+        var floors=cols.map(function(col,i){
+          var w=widths[i]||100;
+          if(i===sourceIdx)return srcW;
+          if(col==="ip")return Math.min(Math.max(w+2,124),COMPACT_COL_FLOOR.ip);
+          return Math.min(w+2,COMPACT_COL_FLOOR[col]||64);
+        });
+        var floorSum=floors.reduce(function(sum,w){return sum+w},0);
+        if(floorSum<avail){
+          var spare=avail-floorSum;
+          var flex=cols.map(function(col,i){return i===sourceIdx?0:Math.max(0,(widths[i]||100)-floors[i])});
+          var flexSum=flex.reduce(function(sum,w){return sum+w},0);
+          allocated=cols.map(function(col,i){return floors[i]+(flexSum>0?spare*flex[i]/flexSum:0)});
+        }else if(sourceIdx>=0){
+          var otherSum=floorSum-srcW,otherAvail=Math.max(avail-srcW,1);
+          allocated=cols.map(function(col,i){return i===sourceIdx?srcW:floors[i]*otherAvail/Math.max(otherSum,1)});
+        }else allocated=floors;
+      }else if(sourceIdx>=0&&cols.length>1){
+        var otherTotal=total-widths[sourceIdx],otherAvail=Math.max(avail-srcW,1);
+        allocated=cols.map(function(col,i){
+          if(i===sourceIdx)return srcW;
+          return otherTotal>0?widths[i]*otherAvail/otherTotal:otherAvail/(cols.length-1);
+        });
+      }
+      var sumAlloc=allocated.reduce(function(sum,w){return sum+w},0);
+      cols.forEach(function(col,i){
+        var el=document.createElement("col");
+        el.style.width=sumAlloc>0?((allocated[i]/sumAlloc)*100).toFixed(3)+"%":(allocated[i]||100)+"px";
+        cg.appendChild(el);
       });
-      var floorSum=floors.reduce(function(sum,w){return sum+w},0);
-      if(floorSum<avail){
-        var spare=avail-floorSum;
-        var flex=cols.map(function(col,i){return i===sourceIdx?0:Math.max(0,(widths[i]||100)-floors[i])});
-        var flexSum=flex.reduce(function(sum,w){return sum+w},0);
-        allocated=cols.map(function(col,i){return floors[i]+(flexSum>0?spare*flex[i]/flexSum:0)});
-      }else if(sourceIdx>=0){
-        var otherSum=floorSum-srcW,otherAvail=Math.max(avail-srcW,1);
-        allocated=cols.map(function(col,i){return i===sourceIdx?srcW:floors[i]*otherAvail/Math.max(otherSum,1)});
-      }else allocated=floors;
-    }else if(sourceIdx>=0&&cols.length>1){
-      var otherTotal=total-widths[sourceIdx],otherAvail=Math.max(avail-srcW,1);
-      allocated=cols.map(function(col,i){
-        if(i===sourceIdx)return srcW;
-        return otherTotal>0?widths[i]*otherAvail/otherTotal:otherAvail/(cols.length-1);
+    }else{
+      lastTableAvail=0;
+      cols.forEach(function(col,i){
+        var el=document.createElement("col");
+        el.style.width=(i===sourceIdx?Math.max(widths[i]+2,sourceFloor):(widths[i]||100))+"px";
+        cg.appendChild(el);
       });
     }
-    var sumAlloc=allocated.reduce(function(sum,w){return sum+w},0);
-    cols.forEach(function(col,i){
-      var el=document.createElement("col");
-      el.style.width=sumAlloc>0?((allocated[i]/sumAlloc)*100).toFixed(3)+"%":(allocated[i]||100)+"px";
-      cg.appendChild(el);
-    });
-  }else{
-    lastTableAvail=0;
-    cols.forEach(function(col,i){
-      var el=document.createElement("col");
-      el.style.width=(i===sourceIdx?Math.max(widths[i]+2,sourceFloor):(widths[i]||100))+"px";
-      cg.appendChild(el);
+    table.insertBefore(cg,table.firstChild);
+    table.style.tableLayout="fixed";
+    lastWindow=null;
+  }
+  function setSpacer(tr,count,columns){
+    tr.className="vs-spacer";
+    tr.style.display=count>0?"":"none";
+    tr.style.height=(count*rowHeight)+"px";
+    tr.style.padding="0";
+    tr.style.border="0";
+    var cell=tr.firstChild||tr.appendChild(document.createElement("td"));
+    cell.colSpan=columns;
+    cell.style.padding="0";
+    cell.style.border="0";
+  }
+  function renderVirtual(){
+    var box=getScrollBox();
+    if(!box)return;
+    var total=preview.view.length,tbody=document.querySelector("#resultsTable tbody");
+    if(!total){tbody.replaceChildren();lastWindow=null;return}
+    if(!rowHeight)rowHeight=measureRowHeight();
+    var cols=preview.columns,vh=Math.max(box.clientHeight||0,parseFloat(box.style.maxHeight)||0);
+    if(vh<=0)return;
+    // 筛选后旧滚动位置可能超出新视图，先按新的行数计算有效窗口。
+    var scroll=Math.min(box.scrollTop,Math.max(0,total*rowHeight-vh));
+    var start=Math.max(0,Math.floor(scroll/rowHeight)-overscan);
+    var end=Math.min(total,Math.ceil((scroll+vh)/rowHeight)+overscan);
+    if(lastWindow&&lastWindow.start===start&&lastWindow.end===end)return;
+    if(!lastWindow)tbody.replaceChildren(document.createElement("tr"),document.createElement("tr"));
+    var topSpacer=tbody.firstChild,bottomSpacer=tbody.lastChild;
+    setSpacer(topSpacer,start,cols.length);
+    setSpacer(bottomSpacer,total-end,cols.length);
+
+    // 留下仍在窗口中的行，移出窗口的节点优先复用。
+    var visible=new Map(),spare=[];
+    for(var tr=topSpacer.nextSibling;tr!==bottomSpacer;tr=tr.nextSibling){
+      if(tr._idx>=start&&tr._idx<end)visible.set(tr._idx,tr);
+      else spare.push(tr);
+    }
+    for(var i=start;i<end;i++){
+      var row=visible.get(i);
+      if(!row){
+        row=spare.pop()||document.createElement("tr");
+        updateRowNode(row,preview.view[i],cols,i);
+        row._idx=i;
+      }
+      tbody.insertBefore(row,bottomSpacer);
+    }
+    spare.forEach(function(row){row.remove()});
+    lastWindow={start,end};
+  }
+  function updateRowNode(tr,row,cols,rowIndex){if(tr.classList.contains("vs-spacer"))tr.classList.remove("vs-spacer");if(tr.style.height)tr.style.height="";if(tr.style.padding)tr.style.padding="";if(tr.style.border)tr.style.border="";var striped=rowIndex%2===1;if(tr._striped!==striped){tr.classList.toggle("vs-stripe",striped);tr._striped=striped}tr.classList.toggle("vs-last",rowIndex===preview.view.length-1);var need=cols.length,cells=tr.childNodes;while(cells.length>need)tr.removeChild(cells.lastChild);for(var c=0;c<need;c++){var col=cols[c],val=previewValue(row[col]),isSource=col==="source"&&!!preview.data?.sources,linkUrl="";if(!isSource&&(col==="host"||col==="url")&&val){var candidate=instantProvider==="fofa"?buildUrl(val,row.protocol,row.port):val;if(/^https?:\/\//i.test(candidate))linkUrl=candidate}var cls=isSource?"src-cell":((col==="ip"||col==="port"||col==="host")?" mono":""),td=cells[c];if(!td){td=document.createElement("td");tr.appendChild(td)}else{if(td.style.padding)td.style.padding="";if(td.style.border)td.style.border="";if(td.style.height)td.style.height="";if(td.colSpan&&td.colSpan!==1)td.colSpan=1}if(td.className!==cls)td.className=cls;if(isSource){if(td.dataset.source!==val){td.innerHTML=sourceCellHtml(val);td.dataset.source=val}if(td.getAttribute("title")!==val)td.setAttribute("title",val)}else if(linkUrl){delete td.dataset.source;var url=linkUrl;var a=td.firstChild;if(!a||a.tagName!=="A"){td.innerHTML="";a=document.createElement("a");a.target="_blank";a.rel="noopener";td.appendChild(a)}if(a.getAttribute("href")!==url)a.setAttribute("href",url);if(a.textContent!==val)a.textContent=val;if(td.getAttribute("title")!==val)td.setAttribute("title",val)}else{delete td.dataset.source;var n=td.firstChild;if(td.childNodes.length!==1||n.nodeType!==3){td.innerHTML="";td.appendChild(document.createTextNode(val))}else if(n.nodeValue!==val){n.nodeValue=val}if(td.getAttribute("title")!==val)td.setAttribute("title",val)}}}
+  function setupVirtualScroll(){
+    if(bound)return;
+    var box=getScrollBox(),table=document.getElementById("resultsTable");
+    if(!box)return;
+    bound=true;
+    box.addEventListener("scroll",function(){
+      table.classList.add("scrolling");
+      clearTimeout(scrollTimer);
+      scrollTimer=setTimeout(function(){scrollTimer=null;table.classList.remove("scrolling")},180);
+      if(frame===null)frame=requestAnimationFrame(function(){frame=null;renderVirtual()});
     });
   }
-  table.insertBefore(cg,table.firstChild);
-  table.style.tableLayout="fixed";
-  vsLastWindow=null;
+  function reset(){
+    if(frame!==null)cancelAnimationFrame(frame);
+    clearTimeout(scrollTimer);
+    frame=null;scrollTimer=null;
+    document.getElementById("resultsTable").classList.remove("scrolling");
+    rowHeight=0;lastWindow=null;colWidthsRef=null;lastTableAvail=0;
+  }
+  function render(){
+    lastWindow=null;
+    stabilizeColumnWidths();
+    setupVirtualScroll();
+    updateLayout();
+    renderVirtual();
+  }
+  function resize(){
+    if(!preview.view.length)return;
+    if(!isResultsTableVisible()){colWidthsRef=null;return}
+    stabilizeColumnWidths();
+    renderVirtual();
+  }
+  function setFit(checked){
+    fitToWindow=checked;
+    colWidthsRef=null;
+    resize();
+  }
+  return {render,resize,reset,setFit};
 }
-function renderVirtual(){var box=getScrollBox();if(!box)return;var total=currentView.length,tbody=document.querySelector("#resultsTable tbody");if(total===0){if(tbody.childNodes.length)tbody.innerHTML="";vsLastWindow=null;return}if(!rowHeight)rowHeight=measureRowHeight();var cols=currentColumns,vh=Math.max(box.clientHeight||0,parseFloat(box.style.maxHeight)||0);if(vh<=0)return;var st=box.scrollTop;var start=Math.max(0,Math.floor(st/rowHeight)-OVERSCAN);var end=Math.min(total,Math.ceil((st+vh)/rowHeight)+OVERSCAN);if(vsLastWindow&&vsLastWindow[0]===start&&vsLastWindow[1]===end&&vsLastWindow[2]===cols.length)return;if(!vsLastWindow){tbody.innerHTML=""}else if(vsLastWindow[2]!==cols.length){tbody.innerHTML=""}if(!tbody.childNodes.length){tbody.appendChild(document.createElement("tr"));tbody.appendChild(document.createElement("tr"))}var topSpacer=tbody.firstChild,bottomSpacer=tbody.lastChild;var need=2+(end-start);while(tbody.childNodes.length>need)tbody.removeChild(bottomSpacer.previousSibling);while(tbody.childNodes.length<need)tbody.insertBefore(document.createElement("tr"),bottomSpacer);topSpacer.className="vs-spacer";topSpacer.style.display=start>0?"":"none";topSpacer.style.height=(start*rowHeight)+"px";topSpacer.style.padding="0";topSpacer.style.border="0";topSpacer._striped=false;topSpacer._idx=null;var tds=topSpacer.childNodes;while(tds.length>1)topSpacer.removeChild(tds.lastChild);if(!tds.length){var td=document.createElement("td");td.colSpan=cols.length;td.style.padding="0";td.style.border="0";topSpacer.appendChild(td)}else{tds[0].colSpan=cols.length;tds[0].style.padding="0";tds[0].style.border="0";if(tds[0].innerHTML)tds[0].innerHTML=""}bottomSpacer.className="vs-spacer";bottomSpacer.style.display=total>end?"":"none";bottomSpacer.style.height=((total-end)*rowHeight)+"px";bottomSpacer.style.padding="0";bottomSpacer.style.border="0";bottomSpacer._striped=false;bottomSpacer._idx=null;var btds=bottomSpacer.childNodes;while(btds.length>1)bottomSpacer.removeChild(btds.lastChild);if(!btds.length){var btd=document.createElement("td");btd.colSpan=cols.length;btd.style.padding="0";btd.style.border="0";bottomSpacer.appendChild(btd)}else{btds[0].colSpan=cols.length;btds[0].style.padding="0";btds[0].style.border="0";if(btds[0].innerHTML)btds[0].innerHTML=""}var dataNodes=[];for(var k=1;k<tbody.childNodes.length-1;k++)dataNodes.push(tbody.childNodes[k]);var stale=[];for(var k=0;k<dataNodes.length;k++){var n=dataNodes[k];if(n._idx>=start&&n._idx<end){}else{stale.push(n)}}var stalePos=0;for(var i=start;i<end;i++){var match=null;for(var k=0;k<dataNodes.length;k++){var n=dataNodes[k];if(n._idx===i){match=n;break}}if(match){match.classList.toggle("vs-last",i===total-1);tbody.insertBefore(match,bottomSpacer)}else{var reuse=stalePos<stale.length?stale[stalePos++]:null;if(reuse){updateRowNode(reuse,currentView[i],cols,i);reuse._idx=i;tbody.insertBefore(reuse,bottomSpacer)}else{var fresh=document.createElement("tr");updateRowNode(fresh,currentView[i],cols,i);fresh._idx=i;tbody.insertBefore(fresh,bottomSpacer)}}}vsLastWindow=[start,end,cols.length]}
-function updateRowNode(tr,row,cols,rowIndex){if(tr.classList.contains("vs-spacer"))tr.classList.remove("vs-spacer");if(tr.style.height)tr.style.height="";if(tr.style.padding)tr.style.padding="";if(tr.style.border)tr.style.border="";var striped=rowIndex%2===1;if(tr._striped!==striped){tr.classList.toggle("vs-stripe",striped);tr._striped=striped}tr.classList.toggle("vs-last",rowIndex===currentView.length-1);var need=cols.length,cells=tr.childNodes;while(cells.length>need)tr.removeChild(cells.lastChild);for(var c=0;c<need;c++){var col=cols[c],val=previewValue(row[col]),isSource=col==="source"&&!!currentPreviewSources,linkUrl="";if(!isSource&&(col==="host"||col==="url")&&val){var candidate=instantProvider==="fofa"?buildUrl(val,row.protocol,row.port):val;if(/^https?:\/\//i.test(candidate))linkUrl=candidate}var cls=isSource?"src-cell":((col==="ip"||col==="port"||col==="host")?" mono":""),td=cells[c];if(!td){td=document.createElement("td");tr.appendChild(td)}else{if(td.style.padding)td.style.padding="";if(td.style.border)td.style.border="";if(td.style.height)td.style.height="";if(td.colSpan&&td.colSpan!==1)td.colSpan=1}if(td.className!==cls)td.className=cls;if(isSource){if(td.dataset.source!==val){td.innerHTML=sourceCellHtml(val);td.dataset.source=val}if(td.getAttribute("title")!==val)td.setAttribute("title",val)}else if(linkUrl){delete td.dataset.source;var url=linkUrl;var a=td.firstChild;if(!a||a.tagName!=="A"){td.innerHTML="";a=document.createElement("a");a.target="_blank";a.rel="noopener";td.appendChild(a)}if(a.getAttribute("href")!==url)a.setAttribute("href",url);if(a.textContent!==val)a.textContent=val;if(td.getAttribute("title")!==val)td.setAttribute("title",val)}else{delete td.dataset.source;var n=td.firstChild;if(td.childNodes.length!==1||n.nodeType!==3){td.innerHTML="";td.appendChild(document.createTextNode(val))}else if(n.nodeValue!==val){n.nodeValue=val}if(td.getAttribute("title")!==val)td.setAttribute("title",val)}}}
-function setupVirtualScroll(){var box=getScrollBox();if(!box||box._vsBound)return;box._vsBound=true;var tick=false,scrollTimer=null;var table=document.getElementById("resultsTable");box.addEventListener("scroll",function(){if(table)table.classList.add("scrolling");if(scrollTimer)clearTimeout(scrollTimer);scrollTimer=setTimeout(function(){scrollTimer=null;if(table)table.classList.remove("scrolling")},180);if(tick)return;tick=true;requestAnimationFrame(function(){tick=false;renderVirtual()})})}
+var previewTable=createPreviewTable();
 function previewTimestamp(){return new Date().toISOString().replace(/[-:]/g,"").replace(/\..+/,"").replace("T","_")}
-function previewColumns(){return currentColumns.length?currentColumns:Object.keys(currentResults[0]||{})}
 function previewValue(value){
   if(value==null)return "";
   if(Array.isArray(value)){
@@ -2426,13 +2552,13 @@ function previewValue(value){
   return typeof value==="object"?JSON.stringify(value):String(value);
 }
 function filteredPreviewRows(){
-  if(!excludedFilters.length&&!sourceFilter)return currentResults;
-  return currentResults.filter(function(row){
-    if(sourceFilter&&!matchesSourceFilter(row,sourceFilter))return false;
-    return !excludedFilters.some(function(filter){return previewValue(row[filter.field]).trim()===filter.value});
+  if(!hasActiveFilters())return preview.rows;
+  return preview.rows.filter(function(row){
+    if(preview.sourceFilter&&!matchesSourceFilter(row,preview.sourceFilter))return false;
+    return !preview.excluded.some(function(filter){return previewValue(row[filter.field]).trim()===filter.value});
   });
 }
-function previewRows(src){var cols=previewColumns();return src.map(function(row){var out={};cols.forEach(function(col){out[col]=row[col]!==undefined&&row[col]!==null?row[col]:""});return out})}
+function previewRows(src){var cols=preview.columns;return src.map(function(row){var out={};cols.forEach(function(col){out[col]=row[col]!==undefined&&row[col]!==null?row[col]:""});return out})}
 function csvCell(v){var s=previewValue(v);return /[",\r\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s}
 function previewUrl(row){var val=row.url||row.link||row.host||"";if(!val&&row.ip)val=row.ip;if(val&&row.host&&!/^https?:\/\//i.test(String(val)))val=buildUrl(val,row.protocol,row.port);return val}
 function downloadPreviewBlob(content,filename,type){var blob=new Blob([content],{type:type}),url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url)},1000)}
@@ -2477,10 +2603,10 @@ function cellCopyText(td){
   var tr=td.parentElement;
   if(!tr||typeof tr._idx!=="number")return "";
   var idx=td.cellIndex;
-  if(idx<0||idx>=currentColumns.length)return "";
-  var row=currentView[tr._idx];
+  if(idx<0||idx>=preview.columns.length)return "";
+  var row=preview.view[tr._idx];
   if(!row)return "";
-  return previewValue(row[currentColumns[idx]]);
+  return previewValue(row[preview.columns[idx]]);
 }
 function flashCopiedCell(td){
   if(!td)return;
@@ -2496,9 +2622,9 @@ function flashCopiedCell(td){
 function copyTableCell(td){
   var text=cellCopyText(td);
   if(!text)return false;
-  var requestId=instantSearchRequestId;
+  var requestId=previewRequest.id;
   copyTextToClipboard(text).then(function(ok){
-    if(requestId!==instantSearchRequestId||!previewRendered)return;
+    if(requestId!==previewRequest.id||!preview.data)return;
     if(ok){
       flashCopiedCell(td);
       var brief=text.replace(/\s+/g," ").trim();
@@ -2509,7 +2635,7 @@ function copyTableCell(td){
     }
     copyStatusTimer=setTimeout(function(){
       copyStatusTimer=null;
-      if(!pickModeActive&&previewRendered)showPreviewStatus(activeFilterStatusText(currentView.length));
+      if(!pickModeActive&&preview.data)showPreviewStatus(activeFilterStatusText(preview.view.length));
     },2000);
   });
   return true;
@@ -2540,8 +2666,8 @@ function setupTableCopy(){
   });
 }
 function exportPreview(format){
-  if(!currentResults.length){showMessage("error","当前预览没有可导出的结果");return}
-  var src=filteredPreviewRows(),cols=previewColumns(),rows=previewRows(src);
+  if(!preview.rows.length){showMessage("error","当前预览没有可导出的结果");return}
+  var src=preview.view,cols=preview.columns,rows=previewRows(src);
   var ts=previewTimestamp(),filename="fofatoto_preview_"+ts+"."+format;
   var content,type="text/plain;charset=utf-8",exportedCount=rows.length;
   if(format==="csv"){
@@ -2553,7 +2679,7 @@ function exportPreview(format){
     content=JSON.stringify(rows,null,2)+"\n";
     type="application/json;charset=utf-8";
   }else{
-    var fields=currentPreviewSources?cols.filter(function(col){return col!=="source"}):cols;
+    var fields=preview.data?.sources?cols.filter(function(col){return col!=="source"}):cols;
     var values;
     if(fields.length===1&&(fields[0]==="ip"||fields[0]==="domain")){
       values=src.map(function(row){
@@ -2570,21 +2696,28 @@ function exportPreview(format){
   showPreviewStatus("已导出 "+exportedCount.toLocaleString()+" 条");
 }
 function sortValueCompare(a,b){var na=Number(a),nb=Number(b);if(a!==""&&b!==""&&!isNaN(na)&&!isNaN(nb))return na<nb?-1:(na>nb?1:0);return a<b?-1:(a>b?1:0)}
-function sortBy(col){exitPickMode();if(sortColumn===col){sortAsc=!sortAsc}else{sortColumn=col;sortAsc=true}currentResults.sort(function(a,b){var r=sortValueCompare(previewValue(a[col]),previewValue(b[col]));return sortAsc?r:-r});renderCurrentView()}
-var pickModeActive=false,pickModeAction="query",excludedFilters=[],sourceFilter=null;
-function enterPickMode(mode){if(!currentResults.length){showMessage("error","当前预览没有可选取的结果");return}if(pickModeActive)return;pickModeActive=true;pickModeAction=mode;var t=document.getElementById("resultsTable");t.classList.add("picking");var bId=mode==="filter"?"pickFilterBtn":"pickQueryBtn",b=document.getElementById(bId);if(b)b.classList.add("pick-active");t.addEventListener("click",pickTableClick,true);document.addEventListener("keydown",pickKeyHandler);showPreviewStatus(mode==="filter"?"不看：点击单元格排除该值，Esc 取消":"加入查询：点击单元格选取值加入查询，Esc 取消")}
-function exitPickMode(){if(!pickModeActive)return;pickModeActive=false;var t=document.getElementById("resultsTable");if(t){t.classList.remove("picking");t.removeEventListener("click",pickTableClick,true)}["pickFilterBtn","pickQueryBtn"].forEach(function(id){var b=document.getElementById(id);if(b)b.classList.remove("pick-active")});document.removeEventListener("keydown",pickKeyHandler);showPreviewStatus(activeFilterStatusText(currentView.length))}
-function pickTableClick(e){if(!pickModeActive)return;var td=e.target.closest?e.target.closest("td"):null;if(!td)return;e.preventDefault();e.stopPropagation();var idx=td.cellIndex;if(idx<0||idx>=currentColumns.length)return;var field=currentColumns[idx],value=(field==="source"&&td.classList.contains("src-cell")?(td.getAttribute("title")||""):(td.textContent||"")).trim();exitPickMode();if(pickModeAction==="filter")addExclusion(field,value);else applyQueryPick(field,value)}
+function sortBy(col){
+  exitPickMode();
+  preview.sortAsc=preview.sortColumn!==col||!preview.sortAsc;
+  preview.sortColumn=col;
+  preview.rows.sort(function(a,b){
+    var r=sortValueCompare(previewValue(a[col]),previewValue(b[col]));
+    return preview.sortAsc?r:-r;
+  });
+  renderCurrentView();
+}
+var pickModeActive=false,pickModeAction="query";
+function enterPickMode(mode){if(!preview.rows.length){showMessage("error","当前预览没有可选取的结果");return}if(pickModeActive)return;pickModeActive=true;pickModeAction=mode;var t=document.getElementById("resultsTable");t.classList.add("picking");var bId=mode==="filter"?"pickFilterBtn":"pickQueryBtn",b=document.getElementById(bId);if(b)b.classList.add("pick-active");t.addEventListener("click",pickTableClick,true);document.addEventListener("keydown",pickKeyHandler);showPreviewStatus(mode==="filter"?"不看：点击单元格排除该值，Esc 取消":"加入查询：点击单元格选取值加入查询，Esc 取消")}
+function exitPickMode(){if(!pickModeActive)return;pickModeActive=false;var t=document.getElementById("resultsTable");if(t){t.classList.remove("picking");t.removeEventListener("click",pickTableClick,true)}["pickFilterBtn","pickQueryBtn"].forEach(function(id){var b=document.getElementById(id);if(b)b.classList.remove("pick-active")});document.removeEventListener("keydown",pickKeyHandler);showPreviewStatus(activeFilterStatusText(preview.view.length))}
+function pickTableClick(e){if(!pickModeActive)return;var td=e.target.closest?e.target.closest("td"):null;if(!td)return;e.preventDefault();e.stopPropagation();var idx=td.cellIndex;if(idx<0||idx>=preview.columns.length)return;var field=preview.columns[idx],value=(field==="source"&&td.classList.contains("src-cell")?(td.getAttribute("title")||""):(td.textContent||"")).trim();exitPickMode();if(pickModeAction==="filter")addExclusion(field,value);else applyQueryPick(field,value)}
 function pickKeyHandler(e){if(e.key==="Escape"){e.preventDefault();exitPickMode()}}
 function applyQueryPick(field,value){
-  var frag="";
-  if(searchFormProvider==="hunter"&&queryEditorSyntax==="hunter"&&(field==="is_web"||field==="is_risk_protocol"||field==="icp_exception")&&(value==="是"||value==="否"||value==="true"||value==="false")){
-    var boolField=HUNTER_QUERY_FIELDS[field]||field;
+  var frag="",qf=mapQueryField(field);
+  if(!qf){showPreviewStatus("该列不支持直接加入查询");return}
+  if(searchFormProvider==="hunter"&&queryEditorSyntax==="hunter"&&QUERY_BOOL_FIELDS.has(qf)&&(value==="是"||value==="否"||value==="true"||value==="false")){
     var boolVal=(value==="是"||value==="true")?"true":"false";
-    frag=boolField==="is_web"?(boolField+"="+boolVal):(boolField+'="'+boolVal+'"');
+    frag=qf==="is_web"?(qf+"="+boolVal):(qf+'="'+boolVal+'"');
   }else{
-    var qf=mapQueryField(field);
-    if(!qf){showPreviewStatus("该列不支持直接加入查询");return}
     if(searchFormProvider==="aggregate"&&!value){
       showPreviewStatus("该单元格为空，无法加入跨平台查询");return;
     }
@@ -2633,23 +2766,36 @@ function applyQueryPick(field,value){
   autoResizeQueryInput();input.focus();
   if(document.getElementById("instantAutoQuery").checked)executeSearch();
 }
-function addExclusion(field,value){for(var i=0;i<excludedFilters.length;i++){if(excludedFilters[i].field===field&&excludedFilters[i].value===value)return}excludedFilters.push({field:field,value:value});renderCurrentView()}
-function removeExclusion(index){exitPickMode();if(index<0||index>=excludedFilters.length)return;excludedFilters.splice(index,1);renderCurrentView()}
-function renderExclusionChips(){var c=document.getElementById("exclusionChips");if(!c)return;var h="";excludedFilters.forEach(function(f,i){h+='<span class="exc-chip">不看 '+escHtml(displayColName(f.field))+'="'+escHtml(f.value)+'"<span class="exc-x" onclick="removeExclusion('+i+')">&times;</span></span>'});c.innerHTML=h}
+function addExclusion(field,value){for(var i=0;i<preview.excluded.length;i++){if(preview.excluded[i].field===field&&preview.excluded[i].value===value)return}preview.excluded.push({field:field,value:value});renderCurrentView()}
+function removeExclusion(index){exitPickMode();if(index<0||index>=preview.excluded.length)return;preview.excluded.splice(index,1);renderCurrentView()}
+function renderExclusionChips(){var c=document.getElementById("exclusionChips");if(!c)return;var h="";preview.excluded.forEach(function(f,i){h+='<span class="exc-chip">不看 '+escHtml(displayColName(f.field))+'="'+escHtml(f.value)+'"<span class="exc-x" onclick="removeExclusion('+i+')">&times;</span></span>'});c.innerHTML=h}
 function renderCurrentView(){
-  var view=filteredPreviewRows();
-  renderResults({results:view,columns:currentColumns,total:currentTotal,sources:currentPreviewSources,
-    unique_ips:hasActiveFilters()?null:currentUniqueIps});
+  preview.view=filteredPreviewRows();
+  renderResults();
   renderExclusionChips();
-  showPreviewStatus(activeFilterStatusText(view.length));
+  showPreviewStatus(activeFilterStatusText(preview.view.length));
 }
-function toggleSettings(e){if(e)e.stopPropagation();var p=document.getElementById("settingsPopup");p.classList.toggle("show");if(p.classList.contains("show")){loadPreviewCacheStats();updatePreviewCacheStats();cleanPreviewCache()}}
+function toggleSettings(e){if(e)e.stopPropagation();var p=document.getElementById("settingsPopup");p.classList.toggle("show");if(p.classList.contains("show")){previewCache.refresh()}}
 function toggleLogoutItem(show){var b=document.getElementById("logoutBtn");if(b)b.style.display=show?"inline-flex":"none"}
 function logoutWebAuth(){fetch("/api/auth/logout",{method:"POST"}).then(function(r){return r.json()}).then(function(){location.href="/"}).catch(function(){location.href="/"})}
-function clearResults(){if(copyStatusTimer){clearTimeout(copyStatusTimer);copyStatusTimer=null}exitPickMode();excludedFilters=[];sourceFilter=null;currentView=[];rowHeight=0;vsLastWindow=null;colWidthsRef=null;lastTableAvail=0;renderExclusionChips();previewRendered=false;document.getElementById("resultsArea").style.display="none";document.getElementById("resultsTable").style.display="table";document.getElementById("emptyState").style.display="none";document.querySelector("#resultsTable thead").innerHTML="";document.querySelector("#resultsTable tbody").innerHTML="";currentResults=[];currentColumns=[];currentTotal=0;currentPreviewSources=null;currentUniqueIps=null;currentPreviewCached=false;renderAggregateErrors(null);sortColumn=null;setPreviewCacheSource("");updateLayout()}
+function clearResults(){
+  if(copyStatusTimer){clearTimeout(copyStatusTimer);copyStatusTimer=null}
+  exitPickMode();
+  preview=createPreviewState();
+  previewTable.reset();
+  renderExclusionChips();
+  document.getElementById("resultsArea").style.display="none";
+  document.getElementById("resultsTable").style.display="table";
+  document.getElementById("emptyState").style.display="none";
+  document.querySelector("#resultsTable thead").innerHTML="";
+  document.querySelector("#resultsTable tbody").innerHTML="";
+  renderAggregateErrors(null);
+  setPreviewCacheSource("");
+  updateLayout();
+}
 function updateShellHeight(){var header=document.querySelector(".header");if(header)document.documentElement.style.setProperty("--header-height",Math.ceil(header.getBoundingClientRect().height)+"px")}
-function showAccountPane(provider){accountPopupProvider=provider;positionAccountPopup()}
-function toggleAccountPopupDetails(){accountPopupShowsDetails=!accountPopupShowsDetails;positionAccountPopup()}
+function showAccountPane(provider){accountSession.popup.provider=provider;positionAccountPopup()}
+function toggleAccountPopupDetails(){accountSession.popup.details=!accountSession.popup.details;positionAccountPopup()}
 function positionAccountPopup(){
   var picker=document.getElementById("accountPicker");
   if(!picker.open)return;
@@ -2657,17 +2803,17 @@ function positionAccountPopup(){
   var viewport=document.documentElement,margin=14;
   var headerBottom=Math.ceil(document.querySelector(".header").getBoundingClientRect().bottom);
   var top=headerBottom+8,compact=viewport.clientHeight-top-margin<260;
-  var both=fofaAccount.accounts.length&&accountSelections.hunter.accounts.length;
+  var both=accountSession.fofa.accounts.length&&accountSession.hunter.accounts.length;
   var layout=both?(viewport.clientWidth<552+2*margin?"tabs":"columns"):"single";
-  if(!accountSelections[accountPopupProvider].accounts.length)accountPopupProvider=fofaAccount.accounts.length?"fofa":"hunter";
+  if(!accountSession.selections[accountSession.popup.provider].accounts.length)accountSession.popup.provider=accountSession.fofa.accounts.length?"fofa":"hunter";
   popup.dataset.layout=layout;
-  popup.dataset.provider=accountPopupProvider;
+  popup.dataset.provider=accountSession.popup.provider;
   popup.dataset.compact=String(compact);
-  for(const state of Object.values(accountSelections)){
-    document.getElementById(state.provider+"AccountTab").setAttribute("aria-pressed",String(state.provider===accountPopupProvider));
+  for(const state of Object.values(accountSession.selections)){
+    document.getElementById(state.provider+"AccountTab").setAttribute("aria-pressed",String(state.provider===accountSession.popup.provider));
   }
-  var hasDetails=layout==="tabs"?!!accountSelections[accountPopupProvider].scope:Object.values(accountSelections).some(function(state){return state.scope});
-  var details=compact&&hasDetails&&accountPopupShowsDetails;
+  var hasDetails=layout==="tabs"?!!accountSession.selections[accountSession.popup.provider].scope:Object.values(accountSession.selections).some(function(state){return state.scope});
+  var details=compact&&hasDetails&&accountSession.popup.details;
   popup.dataset.view=details?"details":"accounts";
   var toggle=document.getElementById("accountDetailsToggle");
   toggle.hidden=!compact||!hasDetails;
@@ -2731,6 +2877,34 @@ function escAttr(str){return escHtml(str).replace(/"/g,'&quot;').replace(/'/g,'&
 </html>"""
 
 
+def _preview_limits(provider: str) -> tuple[int, int]:
+    """前端默认数量和服务端单源上限。聚合按两个来源中较小的上限取值。"""
+    if provider == "fofa":
+        return FOFA_PREVIEW_DEFAULT_SIZE, FOFA_PAGE_MAX_SIZE
+    maximum = HUNTER_PREVIEW_MAX_SIZE
+    if provider == "aggregate":
+        maximum = min(maximum, FOFA_PAGE_MAX_SIZE)
+    return HUNTER_PREVIEW_DEFAULT_SIZE, maximum
+
+
+def _preview_size(value: object, provider: str) -> int:
+    default, maximum = _preview_limits(provider)
+    try:
+        size = int(value)
+    except (TypeError, ValueError, OverflowError):
+        size = default
+    return max(1, min(size, maximum))
+
+
+def _preview_size_options(provider: str) -> str:
+    default, maximum = _preview_limits(provider)
+    sizes = {10, 20, 50, 100, 200, 500, 1000, 2000, 5000, default, maximum}
+    return "".join(
+        f'<option value="{size}"{" selected" if size == default else ""}>{size}</option>'
+        for size in sorted(sizes) if size <= maximum
+    )
+
+
 def render_web_html() -> str:
     return (
         WEB_HTML_TEMPLATE.replace("__APP_VERSION__", APP_VERSION)
@@ -2753,6 +2927,20 @@ def render_web_html() -> str:
             json.dumps(AGGREGATE_FIELD_CATEGORIES, ensure_ascii=False),
         )
         .replace("__AGGREGATE_DEFAULT_FIELDS_JSON__", json.dumps(AGGREGATE_DEFAULT_FIELD_LIST))
+        .replace("__FOFA_PREVIEW_OPTIONS__", _preview_size_options("fofa"))
+        .replace("__HUNTER_PREVIEW_OPTIONS__", _preview_size_options("hunter"))
+        .replace("__AGGREGATE_PREVIEW_OPTIONS__", _preview_size_options("aggregate"))
+        .replace("__WEB_RULES_JSON__", json.dumps({
+            "hunterPageSize": HUNTER_PAGE_MAX_SIZE,
+            "httpsPorts": _URL_HTTPS_PORTS,
+            "defaultPorts": _URL_DEFAULT_PORTS,
+            "iconPairs": {
+                "limit": _ICON_PAIR_LIMIT,
+                "hashPattern": _ICON_HASH_RE.pattern,
+                "md5Pattern": _ICON_MD5_RE.pattern,
+            },
+        }))
+        .replace("__WEB_QUERY_FIELDS_JSON__", json.dumps(_web_query_fields(), separators=(",", ":")))
         .replace("__COUNTRY_ZH_TO_CODE_JSON__", json.dumps(_COUNTRY_ZH_TO_CODE, ensure_ascii=False))
         .replace("__REGION_ZH_TO_EN_JSON__", json.dumps(_REGION_ZH_TO_EN, ensure_ascii=False))
         .replace("__CITY_ZH_TO_EN_JSON__", json.dumps(_CITY_ZH_TO_EN, ensure_ascii=False))
@@ -3273,12 +3461,6 @@ UPDATE_FAIL_TTL = 60 * 60
 UPDATE_RESPONSE_LIMIT = 256 * 1024
 _UPDATE_CACHE_NAME = ".fofatoto_update.json"
 
-_update_lock = threading.Lock()
-_update_status: Optional["UpdateStatus"] = None
-_update_inflight = False
-_update_announce = False
-_update_check_forced_off = False
-
 
 @dataclass
 class UpdateStatus:
@@ -3310,33 +3492,6 @@ def _empty_update_public(*, pending: bool = False) -> dict:
         "url": None,
         "pending": pending,
     }
-
-
-def suppress_update_check() -> None:
-    """本次进程不再检查更新（--no-update-check）。"""
-    global _update_check_forced_off
-    _update_check_forced_off = True
-
-
-def update_check_disabled() -> bool:
-    if _update_check_forced_off:
-        return True
-    return os.environ.get("FOFATOTO_NO_UPDATE_CHECK", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-
-
-def _reset_update_check_state() -> None:
-    """清空内存中的检查状态。测试隔离用。"""
-    global _update_status, _update_inflight, _update_announce, _update_check_forced_off
-    with _update_lock:
-        _update_status = None
-        _update_inflight = False
-        _update_announce = False
-        _update_check_forced_off = False
 
 
 def parse_version(value: str) -> Optional[tuple[int, ...]]:
@@ -3458,6 +3613,10 @@ def _cache_ttl(ok: bool) -> float:
     return UPDATE_CACHE_TTL if ok else UPDATE_FAIL_TTL
 
 
+def _update_cache_fresh(checked_at: float, ok: bool, now: float) -> bool:
+    return -120 <= now - checked_at < _cache_ttl(ok)
+
+
 def _status_from_mapping(data: dict, now: float) -> Optional[UpdateStatus]:
     if not isinstance(data, dict):
         return None
@@ -3465,10 +3624,8 @@ def _status_from_mapping(data: dict, now: float) -> Optional[UpdateStatus]:
         checked_at = float(data.get("checked_at"))
     except (TypeError, ValueError, OverflowError):
         return None
-    if not math.isfinite(checked_at) or checked_at > now + 120:
-        return None
     ok = bool(data.get("ok"))
-    if now - checked_at >= _cache_ttl(ok):
+    if not _update_cache_fresh(checked_at, ok, now):
         return None
     latest = data.get("latest") if ok else None
     url = data.get("url") if ok else None
@@ -3489,17 +3646,6 @@ def _status_from_mapping(data: dict, now: float) -> Optional[UpdateStatus]:
         checked_at=checked_at,
         ok=ok,
     )
-
-
-def _memory_if_fresh(now: float) -> Optional[UpdateStatus]:
-    status = _update_status
-    if status is None:
-        return None
-    if status.checked_at > now + 120:
-        return None
-    if now - status.checked_at >= _cache_ttl(status.ok):
-        return None
-    return status
 
 
 def _read_disk_cache(now: float) -> Optional[UpdateStatus]:
@@ -3526,45 +3672,6 @@ def _write_disk_cache(status: UpdateStatus) -> None:
         return
 
 
-def _remember(status: UpdateStatus) -> None:
-    global _update_status
-    with _update_lock:
-        _update_status = status
-
-
-def _fresh_status(now: Optional[float] = None) -> Optional[UpdateStatus]:
-    now = time.time() if now is None else now
-    with _update_lock:
-        status = _memory_if_fresh(now)
-    if status is not None:
-        return status
-    loaded = _read_disk_cache(now)
-    if loaded is None:
-        return None
-    _remember(loaded)
-    return loaded
-
-
-def _fetch_and_store() -> UpdateStatus:
-    checked_at = time.time()
-    found = fetch_latest_release(UPDATE_CHECK_TIMEOUT)
-    if not found:
-        status = UpdateStatus(current=APP_VERSION, checked_at=checked_at, ok=False)
-    else:
-        latest, url = found
-        status = UpdateStatus(
-            current=APP_VERSION,
-            latest=latest,
-            url=url,
-            update_available=is_newer_version(latest, APP_VERSION),
-            checked_at=checked_at,
-            ok=True,
-        )
-    _remember(status)
-    _write_disk_cache(status)
-    return status
-
-
 def _print_update_notice(status: UpdateStatus) -> None:
     if not status.update_available or not status.latest or not status.url:
         return
@@ -3573,69 +3680,139 @@ def _print_update_notice(status: UpdateStatus) -> None:
     )
 
 
-def _start_async_update(*, announce: bool) -> None:
-    global _update_inflight, _update_announce
-    with _update_lock:
-        if _update_inflight:
-            if announce:
-                _update_announce = True
-            return
-        _update_inflight = True
-        if announce:
-            _update_announce = True
-    try:
-        threading.Thread(target=_update_worker, name="fofatoto-update", daemon=True).start()
-    except Exception:
-        # 线程尚未运行，不会执行 worker 的 finally。允许后续请求重试。
-        with _update_lock:
-            _update_inflight = False
-            _update_announce = False
-        raise
+class _UpdateChecker:
+    """进程内共用一次后台检查，磁盘、网络和终端输出均在锁外执行。"""
 
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._status: UpdateStatus | None = None
+        self._thread: threading.Thread | None = None
+        self._announce = False
+        self._forced_off = False
 
-def _update_worker() -> None:
-    global _update_inflight, _update_announce
-    try:
-        status = _fetch_and_store()
-        with _update_lock:
-            announce = _update_announce
+    def suppress(self) -> None:
+        with self._lock:
+            self._forced_off = True
+
+    def disabled(self) -> bool:
+        with self._lock:
+            if self._forced_off:
+                return True
+        return os.environ.get("FOFATOTO_NO_UPDATE_CHECK", "").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+
+    def _fresh_status(self) -> UpdateStatus | None:
+        now = time.time()
+        with self._lock:
+            status = self._status
+            if status and _update_cache_fresh(status.checked_at, status.ok, now):
+                return status
+        loaded = _read_disk_cache(now)
+        with self._lock:
+            # 读盘期间后台检查可能已写入新结果。
+            if self._status is not status:
+                return self._status
+            if loaded is not None:
+                self._status = loaded
+            return loaded
+
+    def _fetch_and_store(self) -> UpdateStatus:
+        checked_at = time.time()
+        found = fetch_latest_release(UPDATE_CHECK_TIMEOUT)
+        if not found:
+            status = UpdateStatus(current=APP_VERSION, checked_at=checked_at, ok=False)
+        else:
+            latest, url = found
+            status = UpdateStatus(
+                current=APP_VERSION,
+                latest=latest,
+                url=url,
+                update_available=is_newer_version(latest, APP_VERSION),
+                checked_at=checked_at,
+                ok=True,
+            )
+        with self._lock:
+            self._status = status
+        _write_disk_cache(status)
+        return status
+
+    def _start_async(self, *, announce: bool) -> None:
+        with self._lock:
+            if self._thread is not None:
+                self._announce |= announce
+                return
+            thread = threading.Thread(target=self._worker, name="fofatoto-update", daemon=True)
+            self._thread = thread
+            self._announce = announce
+        try:
+            thread.start()
+        except Exception:
+            self._finish_check()
+            raise
+
+    def _finish_check(self) -> bool:
+        with self._lock:
+            announce = self._announce
+            self._thread = None
+            self._announce = False
+            return announce
+
+    def _worker(self) -> None:
+        try:
+            status = self._fetch_and_store()
+        finally:
+            announce = self._finish_check()
         if announce:
             _print_update_notice(status)
-    finally:
-        with _update_lock:
-            _update_inflight = False
-            _update_announce = False
+
+    def announce(self, *, blocking: bool) -> None:
+        """CLI 阻塞检查；Web 启动后后台检查并在有新版本时打印一行。"""
+        try:
+            if self.disabled():
+                return
+            cached = self._fresh_status()
+            if cached is not None:
+                _print_update_notice(cached)
+                return
+            if not blocking:
+                self._start_async(announce=True)
+                return
+            _print_update_notice(self._fetch_and_store())
+        except Exception:
+            return
+
+    def snapshot(self) -> dict:
+        """Web `/api/update` 的载荷。缓存未命中时后台检查，并标记 pending。"""
+        try:
+            if self.disabled():
+                return _empty_update_public()
+            cached = self._fresh_status()
+            if cached is not None:
+                return cached.to_public()
+            self._start_async(announce=False)
+            return _empty_update_public(pending=True)
+        except Exception:
+            return _empty_update_public()
+
+
+_update_checker = _UpdateChecker()
+
+
+def suppress_update_check() -> None:
+    _update_checker.suppress()
+
+
+def update_check_disabled() -> bool:
+    return _update_checker.disabled()
 
 
 def announce_update(*, blocking: bool) -> None:
-    """CLI 阻塞检查；Web 启动后后台检查并在有新版本时打印一行。"""
-    try:
-        if update_check_disabled():
-            return
-        cached = _fresh_status()
-        if cached is not None:
-            _print_update_notice(cached)
-            return
-        if not blocking:
-            _start_async_update(announce=True)
-            return
-        _print_update_notice(_fetch_and_store())
-    except Exception:
-        return
+    _update_checker.announce(blocking=blocking)
 
 
 def snapshot_update() -> dict:
-    """Web `/api/update` 的载荷。缓存未命中时后台检查，并标记 pending。"""
-    try:
-        if update_check_disabled():
-            return _empty_update_public()
-        cached = _fresh_status()
-        if cached is not None:
-            return cached.to_public()
-        _start_async_update(announce=False)
-        return _empty_update_public(pending=True)
-    except Exception:
-        return _empty_update_public()
+    return _update_checker.snapshot()
 
 
 # ============ FOFA API 相关 ============
@@ -3943,8 +4120,47 @@ _QUERY_FIELD_NOTES = {
     ("hunter", "is_web"): "FOFA 暂无完全等价的 is_web 条件，可改用 protocol 过滤或仅查 Hunter",
     ("fofa", "is_domain"): "Hunter 暂无完全等价的 is_domain 条件，请使用 FOFA 原生查询",
 }
+_ICON_PAIR_LIMIT = 32
+# 浏览器用相同的 ASCII 模式构造整串匹配，保持 Python 和 JS 正则兼容。
 _ICON_HASH_RE = re.compile(r"-?[0-9]{1,12}")
 _ICON_MD5_RE = re.compile(r"[0-9a-fA-F]{32}")
+
+
+def _web_query_fields() -> dict:
+    """界面单独指定可用列和语义，目标语法只取转换器的规范字段名。"""
+    def pair(name: str) -> dict[str, str]:
+        rule = _QUERY_FIELDS_BY_SYNTAX["fofa"][name]
+        return {"fofa": rule.fofa, "hunter": rule.hunter}
+
+    # FOFA 主域名与聚合/鹰图的完整主机名不同。聚合状态码来自解析后的列。
+    common = (
+        "ip", "port", "protocol", "base_protocol", "title", "server", "os",
+        "header", "banner", "cert", "org", "icp", "country", "region", "city",
+    )
+    fofa = {name: pair(name) for name in (*common, "host", "domain", "asn")}
+    fofa["url"] = pair("host")
+    aggregate = {name: pair(name) for name in (*common, "status_code")}
+    aggregate["domain"] = aggregate["url"] = pair("host")
+
+    hunter_columns = {
+        "ip": "ip", "port": "port", "domain": "host", "url": "host",
+        "protocol": "protocol", "base_protocol": "base_protocol", "web_title": "title",
+        "status_code": "status_code", "header_server": "server", "header": "header",
+        "banner": "banner", "os": "os", "as_org": "org", "country": "country",
+        "province": "region", "city": "city", "number": "icp", "ssl_certificate": "cert",
+    }
+    hunter = {column: pair(name) for column, name in hunter_columns.items()}
+    native = {
+        "is_web": "is_web", "component": "app.name", "ip_tag": "ip.tag",
+        "asset_tag": "asset.tag", "is_risk_protocol": "is_risk_protocol", "isp": "ip.isp",
+        "company": "icp.name", "icp_exception": "icp.exception", "cert_sha256": "cert.sha-256",
+    }
+    hunter.update({column: {"hunter": name} for column, name in native.items()})
+    booleans = {native[column] for column in ("is_web", "is_risk_protocol", "icp_exception")}
+    for rule in _QUERY_FIELDS:
+        if rule.value_type == "boolean":
+            booleans.update((rule.fofa, rule.hunter))
+    return {"fofa": fofa, "hunter": hunter, "aggregate": aggregate, "booleans": sorted(booleans)}
 
 
 def _normalize_icon_pairs(raw: object) -> tuple[dict[str, str], dict[str, str]]:
@@ -3955,7 +4171,7 @@ def _normalize_icon_pairs(raw: object) -> tuple[dict[str, str], dict[str, str]]:
     fofa_to_hunter: dict[str, str] = {}
     hunter_to_fofa: dict[str, str] = {}
     for idx, (fofa_hash, hunter_md5) in enumerate(raw.items()):
-        if idx >= 32:
+        if idx >= _ICON_PAIR_LIMIT:
             break
         if not isinstance(fofa_hash, str) or not isinstance(hunter_md5, str):
             continue
@@ -5128,9 +5344,35 @@ def resolve_icon(
     raise IconExtractError("；".join(errors))
 
 
-_ICON_CACHE: dict[str, dict] = {}
-_ICON_CACHE_MAX = 64
-_ICON_CACHE_LOCK = threading.Lock()
+class _IconCache:
+    """Web 图标派生信息按目标和代理策略隔离，按插入顺序淘汰。"""
+
+    def __init__(self, capacity: int = 64) -> None:
+        if capacity < 1:
+            raise ValueError("图标缓存容量必须为正数")
+        self._capacity = capacity
+        self._entries: dict[tuple[str, bool, str], dict] = {}
+        self._lock = threading.Lock()
+
+    def resolve(self, target: str, *, allow_proxy: bool = False, proxy_url: str = "") -> dict:
+        target = (target or "").strip()
+        key = (target, allow_proxy, proxy_url)
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is not None:
+                return hit.copy()
+
+        info = resolve_icon(target, allow_file=False, allow_proxy=allow_proxy, proxy_url=proxy_url)
+        # 抓取期间可能已有其他线程写入同一目标，此时不应再淘汰其他条目。
+        with self._lock:
+            if key not in self._entries:
+                if len(self._entries) >= self._capacity:
+                    self._entries.pop(next(iter(self._entries)))
+                self._entries[key] = {k: v for k, v in info.items() if k != "icon_bytes"}
+            return self._entries[key].copy()
+
+
+_icon_cache = _IconCache()
 
 
 def resolve_icon_cached(
@@ -5140,24 +5382,7 @@ def resolve_icon_cached(
     proxy_url: str = "",
 ) -> dict:
     """resolve_icon 的带缓存版本（Web 端用，禁用本地文件输入）"""
-    target_key = (target or "").strip()
-    cache_key = (
-        f"{target_key}\x00{int(bool(allow_proxy))}\x00{proxy_url}"
-        if (allow_proxy or proxy_url)
-        else target_key
-    )
-    with _ICON_CACHE_LOCK:
-        hit = _ICON_CACHE.get(cache_key)
-    if hit is not None:
-        return hit
-    info = resolve_icon(target_key, allow_file=False, allow_proxy=allow_proxy, proxy_url=proxy_url)
-    # 接口只需要派生字段（icon_hash/icon_md5 等），缓存剔除原始 icon_bytes，避免长驻内存膨胀
-    info = {k: v for k, v in info.items() if k != "icon_bytes"}
-    with _ICON_CACHE_LOCK:
-        while len(_ICON_CACHE) >= _ICON_CACHE_MAX:
-            _ICON_CACHE.pop(next(iter(_ICON_CACHE)))
-        _ICON_CACHE[cache_key] = info
-    return info
+    return _icon_cache.resolve(target, allow_proxy=allow_proxy, proxy_url=proxy_url)
 
 
 _HTTP_ERROR_BODY_LIMIT = 64 * 1024
@@ -5192,9 +5417,20 @@ def _http_error_detail(error: urllib.error.HTTPError, key: str) -> tuple[str, bo
     return _redact_sensitive(error, key), retryable
 
 
+def _api_request(url: str) -> urllib.request.Request:
+    """构造 FOFA / Hunter API 请求；默认 urllib UA 会被前置 WAF 拒绝。"""
+    return urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": f"fofatoto/{APP_VERSION}",
+        },
+    )
+
+
 def _read_api_json(url: str, key: str, error_prefix: str, *, timeout: int = 10) -> dict:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with urllib.request.urlopen(_api_request(url), timeout=timeout) as resp:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         detail, _ = _http_error_detail(e, key)
@@ -5251,7 +5487,7 @@ class HunterClient:
         attempts = max(1, int(max_retries))
         for attempt in range(1, attempts + 1):
             try:
-                with urllib.request.urlopen(url, timeout=timeout) as resp:
+                with urllib.request.urlopen(_api_request(url), timeout=timeout) as resp:
                     response = json.loads(resp.read().decode())
             except urllib.error.HTTPError as e:
                 detail, retryable = _http_error_detail(e, self.key)
@@ -5396,7 +5632,7 @@ class HunterClient:
                 if isinstance(row.get("ip"), str) and row["ip"]:
                     unique_ips.add(row["ip"])
             results.extend(page_results)
-            _note_quota_used(len(page_results), self)
+            _account_cache.note_usage(len(page_results), self)
 
             page_consume = _hunter_quota_number(data.get("consume_quota"))
             page_consume_text = _hunter_quota_text(data.get("consume_quota"), self.key)
@@ -5446,6 +5682,7 @@ def _nonnegative_count(value: object) -> int | None:
 class _FofaBudget:
     """同一凭据在本进程内共享的保护限额，与展示和成功计次分开。"""
 
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     requests_left: int | None = None
     rows_left: int | None = None
     blocked: str = ""
@@ -5455,7 +5692,7 @@ class _FofaBudget:
     rows_used: int = 0
 
     def checkpoint(self) -> tuple[int, int]:
-        with _account_info_lock:
+        with self._lock:
             return self.attempts, self.rows_used
 
     def refresh(self, info: dict, checkpoint: tuple[int, int]) -> None:
@@ -5464,7 +5701,7 @@ class _FofaBudget:
         requests = _nonnegative_count(info.get("today_remaining" if relay else "remain_api_query"))
         rows = _nonnegative_count(info.get("remain_api_query" if relay else "remain_api_data"))
         attempts_at_start, rows_at_start = checkpoint
-        with _account_info_lock:
+        with self._lock:
             fresh = self.attempts == attempts_at_start and not self.pending
             if requests is not None:
                 left = max(0, requests - (self.attempts - attempts_at_start))
@@ -5474,7 +5711,7 @@ class _FofaBudget:
                 self.rows_left = left if fresh or self.rows_left is None else min(left, self.rows_left)
 
     def check_available(self, size: int, *, reserve: bool = False) -> None:
-        with _account_info_lock:
+        with self._lock:
             if self.blocked:
                 raise FofaQueryBlocked(self.blocked)
             if self.requests_left is not None and self.requests_left <= self.pending:
@@ -5486,7 +5723,7 @@ class _FofaBudget:
                 self.pending_rows += size
 
     def finish(self, size: int, returned: int | None) -> None:
-        with _account_info_lock:
+        with self._lock:
             self.pending -= 1
             self.pending_rows -= size
             # 请求失败时无法证明未计费，保留预留量直至新的账号快照。
@@ -5506,7 +5743,7 @@ class _FofaBudget:
             except (ValueError, TypeError, OverflowError):
                 continue
             if positive:
-                with _account_info_lock:
+                with self._lock:
                     self.blocked = "FOFA 报告本次涉及 F 点，已停止该账号后续查询，请核对账单"
                 if http_status or data.get("error") or not isinstance(data.get("results"), list):
                     raise FofaQueryBlocked(self.blocked) from None
@@ -5519,7 +5756,7 @@ class _FofaBudget:
             r"(?:超出|超过).{0,10}(?:额度|配额|次数|数据量)|quota (?:exceeded|exhausted)|insufficient (?:credits|balance)",
             message, re.I,
         ):
-            with _account_info_lock:
+            with self._lock:
                 self.requests_left = 0
             raise FofaQueryBlocked("FOFA 返回额度或 F 点限制，已停止查询，请核对账号额度") from None
         if http_status in (401, 403) or re.search(
@@ -5540,9 +5777,7 @@ class FofaClient:
         self.account_id = account_id
 
     def _budget(self) -> _FofaBudget:
-        scope = _preview_cache_scope(self.base_url, self.key)
-        with _account_info_lock:
-            return _account_info_states[scope].fofa_budget
+        return _account_cache.budget(self)
 
     def get_usage(self) -> dict:
         budget = self._budget()
@@ -5605,11 +5840,12 @@ class FofaClient:
             url += "&full=true"
 
         budget = self._budget()
+        request = _api_request(url)
         for attempt in range(1, max_retries + 1):
             budget.check_available(size, reserve=True)
             returned = None
             try:
-                with urllib.request.urlopen(url, timeout=45) as resp:
+                with urllib.request.urlopen(request, timeout=45) as resp:
                     data = json.loads(resp.read().decode())
             except Exception as e:
                 if isinstance(e, urllib.error.HTTPError):
@@ -5630,7 +5866,7 @@ class FofaClient:
                         raise
                     returned = len(stats.results)
                     # 完整解析后才记一次成功。合法零结果仍消耗一次查询。
-                    _note_quota_used(returned, self)
+                    _account_cache.note_usage(returned, self)
                     if reason:
                         stats.mark_partial(QueryError(ErrorKind.BLOCKED, reason))
                     return stats
@@ -5947,16 +6183,14 @@ def build_url(r: FofaResult) -> str:
     protocol = (
         r.protocol.lower()
         if r.protocol
-        else ("https" if r.port in ("443", "8443", "4443") else "http")
+        else ("https" if r.port in _URL_HTTPS_PORTS else "http")
     )
     # 处理协议字段中的脏数据，例如 "http,https" 或 "socks5"
     if "," in protocol:
         protocol = protocol.split(",")[0]
 
     if not host_has_port and r.port:
-        if (protocol == "http" and r.port == "80") or (
-            protocol == "https" and r.port == "443"
-        ):
+        if _URL_DEFAULT_PORTS.get(protocol) == r.port:
             return f"{protocol}://{r.host}"
         return f"{protocol}://{r.host}:{r.port}"
 
@@ -6340,22 +6574,15 @@ def _merge_aggregate_records(source_records: dict[str, list[dict]], columns: lis
     return merged
 
 
-def unique_path(path: Path, *, reserve: bool = False) -> Path:
-    """如果文件存在，自动重命名。reserve=True 时独占创建文件。"""
+def unique_path(path: Path) -> Path:
+    """如果文件存在，自动重命名。"""
     stem = path.stem
     suffix = path.suffix
     parent = path.parent
     candidate = path
     n = 1
     while True:
-        if reserve:
-            try:
-                candidate.touch(mode=0o600, exist_ok=False)
-            except FileExistsError:
-                pass
-            else:
-                return candidate
-        elif not candidate.exists():
+        if not candidate.exists():
             return candidate
         candidate = parent / f"{stem}_{n}{suffix}"
         n += 1
@@ -6396,6 +6623,13 @@ def dedup_results(
     return unique_results
 
 
+_EXPORT_TEXT_OPTIONS = {
+    "csv": {"encoding": "utf-8-sig", "newline": ""},
+    "json": {"encoding": "utf-8", "newline": None},
+    "txt": {"encoding": "utf-8", "newline": "\n"},
+}
+
+
 class Exporter:
 
     # 默认导出列 = 全部已知字段，单一来源见 ALL_FIELD_NAMES（序同 FofaResult）
@@ -6434,89 +6668,68 @@ class Exporter:
                 d["url"] = build_url(r)
             yield d
 
+    def _csv_columns(self) -> list[str]:
+        # 动态列按首次出现顺序追加，保留显式选择字段时的兼容行为。
+        columns = (self.requested_fields or ALL_FIELD_NAMES).copy()
+        seen = set(columns)
+        for row in self.results:
+            for name in row._extra:
+                if name not in KNOWN_FIELDS and not name.startswith("_") and name not in seen:
+                    seen.add(name)
+                    columns.append(name)
+        return columns
+
+    def _iter_txt_values(self):
+        fields = set(self.requested_fields)
+        if fields == {"ip"}:
+            return (row.ip for row in self.results)
+        if fields == {"domain"}:
+            return (row.domain for row in self.results)
+        return (build_url(row) if row.host else row.ip for row in self.results)
+
     def export_csv(self, output_path: Path) -> int:
-        if self.requested_fields:
-            fieldnames = self.requested_fields.copy()
-        else:
-            fieldnames = ALL_FIELD_NAMES.copy()
-
-        # 动态额外列 = 各行 _extra 里的自定义字段（to_dict 原样带出），
-        # 按首次出现顺序排列，无需先物化整表扫描键集合
-        seen = set(fieldnames)
-        dynamic_extra = []
-        for r in self.results:
-            for name in r._extra:
-                if name in KNOWN_FIELDS or name.startswith("_") or name in seen:
-                    continue
-                seen.add(name)
-                dynamic_extra.append(name)
-
-        with output_path.open("w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.DictWriter(
-                f, fieldnames=fieldnames + dynamic_extra, extrasaction="ignore"
-            )
-            writer.writeheader()
-            for row in self._iter_dict_data():
-                writer.writerow(row)
-
+        with output_path.open("w", **_EXPORT_TEXT_OPTIONS["csv"]) as f:
+            _write_csv_rows(f, self._csv_columns(), self._iter_dict_data())
         return len(self.results)
 
     def export_json(self, output_path: Path) -> int:
-        if not self.results:
-            output_path.write_text("[]\n", encoding="utf-8")
-            return 0
-
-        # 逐行流式写出，输出与 json.dumps(list, indent=2) 逐字节一致，
-        # 避免为整表再建一份 dict 列表加一个巨型 JSON 字符串
-        with output_path.open("w", encoding="utf-8") as f:
-            f.write("[")
-            first = True
-            for d in self._iter_dict_data():
-                if self.requested_fields:
-                    d = {k: d.get(k, "") for k in self.requested_fields}
-                else:
-                    d = {k: v for k, v in d.items() if v != "" and v is not None}
-                item = json.dumps(d, ensure_ascii=False, indent=2)
-                f.write(("\n  " if first else ",\n  ") + item.replace("\n", "\n  "))
-                first = False
-            f.write("]" if first else "\n]")
-
+        with output_path.open("w", **_EXPORT_TEXT_OPTIONS["json"]) as f:
+            _write_json_rows(f, self.requested_fields, self._iter_dict_data())
         return len(self.results)
 
     def export_txt(self, output_path: Path) -> int:
-        if not self.results:
-            output_path.write_text("", encoding="utf-8")
-            return 0
+        with output_path.open("w", **_EXPORT_TEXT_OPTIONS["txt"]) as f:
+            return _write_txt_values(f, self._iter_txt_values())
 
-        user_fields = set(self.requested_fields)
 
-        if user_fields == {"ip"}:
-            output_type = "ip"
-        elif user_fields == {"domain"}:
-            output_type = "domain"
+def _write_csv_rows(stream, columns, rows) -> None:
+    writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+
+
+def _write_json_rows(stream, fields, rows) -> None:
+    # 与 json.dumps(list, indent=2) 逐字节一致，不为整表再建一份列表。
+    stream.write("[")
+    first = True
+    for row in rows:
+        if fields:
+            row = {key: row.get(key, "") for key in fields}
         else:
-            output_type = "url"
+            row = {key: value for key, value in row.items() if value != "" and value is not None}
+        item = json.dumps(row, ensure_ascii=False, indent=2)
+        stream.write(("\n  " if first else ",\n  ") + item.replace("\n", "\n  "))
+        first = False
+    stream.write("]\n" if first else "\n]")
 
-        count = 0
-        with output_path.open("w", encoding="utf-8", newline="\n") as f:
-            for r in self.results:
-                if output_type == "ip":
-                    if r.ip:
-                        f.write(f"{r.ip}\n")
-                        count += 1
-                elif output_type == "domain":
-                    if r.domain:
-                        f.write(f"{r.domain}\n")
-                        count += 1
-                else:
-                    if r.host:
-                        f.write(f"{build_url(r)}\n")
-                        count += 1
-                    elif r.ip:
-                        f.write(f"{r.ip}\n")
-                        count += 1
 
-        return count
+def _write_txt_values(stream, values) -> int:
+    count = 0
+    for value in values:
+        if value:
+            stream.write(f"{value}\n")
+            count += 1
+    return count
 
 
 def _merge_dedup_fields(fields: str, dedup: Optional[str]) -> str:
@@ -7000,123 +7213,113 @@ def handle_single_mode(client: FofaClient, args):
 
 # ============ Web UI 相关 ============
 
-_export_tasks: dict = {}
-_export_lock = threading.Lock()
 _EXPORT_TASK_TTL = 1800  # 终态任务完成 30 分钟后自动清理
 _MAX_REQUEST_BODY = 8 * 1024 * 1024  # Web API 请求体上限，挡住异常 Content-Length
-_export_cleanup_thread: Optional[threading.Thread] = None
-_export_cleanup_stop = threading.Event()
 
 
-def _remove_web_export_files(files: dict) -> None:
-    for filepath in files.values():
+_LEGACY_EXPORT_NAME = re.compile(
+    r"fofa_(?:batch|export)_[0-9]{8}_[0-9]{6}(?:_[1-9][0-9]*)?\.(?:csv|json|txt)"
+)
+
+
+def _cleanup_legacy_web_exports() -> None:
+    """旧版没有实例标记，只清理当前用户旧目录中已超过下载窗口的普通文件。"""
+    directory_fd = None
+    try:
+        root = Path(tempfile.gettempdir())
+        folder = root / "fofa_web_exports"
+        if os.name == "posix":
+            # 在共享 /tmp 中固定目录句柄，不跟随符号链接，也不改变已有目录权限。
+            directory_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            info = os.fstat(directory_fd)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                return
+            entries = os.scandir(directory_fd)
+        elif os.name == "nt":
+            # Windows 的 chmod 无法判断归属，公共、自定义临时目录不自动迁移。
+            local = os.environ.get("LOCALAPPDATA")
+            if not local or root != Path(local) / "Temp":
+                return
+            if folder.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return
+            entries = os.scandir(folder)
+        else:
+            return
+
+        cutoff = time.time() - _EXPORT_TASK_TTL - 60
+        with entries:
+            for entry in entries:
+                if not _LEGACY_EXPORT_NAME.fullmatch(entry.name):
+                    continue
+                try:
+                    # Windows 的 DirEntry.stat 不保证提供链接数量，需直接 stat。
+                    if directory_fd is not None:
+                        info = os.stat(entry.name, dir_fd=directory_fd, follow_symlinks=False)
+                    else:
+                        info = os.stat(entry.path, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff or info.st_nlink != 1:
+                        continue
+                    if directory_fd is not None:
+                        if info.st_uid == os.geteuid():
+                            os.unlink(entry.name, dir_fd=directory_fd)
+                    elif not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        os.unlink(entry.path)
+                except OSError:
+                    continue  # 其他实例已清理或文件正被占用，下次启动再试。
+    except OSError:
+        pass  # 缺失或无权访问旧目录不影响新服务。
+    finally:
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+class _WebExport:
+    """一个任务只保留一个压缩快照。下载时逐行转换，不重查、不保留原始结果列表。"""
+
+    def __init__(self, prefix: str, exporter: Exporter):
+        self.name = f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}"
+        self.fields = exporter.requested_fields
+        self.columns = exporter._csv_columns()
+        self._lock = threading.Lock()
+        self._source = tempfile.TemporaryFile(prefix="fofatoto-rows-")
         try:
-            Path(filepath).unlink(missing_ok=True)
+            # CSV 的动态列和 TXT 的值可能无法从用户指定的 JSON 列还原。
+            columns = set(self.columns)
+            with gzip.GzipFile(fileobj=self._source, mode="wb", compresslevel=1) as compressed:
+                for row, text in zip(exporter._iter_dict_data(), exporter._iter_txt_values(), strict=True):
+                    if self.fields:
+                        row = {k: v for k, v in row.items() if k in columns}
+                    line = json.dumps((row, text), ensure_ascii=False, separators=(",", ":"))
+                    compressed.write((line + "\n").encode("utf-8"))
+            self._source.flush()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        try:
+            self._source.close()
         except OSError:
+            # 回收失败不能中断其他任务的清理，也不覆盖最初的写入错误。
             pass
 
-
-def _cleanup_export_tasks():
-    """清理过期的导出任务及其临时文件，防止内存和磁盘泄漏。
-
-    TTL 从任务完成时刻（finished_at）起算而非创建时刻，保证运行超过
-    30 分钟的深度导出完成后仍有完整的 30 分钟下载窗口。
-    """
-    now = time.time()
-    expired = []
-    with _export_lock:
-        for tid, task in list(_export_tasks.items()):
-            if task.status in ("done", "error") and (
-                now - (task.finished_at or task.created_at)
-            ) > _EXPORT_TASK_TTL:
-                expired.append(dict(task.output_files))
-                del _export_tasks[tid]
-    for files in expired:
-        _remove_web_export_files(files)
-
-
-def _cleanup_loop() -> None:
-    """后台循环：每 60 秒清理一次过期任务与临时文件。
-
-    仅 Web UI 模式下启动（`start_export_cleanup_timer`），
-    随服务器关闭时停止（`stop_export_cleanup_timer`）。
-    """
-    while not _export_cleanup_stop.wait(60):
-        _cleanup_export_tasks()
-
-
-def start_export_cleanup_timer() -> None:
-    """启动后台 TTL 清理线程（幂等）。"""
-    global _export_cleanup_thread
-    if _export_cleanup_thread and _export_cleanup_thread.is_alive():
-        return
-    _export_cleanup_stop.clear()
-    t = threading.Thread(target=_cleanup_loop, daemon=True, name="export-cleanup")
-    t.start()
-    _export_cleanup_thread = t
-
-
-def stop_export_cleanup_timer() -> None:
-    """停止后台 TTL 清理线程。"""
-    _export_cleanup_stop.set()
-
-
-def _has_running_export_task() -> bool:
-    """是否已有未取消的导出/批量任务在运行。
-
-    前端已限制单页一个任务，这里在服务端兜底，防止多标签页或脚本
-    并发多个任务、各自独立限流地消耗 FOFA 配额。已请求取消的任务
-    不再计入（其线程即将退出）。
-
-    注意：调用方必须已持有 _export_lock——与任务注册放在同一临界区，
-    避免检查与注册之间被并发请求插入（TOCTOU）。
-    """
-    return any(
-        t.status == "running" and not t.cancelled for t in _export_tasks.values()
-    )
-
-
-def _finish_export_task(task_id: str, status: str, **fields) -> None:
-    """在锁内将任务置为终态（done/error）并记录完成时间。
-
-    集中处理终态迁移，保证 finished_at 与 status 同步写入，
-    TTL 清理据此起算。
-    """
-    discarded_files = {}
-    with _export_lock:
-        task = _export_tasks.get(task_id)
-        if task:
-            # 写文件期间也可能收到取消；与终态发布一起裁决，关闭最后一段竞态。
-            if status == "done":
-                if task.discard or (
-                    task.cancelled and not fields.get("fetched", task.fetched)
-                ):
-                    status = "error"
-                    discarded_files = fields.get("output_files", {})
-                    fields.update(error="已取消", partial=False, output_files={})
-                elif task.cancelled:
-                    fields["partial"] = True
-            task.finished_at = time.time()
-            for name, value in fields.items():
-                setattr(task, name, value)
-            # 轮询看到终态时，结果字段已就绪。
-            task.status = status
-    _remove_web_export_files(discarded_files)
-
-
-def _start_export_thread(task_id: str, target: Callable, args: tuple) -> None:
-    """启动导出/批量任务线程；启动失败时将已注册任务就地置为终态。
-
-    任务注册先于线程启动：start() 失败（如线程资源耗尽）时若任务
-    停留在 running，会永久卡住服务端并发守卫。失败时置为 error 后
-    原样抛出，由调用方返回错误响应。
-    """
-    thread = threading.Thread(target=target, args=args, daemon=True)
-    try:
-        thread.start()
-    except Exception:
-        _finish_export_task(task_id, "error", error="任务线程启动失败")
-        raise
+    def render(self, fmt: str, output) -> None:
+        """同一快照共用读指针。只串行转换，网络传输使用各自的独立文件。"""
+        options = _EXPORT_TEXT_OPTIONS[fmt]
+        with self._lock:
+            self._source.seek(0)
+            with gzip.GzipFile(fileobj=self._source, mode="rb") as compressed:
+                rows = (json.loads(line) for line in compressed)
+                stream = io.TextIOWrapper(output, **options)
+                try:
+                    if fmt == "txt":
+                        _write_txt_values(stream, (text for _, text in rows))
+                    elif fmt == "csv":
+                        _write_csv_rows(stream, self.columns, (row for row, _ in rows))
+                    else:
+                        _write_json_rows(stream, self.fields, (row for row, _ in rows))
+                finally:
+                    stream.detach()  # 刷新编码缓冲，调用方仍持有二进制下载流。
 
 
 @dataclass
@@ -7137,7 +7340,8 @@ class ExportTask:
     current_total_estimated: int = 0
     current_target_count: int = 0
     failed_count: int = 0
-    output_files: dict = field(default_factory=dict)
+    artifact: _WebExport | None = None
+    downloads: int = 0
     error: str = ""
     partial: bool = False
     created_at: float = field(default_factory=time.time)
@@ -7146,8 +7350,95 @@ class ExportTask:
     discard: bool = False
     account_name: str = ""
 
+    def _check_cancelled(self, event: str | None) -> None:
+        if self.cancelled and (self.discard or event not in (EVENT_INTERRUPTED, EVENT_DONE)):
+            raise KeyboardInterrupt()
+
+    def apply_progress(self, state: dict) -> None:
+        """由管理器持锁调用。单次导出保留触发中断时的最新计数。"""
+        event = state.get("event")
+        if event == EVENT_NO_MATCH:
+            self.message = "未找到匹配数据"
+            self.progress = 0.99
+        elif event == EVENT_INIT:
+            self.total_estimated = state.get("total_estimated", 0)
+            self.target_count = state.get("target_count", 0)
+            self.message = "正在按时间游标分批拉取数据"
+        elif event == EVENT_PROGRESS:
+            self.fetched = state.get("fetched", 0)
+            self.total_estimated = state.get("total_estimated", 1)
+            self.target_count = state.get("target_count", self.target_count)
+            self.total_quota_used = state.get("total_quota_used", 0)
+            if not self.cancelled:
+                target_count = self.target_count or self.total_estimated
+                self.progress = min(self.fetched / max(target_count, 1), 0.99)
+        elif event == EVENT_RETRY:
+            stage = state.get("stage", "request")
+            batch_num = state.get("batch_num", 0)
+            attempt = state.get("attempt", 0)
+            max_attempts = state.get("max_attempts", 0)
+            rate_limit = state.get("rate_limit", 0)
+            label = "统计总量" if stage == "count" else f"批次 {batch_num}"
+            self.message = (
+                f"{label} 请求失败，正在重试 {attempt}/{max_attempts - 1}；"
+                f"后续间隔 {rate_limit:.1f}s"
+            )
+        elif event == EVENT_TARGET_REACHED:
+            self.progress = 0.99
+            self.fetched = state.get("fetched", 0)
+            self.message = "已达到目标数量，正在整理文件"
+        elif event == EVENT_DONE:
+            self.progress = 0.99
+            if state.get("interrupted"):
+                self.partial = True
+                self.message = "部分结果已获取，正在生成导出文件"
+            else:
+                self.message = "正在生成导出文件"
+            self.fetched = state.get("fetched", 0)
+            self.unique_ips = state.get("unique_ips", 0)
+            self.total_quota_used = state.get("total_quota_used", 0)
+        self._check_cancelled(event)
+
+    def apply_batch_progress(
+        self, state: dict, index: int, total_queries: int, base_count: int, base_quota_used: int,
+    ) -> None:
+        """批量子任务在累计前检查取消，已完成目标的计数由批量结果维护。"""
+        event = state.get("event")
+        self._check_cancelled(event)
+
+        self.current_target = index
+        self.total_targets = total_queries
+        if event == EVENT_INIT:
+            self.current_total_estimated = state.get("total_estimated", 0)
+            self.current_target_count = state.get("target_count", 0)
+        elif event == EVENT_PROGRESS:
+            self.current_fetched = state.get("fetched", 0)
+            self.current_total_estimated = state.get("total_estimated", 0)
+            self.current_target_count = state.get(
+                "target_count", self.current_target_count
+            )
+            self.total_quota_used = base_quota_used + state.get("total_quota_used", 0)
+        elif event == EVENT_RETRY:
+            attempt = state.get("attempt", 0)
+            max_attempts = state.get("max_attempts", 0)
+            rate_limit = state.get("rate_limit", 0)
+            self.message = (
+                f"目标 {index}/{total_queries} 请求失败，正在重试 "
+                f"{attempt}/{max_attempts - 1}；后续间隔 {rate_limit:.1f}s"
+            )
+        elif event == EVENT_DONE:
+            self.current_fetched = state.get("fetched", self.current_fetched)
+            self.total_quota_used = base_quota_used + state.get("total_quota_used", 0)
+
+        current_target = self.current_target_count or self.current_total_estimated
+        current_ratio = min(self.current_fetched / max(current_target, 1), 1)
+        self.progress = min((index - 1 + current_ratio) / max(total_queries, 1), 0.99)
+        self.fetched = base_count + self.current_fetched
+        if event != EVENT_RETRY:
+            self.message = f"正在查询目标 {index}/{total_queries}"
+
     def progress_snapshot(self) -> dict:
-        """调用方持有 _export_lock，在同一次读取中取得状态与公开字段。"""
+        """由任务管理器持锁调用，一次读取状态与公开字段。"""
         return {
             "status": self.status,
             "kind": self.kind,
@@ -7169,6 +7460,210 @@ class ExportTask:
             "elapsed_seconds": max(0, int((self.finished_at or time.time()) - self.created_at)),
             "error": self.error,
         }
+
+
+class _ExportTaskManager:
+    """导出与批量共用任务表。锁内读写任务，锁外启动工作线程、收发响应和处理文件。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._tasks: dict[str, ExportTask] = {}
+        self._timer_lock = threading.Lock()
+        self._cleanup_stop: threading.Event | None = None
+        self._cleanup_thread: threading.Thread | None = None
+
+    def _busy_locked(self) -> bool:
+        # 已取消的任务允许继续收尾，但不再占用名额。
+        return any(t.status == "running" and not t.cancelled for t in self._tasks.values())
+
+    def busy(self) -> bool:
+        with self._lock:
+            return self._busy_locked()
+
+    def register(self, task: ExportTask) -> bool:
+        """在同一临界区检查名额并登记，不覆盖仍在保留期内的任务。"""
+        with self._lock:
+            if self._busy_locked() or task.task_id in self._tasks:
+                return False
+            self._tasks[task.task_id] = task
+            return True
+
+    def submit(self, task: ExportTask, target: Callable, args: tuple) -> bool:
+        self.cleanup()
+        if not self.register(task):
+            return False
+        try:
+            self._start_thread(task.task_id, target, args)
+        except Exception:
+            self.finish(task.task_id, "error", error="任务线程启动失败")
+            raise
+        return True
+
+    def _start_thread(self, task_id: str, target: Callable, args: tuple) -> None:
+        threading.Thread(target=target, args=args, daemon=True, name=f"export-{task_id}").start()
+
+    def snapshot(self, task_id: str) -> dict | None:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            return task.progress_snapshot() if task else None
+
+    @contextmanager
+    def download(self, task_id: str | None):
+        """锁内借用快照。到期后停止新下载，最后一个使用者负责关闭快照。"""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            status = task.status if task else None
+            artifact = task.artifact if task and task.status == "done" else None
+            if artifact is not None:
+                task.downloads += 1
+        try:
+            yield status, artifact
+        finally:
+            if artifact is not None:
+                with self._lock:
+                    task.downloads -= 1
+                    close = not task.downloads and self._tasks.get(task_id) is not task
+                if close:
+                    artifact.close()
+
+    def cancel(self, task_id: str | None, *, discard: bool = False) -> None:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task and task.status == "running":
+                task.cancelled = True
+                task.discard |= discard
+
+    def cancellation(self, task_id: str) -> tuple[bool, bool]:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            return (task.cancelled, task.discard) if task else (False, False)
+
+    def cancel_check(self, task_id: str) -> Callable[[], bool]:
+        return lambda: self.cancellation(task_id)[0]
+
+    def start_target(self, task_id: str, index: int, total: int, target_count: int) -> None:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task or task.status != "running":
+                return
+            if task.cancelled:
+                raise KeyboardInterrupt()
+            task.current_target = index
+            task.total_targets = total
+            task.current_fetched = 0
+            task.current_total_estimated = 0
+            task.current_target_count = target_count
+            task.message = f"正在查询目标 {index}/{total}"
+
+    def finish_target(
+        self, task_id: str, index: int, total: int, batch: BatchResult,
+        outcome: SearchStats[FofaResult] | QueryError,
+    ) -> None:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task or task.status != "running":
+                return
+            task.progress = index / total
+            task.fetched = len(batch.results)
+            task.current_fetched = 0 if isinstance(outcome, QueryError) else len(outcome.results)
+            task.message = f"正在查询目标 {index}/{total}"
+            task.failed_count = batch.failed_count
+            task.total_quota_used = batch.total_quota_used
+
+    def progress_callback(self, task_id: str) -> Callable[[dict], None]:
+        def on_progress(state: dict) -> None:
+            with self._lock:
+                task = self._tasks.get(task_id)
+                if task and task.status == "running":
+                    task.apply_progress(state)
+
+        return on_progress
+
+    def batch_progress_callback(
+        self, task_id: str, index: int, total_queries: int, base_count: int,
+        base_quota_used: int,
+    ) -> Callable[[dict], None]:
+        def on_progress(state: dict) -> None:
+            with self._lock:
+                task = self._tasks.get(task_id)
+                if task and task.status == "running":
+                    task.apply_batch_progress(state, index, total_queries, base_count, base_quota_used)
+
+        return on_progress
+
+    def finish(self, task_id: str, status: str, **fields) -> None:
+        """在锁内将任务置为终态（done/error）并记录完成时间。
+
+        集中处理终态迁移，保证 finished_at 与 status 同步写入，
+        TTL 清理据此起算。
+        """
+        discarded = None
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task and task.status == "running":
+                # 写文件期间也可能收到取消；与终态发布一起裁决，关闭最后一段竞态。
+                if status == "done":
+                    if task.discard or (
+                        task.cancelled and not fields.get("fetched", task.fetched)
+                    ):
+                        status = "error"
+                        discarded = fields.get("artifact")
+                        fields.update(error="已取消", partial=False, artifact=None)
+                    elif task.cancelled:
+                        fields["partial"] = True
+                task.finished_at = time.time()
+                for name, value in fields.items():
+                    setattr(task, name, value)
+                # 轮询看到终态时，结果字段已就绪。
+                task.status = status
+        if discarded is not None:
+            discarded.close()
+
+    def cleanup(self) -> None:
+        """清理过期的导出任务及其临时文件，防止内存和磁盘泄漏。
+
+        TTL 从任务完成时刻（finished_at）起算而非创建时刻，保证运行超过
+        30 分钟的深度导出完成后仍有完整的 30 分钟下载窗口。
+        """
+        now = time.time()
+        expired = []
+        with self._lock:
+            for tid, task in list(self._tasks.items()):
+                if task.status in ("done", "error") and (
+                    now - (task.finished_at or task.created_at)
+                ) > _EXPORT_TASK_TTL:
+                    if task.artifact is not None and not task.downloads:
+                        expired.append(task.artifact)
+                    del self._tasks[tid]
+        for artifact in expired:
+            artifact.close()
+
+    def _cleanup_loop(self, stop: threading.Event) -> None:
+        while not stop.wait(60):
+            self.cleanup()
+
+    def start_cleanup(self) -> None:
+        """每次启动使用独立的停止信号，旧线程退出前也能重新启动。"""
+        with self._timer_lock:
+            if self._cleanup_thread and self._cleanup_thread.is_alive():
+                return
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=self._cleanup_loop, args=(stop,), daemon=True, name="export-cleanup",
+            )
+            thread.start()
+            self._cleanup_stop = stop
+            self._cleanup_thread = thread
+
+    def stop_cleanup(self) -> None:
+        with self._timer_lock:
+            if self._cleanup_stop:
+                self._cleanup_stop.set()
+            self._cleanup_stop = None
+            self._cleanup_thread = None
+
+
+_export_manager = _ExportTaskManager()
 
 
 def _redact_sensitive(text: object, *secrets: str, redact_key_param: bool = True) -> str:
@@ -7199,121 +7694,6 @@ def _redact_sensitive(text: object, *secrets: str, redact_key_param: bool = True
     return safe_text
 
 
-def _make_task_cancel_check(task_id: str):
-    """构造任务的取消检查函数：供 _sleep_interruptible 在限流/重试休眠中
-    及时响应「取消导出」，语义与进度回调中的取消一致。"""
-
-    def cancel_check() -> bool:
-        with _export_lock:
-            task = _export_tasks.get(task_id)
-            return bool(task and task.cancelled)
-
-    return cancel_check
-
-
-def _create_web_progress_callback(task_id: str):
-    def progress_callback(state: dict):
-        cancelled = False
-        with _export_lock:
-            task = _export_tasks.get(task_id)
-            if not task:
-                return
-            cancelled = task.cancelled
-            discard = task.discard
-            event = state.get("event")
-            if event == EVENT_NO_MATCH:
-                task.message = "未找到匹配数据"
-                task.progress = 0.99
-            elif event == EVENT_INIT:
-                task.total_estimated = state.get("total_estimated", 0)
-                task.target_count = state.get("target_count", 0)
-                task.message = "正在按时间游标分批拉取数据"
-            elif event == EVENT_PROGRESS:
-                task.fetched = state.get("fetched", 0)
-                task.total_estimated = state.get("total_estimated", 1)
-                task.target_count = state.get("target_count", task.target_count)
-                task.total_quota_used = state.get("total_quota_used", 0)
-                if not cancelled:
-                    target_count = task.target_count or task.total_estimated
-                    task.progress = min(task.fetched / max(target_count, 1), 0.99)
-            elif event == EVENT_RETRY:
-                stage = state.get("stage", "request")
-                batch_num = state.get("batch_num", 0)
-                attempt = state.get("attempt", 0)
-                max_attempts = state.get("max_attempts", 0)
-                rate_limit = state.get("rate_limit", 0)
-                label = "统计总量" if stage == "count" else f"批次 {batch_num}"
-                task.message = (
-                    f"{label} 请求失败，正在重试 {attempt}/{max_attempts - 1}；"
-                    f"后续间隔 {rate_limit:.1f}s"
-                )
-            elif event == EVENT_TARGET_REACHED:
-                task.progress = 0.99
-                task.fetched = state.get("fetched", 0)
-                task.message = "已达到目标数量，正在整理文件"
-            elif event == EVENT_DONE:
-                task.progress = 0.99
-                if state.get("interrupted"):
-                    task.partial = True
-                    task.message = "部分结果已获取，正在生成导出文件"
-                else:
-                    task.message = "正在生成导出文件"
-                task.fetched = state.get("fetched", 0)
-                task.unique_ips = state.get("unique_ips", 0)
-                task.total_quota_used = state.get("total_quota_used", 0)
-        if cancelled and (discard or event not in (EVENT_INTERRUPTED, EVENT_DONE)):
-            raise KeyboardInterrupt()
-
-    return progress_callback
-
-
-def _create_web_batch_progress_callback(
-    task_id: str, index: int, total_queries: int, base_count: int,
-    base_quota_used: int,
-):
-    def progress_callback(state: dict):
-        with _export_lock:
-            task = _export_tasks.get(task_id)
-            if not task:
-                return
-            event = state.get("event")
-            if task.cancelled and (task.discard or event not in (EVENT_INTERRUPTED, EVENT_DONE)):
-                raise KeyboardInterrupt()
-
-            task.current_target = index
-            task.total_targets = total_queries
-            if event == EVENT_INIT:
-                task.current_total_estimated = state.get("total_estimated", 0)
-                task.current_target_count = state.get("target_count", 0)
-            elif event == EVENT_PROGRESS:
-                task.current_fetched = state.get("fetched", 0)
-                task.current_total_estimated = state.get("total_estimated", 0)
-                task.current_target_count = state.get(
-                    "target_count", task.current_target_count
-                )
-                task.total_quota_used = base_quota_used + state.get("total_quota_used", 0)
-            elif event == EVENT_RETRY:
-                attempt = state.get("attempt", 0)
-                max_attempts = state.get("max_attempts", 0)
-                rate_limit = state.get("rate_limit", 0)
-                task.message = (
-                    f"目标 {index}/{total_queries} 请求失败，正在重试 "
-                    f"{attempt}/{max_attempts - 1}；后续间隔 {rate_limit:.1f}s"
-                )
-            elif event == EVENT_DONE:
-                task.current_fetched = state.get("fetched", task.current_fetched)
-                task.total_quota_used = base_quota_used + state.get("total_quota_used", 0)
-
-            current_target = task.current_target_count or task.current_total_estimated
-            current_ratio = min(task.current_fetched / max(current_target, 1), 1)
-            task.progress = min((index - 1 + current_ratio) / max(total_queries, 1), 0.99)
-            task.fetched = base_count + task.current_fetched
-            if event != EVENT_RETRY:
-                task.message = f"正在查询目标 {index}/{total_queries}"
-
-    return progress_callback
-
-
 def _request_body_length(header_value: Optional[str]) -> int:
     """解析 Content-Length。缺失或 0 表示无正文；负数与超限直接拒绝，避免整包读入。"""
     if header_value is None or str(header_value).strip() == "":
@@ -7329,64 +7709,29 @@ def _request_body_length(header_value: Optional[str]) -> int:
     return length
 
 
-def _web_export_dir() -> Path:
-    """Web 导出临时目录。收成仅当前用户可进入，避免共享机器上其他用户读到结果。"""
-    output_dir = Path(tempfile.gettempdir()) / "fofa_web_exports"
-    output_dir.mkdir(exist_ok=True)
-    try:
-        os.chmod(output_dir, 0o700)
-    except OSError:
-        pass
-    return output_dir
-
-
-def _restrict_export_file(path: Path) -> None:
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-
-
-def _write_web_exports(prefix: str, results: list, fields: str) -> dict:
-    """把同一批结果写成 CSV/JSON/TXT，返回格式到路径的映射。"""
-    output_dir = _web_export_dir()
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    exporter = Exporter(results, fields=fields)
-    output_files = {}
-    try:
-        for fmt in ("csv", "json", "txt"):
-            path = unique_path(output_dir / f"{prefix}_{timestamp}.{fmt}", reserve=True)
-            # 独占创建后记录路径，失败时也能清理当前只写了一部分的文件。
-            output_files[fmt] = str(path)
-            exporter.write(fmt, path)
-            _restrict_export_file(path)
-    except BaseException:
-        _remove_web_export_files(output_files)
-        raise
-    return output_files
+def _prepare_web_export(prefix: str, results: list[FofaResult], fields: str) -> _WebExport:
+    return _WebExport(prefix, Exporter(results, fields=fields))
 
 
 def _complete_web_export(
     task_id: str, fields: str, outcome: SearchStats[FofaResult] | BatchResult,
     *secrets: str, interrupted: bool = False,
 ) -> None:
-    """先检查最后一次请求期间的取消，写入期间的取消由 _finish_export_task 再裁决。"""
-    with _export_lock:
-        task = _export_tasks.get(task_id)
-        cancelled = interrupted or bool(task and task.cancelled)
-        discard = bool(task and task.discard)
+    """写入前检查取消，写入期间的取消由任务管理器在发布终态时再裁决。"""
+    cancelled, discard = _export_manager.cancellation(task_id)
+    cancelled = interrupted or cancelled
     if discard or (cancelled and not outcome.results):
-        _finish_export_task(task_id, "error", error="已取消")
+        _export_manager.finish(task_id, "error", error="已取消")
         return
 
     if isinstance(outcome, BatchResult):
         prefix = "fofa_batch"
         issue = outcome.blocked
         if issue and not outcome.results:
-            _finish_export_task(task_id, "error", error=issue.message)
+            _export_manager.finish(task_id, "error", error=issue.message)
             return
         if outcome.all_failed:
-            _finish_export_task(
+            _export_manager.finish(
                 task_id, "error", fetched=0, failed_count=outcome.failed_count,
                 error="全部目标查询失败",
             )
@@ -7398,11 +7743,11 @@ def _complete_web_export(
         details = {"total_estimated": outcome.total, "unique_ips": outcome.unique_ips}
 
     # 成功但零条的任务仍生成文件。调用方统一处理正常完成和取消保存时的写入异常。
-    output_files = _write_web_exports(prefix, outcome.results, fields)
-    _finish_export_task(
+    artifact = _prepare_web_export(prefix, outcome.results, fields)
+    _export_manager.finish(
         task_id, "done", progress=1.0, partial=cancelled or outcome.partial,
         message=issue.message if issue else "", fetched=len(outcome.results),
-        total_quota_used=outcome.total_quota_used, output_files=output_files, **details,
+        total_quota_used=outcome.total_quota_used, artifact=artifact, **details,
     )
 
 
@@ -7412,8 +7757,6 @@ _WEB_LOG_METHOD_WIDTH = 6
 _WEB_LOG_PATH_WIDTH = 24
 _WEB_LOG_STATUS_WIDTH = 7  # 容纳 “dropped” 这类非数字状态，来源 IP 列保持对齐
 _WEB_HOME_BURST_SEC = 30.0
-_web_log_lock = threading.Lock()
-_web_home_seen: dict[tuple[str, int], float] = {}
 
 
 def _http_status_code(code) -> Optional[int]:
@@ -7473,22 +7816,6 @@ def _web_access_quiet(path: str, status: Optional[int]) -> bool:
     return status is not None and status < 400 and path in _WEB_QUIET_PATHS
 
 
-def _homepage_burst(method: str, target: str, status: Optional[int], peer: str) -> bool:
-    """同一来源短时间反复打开页面时只保留第一行。"""
-    if method.upper() != "GET" or target != "/" or status is None or status >= 400:
-        return False
-    now = time.monotonic()
-    key = (peer, status)
-    with _web_log_lock:
-        last = _web_home_seen.get(key)
-        _web_home_seen[key] = now
-        if len(_web_home_seen) > 64:
-            cutoff = now - _WEB_HOME_BURST_SEC
-            for stale in [item for item, seen in _web_home_seen.items() if seen < cutoff]:
-                _web_home_seen.pop(stale, None)
-        return last is not None and (now - last) < _WEB_HOME_BURST_SEC
-
-
 def _status_color(status: Optional[int]) -> str:
     if status is None:
         return ""
@@ -7531,17 +7858,51 @@ def _format_web_access(
     )
 
 
-def _write_web_log(line: str) -> None:
-    with _web_log_lock:
-        sys.stderr.write(line)
-        sys.stderr.flush()
+class _WebAccessLog:
+    """进程内统一管理首页重复访问和日志输出。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._home_seen: dict[tuple[str, int], float] = {}
+
+    def request(self, method: str, path: str, code, address) -> None:
+        target = _web_log_target(path)
+        status = _http_status_code(code)
+        if _web_access_quiet(target.split("?", 1)[0], status):
+            return
+        peer = _web_peer_label(address)
+        if not self._homepage_burst(method, target, status, peer):
+            self.write(_format_web_access(method, target, code, peer))
+
+    def _homepage_burst(self, method: str, target: str, status: Optional[int], peer: str) -> bool:
+        """同一来源短时间反复打开页面时只保留第一行。"""
+        if method.upper() != "GET" or target != "/" or status is None or status >= 400:
+            return False
+        key = (peer, status)
+        with self._lock:
+            now = time.monotonic()
+            last = self._home_seen.get(key)
+            self._home_seen[key] = now
+            if len(self._home_seen) > 64:
+                cutoff = now - _WEB_HOME_BURST_SEC
+                for stale in [item for item, seen in self._home_seen.items() if seen < cutoff]:
+                    self._home_seen.pop(stale, None)
+            return last is not None and (now - last) < _WEB_HOME_BURST_SEC
+
+    def write(self, line: str) -> None:
+        with self._lock:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+
+
+_web_log = _WebAccessLog()
 
 
 # ============ 账户信息缓存与本地计次（/api/info） ============
 # FOFA 的账户信息接口与搜索共用频率限制：搜索高峰期 /api/info 频繁失败，
 # 右上角账户状态跟着显示异常。策略：
 # - 进程内缓存最近一次成功的账户信息，接口一律先回缓存；
-# - 每次 search 按返回条数本地累计（_note_quota_used），回缓存时从中转站
+# - 每次 search 按返回条数本地累计（_account_cache.note_usage），回缓存时从中转站
 #   「剩余查询」里扣掉；「今日剩余」按成功查询次数扣减；官方额度沿用接口值；
 # - 缓存过期（成功 10 分钟 / 失败退避 1 分钟）且闲时（无导出/批量任务）
 #   才在后台刷新真实值，响应带 pending_refresh，前端每 2 秒补取，刷新完成后停止。
@@ -7554,7 +7915,6 @@ _ACCOUNT_INFO_FIELDS = (
     "hunter_account_type", "hunter_order_start", "hunter_order_end", "hunter_phone", "hunter_is_charge",
     *_HUNTER_POINT_LABELS,
 )
-_account_info_lock = threading.Lock()
 
 
 def _account_display_text(value: object, key: str) -> str:
@@ -7591,56 +7951,6 @@ class _AccountInfo:
     query_mark: int = 0
 
 
-_account_info_states: dict[str, _AccountInfo] = defaultdict(_AccountInfo)
-
-
-def _note_quota_used(rows: int, client: FofaClient | HunterClient) -> None:
-    provider = "hunter" if isinstance(client, HunterClient) else "fofa"
-    scope = _preview_cache_scope(client.base_url, client.key, provider)
-    with _account_info_lock:
-        state = _account_info_states[scope]
-        state.rows += max(int(rows), 0)
-        state.queries += 1
-
-
-def _reset_account_info_state() -> None:
-    """清空账户信息缓存与本地计次。测试隔离用。"""
-    with _account_info_lock:
-        _account_info_states.clear()
-
-
-def _web_idle_for_account_refresh() -> bool:
-    """闲时 = 没有导出/批量任务在跑，账户信息刷新不与搜索抢频率限制。"""
-    with _export_lock:
-        return not _has_running_export_task()
-
-
-def _fetch_account_info(client: FofaClient | HunterClient, state: _AccountInfo) -> dict:
-    """刷新已标记为 inflight 的账号，保留该账号最近一次成功的数据。"""
-    now = time.time()
-    with _account_info_lock:
-        queries_at_start = state.queries
-    payload = None
-    error = ""
-    try:
-        info = _read_account_status(client)
-        if isinstance(info, QueryError):
-            error = info.message or "账户信息获取失败"
-            return {"server_ok": False, "error": error}
-        payload = {"server_ok": True, **info}
-        return payload
-    finally:
-        with _account_info_lock:
-            state.fetched_at = now
-            state.error = error
-            state.inflight = False
-            if payload is not None:
-                state.data = payload
-                state.quota_mark = state.rows
-                # Hunter 查询可能在余额请求发出后完成，下一次读取还需刷新其积分。
-                state.query_mark = queries_at_start if isinstance(client, HunterClient) else state.queries
-
-
 def _account_cached_payload(now: float, state: _AccountInfo) -> dict:
     """调用方持锁时取快照；中转总余额按行数、今日余额按成功次数估算。"""
     if state.data is None:
@@ -7668,6 +7978,89 @@ def _account_cached_payload(now: float, state: _AccountInfo) -> dict:
         info["local_used"] = used
     info["info_age_seconds"] = max(int(now - state.fetched_at), 0)
     return info
+
+
+class _AccountInfoCache:
+    """按凭据范围管理账户信息和成功计次。保护限额由各自的 _FofaBudget 加锁。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._states: dict[str, _AccountInfo] = defaultdict(_AccountInfo)
+
+    @staticmethod
+    def _scope(client: FofaClient | HunterClient) -> str:
+        provider = "hunter" if isinstance(client, HunterClient) else "fofa"
+        return _preview_cache_scope(client.base_url, client.key, provider)
+
+    def budget(self, client: FofaClient) -> _FofaBudget:
+        scope = self._scope(client)
+        with self._lock:
+            return self._states[scope].fofa_budget
+
+    def note_usage(self, rows: int, client: FofaClient | HunterClient) -> None:
+        scope = self._scope(client)
+        with self._lock:
+            state = self._states[scope]
+            state.rows += max(int(rows), 0)
+            state.queries += 1
+
+    def payload(self, client: FofaClient | HunterClient, *, idle: bool) -> dict:
+        """按凭据分别缓存；同一账号只允许一个余额请求在途。"""
+        now = time.time()
+        scope = self._scope(client)
+        with self._lock:
+            state = self._states[scope]
+            first = state.fetched_at == 0.0
+            ttl = _ACCOUNT_INFO_FAIL_TTL if state.error else _ACCOUNT_INFO_TTL
+            hunter_used = isinstance(client, HunterClient) and not state.error and state.queries > state.query_mark
+            refresh = not state.inflight and (first or hunter_used or (idle and now - state.fetched_at >= ttl))
+            if refresh:
+                state.inflight = True
+            payload = _account_cached_payload(now, state)
+            payload["pending_refresh"] = state.inflight
+        if refresh and first:
+            return self._fetch(client, state)
+        if refresh:
+            try:
+                threading.Thread(
+                    target=self._fetch,
+                    args=(client, state),
+                    daemon=True,
+                    name="account-info-refresh",
+                ).start()
+            except RuntimeError:
+                with self._lock:
+                    state.inflight = False
+                payload["pending_refresh"] = False
+        return payload
+
+    def _fetch(self, client: FofaClient | HunterClient, state: _AccountInfo) -> dict:
+        """刷新已标记为 inflight 的账号，保留该账号最近一次成功的数据。"""
+        now = time.time()
+        with self._lock:
+            queries_at_start = state.queries
+        payload = None
+        error = ""
+        try:
+            info = _read_account_status(client)
+            if isinstance(info, QueryError):
+                error = info.message or "账户信息获取失败"
+                return {"server_ok": False, "error": error}
+            payload = {"server_ok": True, **info}
+            return payload
+        finally:
+            with self._lock:
+                state.fetched_at = now
+                state.error = error
+                state.inflight = False
+                if payload is not None:
+                    state.data = payload
+                    state.quota_mark = state.rows
+                    # Hunter 查询可能在余额请求发出后完成，下一次读取还需刷新其积分。
+                    state.query_mark = queries_at_start if isinstance(client, HunterClient) else state.queries
+
+
+_account_cache = _AccountInfoCache()
 
 
 # ============ Web 访问鉴权 ============
@@ -7716,47 +8109,49 @@ def verify_web_auth_token(token: str, secret: str) -> bool:
 # ThreadingHTTPServer（每连接一线程）下不构成全局限流：并行连接各自休眠仍可
 # 全速爆破，还会占满线程。冷却期不再逐请求 sleep，线程立即释放，同时把并行
 # 爆破的有效速率压到窗口阈值。
-# 是否 sleep 必须与记账在同一把锁里决定。先放开锁再比对密钥、失败后再记账的话，
-# 并行请求会同时看到空窗口，全部 sleep(1)，阈值挡不住线程占用。
+# 初次检查后可能有其他请求填满窗口。失败记账时在锁内再检查，只有成功计入的失败才延时。
 _WEB_AUTH_LOGIN_WINDOW = 60.0  # 失败统计窗口（秒）
 _WEB_AUTH_LOGIN_MAX_FAILS = 5  # 窗口内允许的失败次数
 _WEB_AUTH_LOGIN_COOLDOWN = 60.0  # 达到阈值后的冷却时长（秒）
 
-_web_login_fails: list[float] = []  # 窗口内的失败时间戳
-_web_login_lock = threading.Lock()
+class _LoginThrottle:
+    """所有客户端共用一个失败窗口。比较密钥、延时和响应均在锁外。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._failures: list[float] = []
+
+    def _prune_locked(self, now: float) -> float:
+        """清理过期失败并返回剩余冷却秒数。调用方须已持有 self._lock。"""
+        while self._failures and now - self._failures[0] > _WEB_AUTH_LOGIN_WINDOW:
+            self._failures.pop(0)
+        if len(self._failures) >= _WEB_AUTH_LOGIN_MAX_FAILS:
+            return max(
+                0.0,
+                _WEB_AUTH_LOGIN_COOLDOWN - (now - self._failures[-1]),
+            )
+        return 0.0
+
+    def remaining(self, now: float) -> float:
+        """返回登录冷却剩余秒数；0 表示当前不在冷却期。顺带清理过期记录。"""
+        with self._lock:
+            return self._prune_locked(now)
+
+    def record_failure(self, now: float) -> bool:
+        """记一次登录失败。窗口已满时不追加并返回 False，调用方应快速 429 而不是 sleep。"""
+        with self._lock:
+            self._prune_locked(now)
+            if len(self._failures) >= _WEB_AUTH_LOGIN_MAX_FAILS:
+                return False
+            self._failures.append(now)
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failures.clear()
 
 
-def _prune_login_fails(now: float) -> float:
-    """清理过期失败并返回剩余冷却秒数。调用方须已持有 _web_login_lock。"""
-    while _web_login_fails and now - _web_login_fails[0] > _WEB_AUTH_LOGIN_WINDOW:
-        _web_login_fails.pop(0)
-    if len(_web_login_fails) >= _WEB_AUTH_LOGIN_MAX_FAILS:
-        return max(
-            0.0,
-            _WEB_AUTH_LOGIN_COOLDOWN - (now - _web_login_fails[-1]),
-        )
-    return 0.0
-
-
-def _login_cooldown_remaining(now: float) -> float:
-    """返回登录冷却剩余秒数；0 表示当前不在冷却期。顺带清理过期记录。"""
-    with _web_login_lock:
-        return _prune_login_fails(now)
-
-
-def _register_login_fail(now: float) -> bool:
-    """记一次登录失败。窗口已满时不追加并返回 False，调用方应快速 429 而不是 sleep。"""
-    with _web_login_lock:
-        _prune_login_fails(now)
-        if len(_web_login_fails) >= _WEB_AUTH_LOGIN_MAX_FAILS:
-            return False
-        _web_login_fails.append(now)
-        return True
-
-
-def _reset_login_fails() -> None:
-    with _web_login_lock:
-        _web_login_fails.clear()
+_login_throttle = _LoginThrottle()
 
 
 WEB_LOGIN_HTML = r"""<!DOCTYPE html>
@@ -7837,15 +8232,10 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         # 本请求周期已有状态码落账（含被静默的轮询/探测）：即使响应写回
         # 阶段客户端断开，也不再补 dropped，避免同一请求出现 200 + dropped 两行。
         self._web_status_logged = True
-        target = _web_log_target(getattr(self, "path", "") or "/")
-        status = _http_status_code(code)
-        if _web_access_quiet(target.split("?", 1)[0], status):
-            return
-        method = getattr(self, "command", None) or "-"
-        peer = _web_peer_label(getattr(self, "client_address", None))
-        if _homepage_burst(method, target, status, peer):
-            return
-        _write_web_log(_format_web_access(method, target, code, peer))
+        _web_log.request(
+            getattr(self, "command", None) or "-", getattr(self, "path", "") or "/",
+            code, getattr(self, "client_address", None),
+        )
 
     def log_error(self, format, *args):
         # send_error 会先打这条，紧接着 log_request 再打一行状态码，去掉重复。
@@ -7861,7 +8251,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         message = message.translate(_control_char_table())
         peer = _web_peer_label(getattr(self, "client_address", None))
         prefix = f"{peer} " if peer else ""
-        _write_web_log(f"[web] {prefix}{message}\n")
+        _web_log.write(f"[web] {prefix}{message}\n")
 
     def handle_one_request(self):
         # 客户端在响应写回前断开（刷新页面、探活探测、代理/Tailscale 掐断
@@ -7879,7 +8269,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             method = str(getattr(self, "command", None) or "-")
             target = _web_log_target(getattr(self, "path", "") or "/")
             peer = _web_peer_label(getattr(self, "client_address", None))
-            _write_web_log(_format_web_access(method, target, "dropped", peer))
+            _web_log.write(_format_web_access(method, target, "dropped", peer))
 
     def _send_json(
         self,
@@ -7937,28 +8327,17 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(html.encode("utf-8"))
 
-    def _send_file(self, path: Path, filename: str):
-        if not path.exists():
-            self._send_json({"success": False, "error": "File not found"}, 404)
-            return
-        try:
-            size = path.stat().st_size
-        except OSError:
-            self._send_json({"success": False, "error": "File not found"}, 404)
-            return
+    def _send_file(self, stream, filename: str):
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(0)
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(size))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        # 分块流式写回：大导出文件下载不再整读进内存
-        with path.open("rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
+        while chunk := stream.read(65536):
+            self.wfile.write(chunk)
 
     def _read_body(self) -> dict:
         length = _request_body_length(self.headers.get("Content-Length"))
@@ -8037,7 +8416,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             )
             return
         now = time.time()
-        remaining = _login_cooldown_remaining(now)
+        remaining = _login_throttle.remaining(now)
         if remaining > 0:
             # 冷却期快速拒绝：不比较、不睡眠，线程立即释放，
             # 并行连接无法再逐请求占住线程。
@@ -8054,8 +8433,8 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         ):
             # 上面的冷却检查已经放开锁。并行失败会同时看到空窗口，必须在记账的
             # 同一临界区里再次裁决：超额的不 sleep，避免占满线程。
-            if not _register_login_fail(now):
-                remaining = _login_cooldown_remaining(now)
+            if not _login_throttle.record_failure(now):
+                remaining = _login_throttle.remaining(now)
                 self._send_json(
                     {
                         "success": False,
@@ -8067,7 +8446,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             time.sleep(1)  # 仅未超额的失败停 1 秒；并行超额请求已在锁内改为 429
             self._send_error("访问密钥错误", 401)
             return
-        _reset_login_fails()  # 登录成功即清账，不把历史失败留给下一个合法用户
+        _login_throttle.reset()  # 登录成功即清账，不把历史失败留给下一个合法用户
         self._send_json(
             {"success": True},
             extra_headers=[
@@ -8132,40 +8511,8 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         if account is None:
             data["server_ok"] = False
         else:
-            data.update(self._account_info_payload(account.make_client()))
+            data.update(_account_cache.payload(account.make_client(), idle=not _export_manager.busy()))
         self._send_json({"success": True, "data": data})
-
-    def _account_info_payload(self, client: FofaClient | HunterClient) -> dict:
-        """按凭据分别缓存；同一账号只允许一个余额请求在途。"""
-        now = time.time()
-        provider = "hunter" if isinstance(client, HunterClient) else "fofa"
-        scope = _preview_cache_scope(client.base_url, client.key, provider)
-        idle = _web_idle_for_account_refresh()
-        with _account_info_lock:
-            state = _account_info_states[scope]
-            first = state.fetched_at == 0.0
-            ttl = _ACCOUNT_INFO_FAIL_TTL if state.error else _ACCOUNT_INFO_TTL
-            hunter_used = provider == "hunter" and not state.error and state.queries > state.query_mark
-            refresh = not state.inflight and (first or hunter_used or (idle and now - state.fetched_at >= ttl))
-            if refresh:
-                state.inflight = True
-            payload = _account_cached_payload(now, state)
-            payload["pending_refresh"] = state.inflight
-        if refresh and first:
-            return _fetch_account_info(client, state)
-        if refresh:
-            try:
-                threading.Thread(
-                    target=_fetch_account_info,
-                    args=(client, state),
-                    daemon=True,
-                    name="account-info-refresh",
-                ).start()
-            except RuntimeError:
-                with _account_info_lock:
-                    state.inflight = False
-                payload["pending_refresh"] = False
-        return payload
 
     def _handle_query_convert(self, parsed=None):
         try:
@@ -8207,12 +8554,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             if not isinstance(fields, str):
                 self._send_error("查询字段需要用逗号分隔")
                 return
-            default_size = HUNTER_PREVIEW_DEFAULT_SIZE if provider == "hunter" else 100
-            try:
-                size = int(body.get("size", default_size))
-            except (TypeError, ValueError, OverflowError):
-                size = default_size
-            size = max(1, min(size, FOFA_PAGE_MAX_SIZE))
+            size = _preview_size(body.get("size"), provider)
             result = _preview_search(
                 client, query, fields.strip(), size, full=bool(body.get("full", False)),
                 web_secret=self._request_web_secret(),
@@ -8248,11 +8590,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             if set(columns) - AGGREGATE_FIELD_MAP.keys() - {"source"}:
                 raise FofaAPIError("聚合查询包含未知返回字段，请重新选择")
             columns = ["source", *(column for column in columns if column != "source")]
-            try:
-                size = int(body.get("size", HUNTER_PREVIEW_DEFAULT_SIZE))
-            except (TypeError, ValueError, OverflowError):
-                size = HUNTER_PREVIEW_DEFAULT_SIZE
-            size = max(1, min(size, HUNTER_PREVIEW_MAX_SIZE))
+            size = _preview_size(body.get("size"), "aggregate")
         except (ValueError, FofaAPIError) as e:
             self._send_error(e)
             return
@@ -8383,15 +8721,9 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                 target = self._run_export_task
                 args = (task_id, client, query, plan, secret)
 
-            _cleanup_export_tasks()
-            with _export_lock:
-                blocked = _has_running_export_task()
-                if not blocked:
-                    _export_tasks[task_id] = task
-            if blocked:
+            if not _export_manager.submit(task, target, args):
                 self._send_error("已有导出任务正在运行，请先取消或等待完成")
                 return
-            _start_export_thread(task_id, target, args)
             self._send_json({"success": True, "task_id": task_id})
         except Exception as e:
             self._send_error(e, client=client)
@@ -8399,14 +8731,14 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
     def _run_export_task(self, task_id, client, query, plan: _ExportPlan, web_secret=""):
         try:
             stats = plan.execute(
-                client, query, progress_callback=_create_web_progress_callback(task_id),
-                cancel_check=_make_task_cancel_check(task_id),
+                client, query, progress_callback=_export_manager.progress_callback(task_id),
+                cancel_check=_export_manager.cancel_check(task_id),
             )
             _complete_web_export(task_id, plan.fields, stats, client.key, web_secret)
         except KeyboardInterrupt:
-            _finish_export_task(task_id, "error", error="已取消")
+            _export_manager.finish(task_id, "error", error="已取消")
         except Exception as e:
-            _finish_export_task(task_id, "error", error=QueryError.capture(e, client.key, web_secret).message)
+            _export_manager.finish(task_id, "error", error=QueryError.capture(e, client.key, web_secret).message)
 
     def _handle_progress(self, parsed):
         params = parse_qs(parsed.query)
@@ -8416,9 +8748,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             self._send_error("task_id required")
             return
 
-        with _export_lock:
-            task = _export_tasks.get(task_id)
-            snapshot = task.progress_snapshot() if task else None
+        snapshot = _export_manager.snapshot(task_id)
 
         if snapshot is None:
             self._send_error("Task not found")
@@ -8430,25 +8760,27 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         task_id = params.get("task_id", [None])[0]
         fmt = params.get("format", ["csv"])[0]
 
-        with _export_lock:
-            task = _export_tasks.get(task_id)
+        with _export_manager.download(task_id) as (status, artifact):
+            if status is None:
+                self._send_error(
+                    "导出任务不存在或已过期（任务完成后约 30 分钟自动清理），请重新导出", 404
+                )
+                return
+            if status != "done" or artifact is None:
+                self._send_error("Export not ready", 404)
+                return
+            if fmt not in _EXPORT_TEXT_OPTIONS:
+                self._send_error("不支持的下载格式", 404)
+                return
 
-        if not task:
-            self._send_error(
-                "导出任务不存在或已过期（任务完成后约 30 分钟自动清理），请重新导出", 404
-            )
-            return
-        if task.status != "done":
-            self._send_error("Export not ready", 404)
-            return
-
-        filepath = task.output_files.get(fmt)
-        if not filepath:
-            self._send_error(f"No {fmt} file", 404)
-            return
-
-        path = Path(filepath)
-        self._send_file(path, path.name)
+            # 先完成转换再发响应头。小文件留在内存，大文件溢写到独占临时文件。
+            with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, prefix="fofatoto-download-") as output:
+                try:
+                    artifact.render(fmt, output)
+                except (OSError, EOFError, ValueError):
+                    self._send_error("生成下载文件失败，请检查临时目录空间后重试", 500)
+                    return
+                self._send_file(output, f"{artifact.name}.{fmt}")
 
     def _run_batch_task(self, task_id, client, queries, plan: _ExportPlan, web_secret=""):
         try:
@@ -8456,47 +8788,29 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             total = len(queries)
 
             def start_target(index, _query):
-                with _export_lock:
-                    task = _export_tasks.get(task_id)
-                    if task and task.cancelled:
-                        raise KeyboardInterrupt()
-                    if task:
-                        task.current_target = index
-                        task.total_targets = total
-                        task.current_fetched = 0
-                        task.current_total_estimated = 0
-                        task.current_target_count = 0 if plan.deep else plan.max_size
-                        task.message = f"正在查询目标 {index}/{total}"
+                _export_manager.start_target(task_id, index, total, 0 if plan.deep else plan.max_size)
                 if plan.deep:
-                    return _create_web_batch_progress_callback(
+                    return _export_manager.batch_progress_callback(
                         task_id, index, total, len(batch.results), batch.total_quota_used,
                     )
 
             def finish_target(index, outcome):
-                with _export_lock:
-                    task = _export_tasks.get(task_id)
-                    if task:
-                        task.progress = index / total
-                        task.fetched = len(batch.results)
-                        task.current_fetched = 0 if isinstance(outcome, QueryError) else len(outcome.results)
-                        task.message = f"正在查询目标 {index}/{total}"
-                        task.failed_count = batch.failed_count
-                        task.total_quota_used = batch.total_quota_used
+                _export_manager.finish_target(task_id, index, total, batch, outcome)
 
             interrupted = False
             try:
                 _execute_batch(
                     client, queries, plan, batch, start_target=start_target, finish_target=finish_target,
-                    cancel_check=_make_task_cancel_check(task_id), extra_secrets=(web_secret,),
+                    cancel_check=_export_manager.cancel_check(task_id), extra_secrets=(web_secret,),
                 )
             except KeyboardInterrupt:
                 interrupted = True
 
             _complete_web_export(task_id, plan.fields, batch, client.key, web_secret, interrupted=interrupted)
         except KeyboardInterrupt:
-            _finish_export_task(task_id, "error", error="已取消")
+            _export_manager.finish(task_id, "error", error="已取消")
         except Exception as e:
-            _finish_export_task(task_id, "error", error=QueryError.capture(e, client.key, web_secret).message)
+            _export_manager.finish(task_id, "error", error=QueryError.capture(e, client.key, web_secret).message)
 
     def _handle_cancel(self, parsed=None):
         parsed = parsed or urlparse(self.path)
@@ -8504,13 +8818,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         task_id = params.get("task_id", [None])[0]
         discard = params.get("discard", ["0"])[0] == "1"
 
-        with _export_lock:
-            task = _export_tasks.get(task_id)
-            if task:
-                task.cancelled = True
-                if discard:
-                    task.discard = True
-
+        _export_manager.cancel(task_id, discard=discard)
         self._send_json({"success": True})
 
 
@@ -8589,7 +8897,7 @@ class _FofaHTTPServer(http.server.ThreadingHTTPServer):
             return
         peer = _web_peer_label(client_address)
         message = f"{type(exc).__name__}: {exc}".translate(_control_char_table())
-        _write_web_log(
+        _web_log.write(
             f"{GRAY}[web]{RESET} {peer} 请求处理异常 {YELLOW}{message}{RESET}\n"
         )
 
@@ -8626,7 +8934,8 @@ class FofaWebServer:
         # _FofaHTTPServer 继承 ThreadingHTTPServer，默认已启用 daemon_threads
         # 与 allow_reuse_address（HTTPServer 类属性），无需重复设置
         self.httpd = _FofaHTTPServer((self.host, self.port), FofaWebHandler)
-        start_export_cleanup_timer()
+        _cleanup_legacy_web_exports()
+        _export_manager.start_cleanup()
 
         is_wildcard = self.host == "0.0.0.0"
         url_host = "127.0.0.1" if is_wildcard else self.host
@@ -8675,7 +8984,7 @@ class FofaWebServer:
             self.httpd.serve_forever()
         except KeyboardInterrupt:
             print(f"\n[*] 服务器已停止")
-            stop_export_cleanup_timer()
+            _export_manager.stop_cleanup()
             self.httpd.shutdown()
 
 
