@@ -2,6 +2,24 @@
 
 本文件使用发布记录（Releases）风格维护版本变更。
 
+## v1.12.5 - 2026-12-23
+
+本版重点补齐 Hunter 时间范围选择、2,000 条预览上限与中途停止查询，扩充 FOFA ↔ Hunter 双向语法转换，并修复聚合与 Hunter 模式下的字段拖拽映射问题。
+
+### 新增
+
+- Web 即时预览「设置」弹窗新增「Hunter 时间范围」选项（支持一个月、半年、一年，在来源为 Hunter 或聚合时显示）：默认保持一个月（沿用平台默认近一个月范围），选择半年或一年按北京时间查询近 180 / 365 天数据，并按所选时间范围隔离预览缓存。
+- 扩充 FOFA ↔ Hunter 双向语法转换：新增 `is_domain`、`jarm` ↔ `tls-jarm.hash`、`cname` ↔ `cname_target`、`cert.sn` ↔ `cert.serial_number`、`cert.domain` ↔ `cert.subject.suffix` 等价转换，支持带点域名片段的 `host!=` ↔ `domain!=` 排除转换与 Hunter 旧别名 `icp_number`。
+
+### 优化
+
+- 将 Hunter 单源与双源聚合预览的单次可查询数量上限从 `1,000` 条提升至 `2,000` 条（默认仍保持 `10` 条），超过单页上限时提示最多预计拉取页数；同步为即时预览加入「停止查询」按钮与连接断开检测，取消后立即终止 Hunter 后续分页拉取并刷新余额。
+
+### 修复
+
+- 修复聚合与 Hunter 模式下拖入 `domain` 字段误拼接成主机名（FOFA `host=""` / Hunter `domain=""`）的问题：分离拖拽字段与表格「加入查询」映射后，拖入 `domain` 统一生成主域名条件（FOFA `domain=""` / Hunter `domain.suffix=""`），同时在表格点选完整域名单元格时仍按主机名加入查询。
+- 修正 Hunter 原生字段映射（`asset_tag` → `web.tag`、`icp_exception` → `icp.is_exception`）并禁止将仅返回字段（如 `is_risk_protocol`、`lastupdatetime`、`country_name`、`version` 等）直接拖入查询条件。
+
 ## v1.12.4 - 2026-12-23
 
 本版重点修复 FOFA 官方接口返回 HTTP 403 无法查询的问题，并包含自 v1.12.3 以来在 F 点费用保护、导出稳定性与文档方面的全部更新。

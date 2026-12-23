@@ -671,12 +671,24 @@ class QueryConversionTest(unittest.TestCase):
         cases = (
             ("hunter", 'domain_suffix=="example.test"', 'domain=="example.test"'),
             ("hunter", 'domain="baidu.com"', 'host="baidu.com"'),
+            ("hunter", 'domain!="test.example.com"', 'host!="test.example.com"'),
             ("fofa", 'host=".Example.test"', 'domain=".Example.test"'),
+            ("fofa", 'host!="test.example.com"', 'domain!="test.example.com"'),
+            ("fofa", 'is_domain=true', 'is_domain="true"'),
+            ("hunter", 'is_domain="false"', 'is_domain=false'),
             ("hunter", 'title="预览入口"', 'title="预览入口"'),
             ("hunter", 'server=="Example/1.0"', 'server=="Example/1.0"'),
             ("fofa", 'base_protocol="udp"', 'protocol.transport="udp"'),
             ("fofa", 'banner="Ready"', 'protocol.banner="Ready"'),
             ("fofa", 'header="X-Example"', 'header="X-Example"'),
+            ("fofa", 'cname="edge.example.cdn"', 'cname_target="edge.example.cdn"'),
+            ("hunter", 'cname_target=="edge.example.cdn"', 'cname=="edge.example.cdn"'),
+            ("fofa", 'jarm="2ad2ad"', 'tls-jarm.hash="2ad2ad"'),
+            ("hunter", 'tls-jarm.hash="2ad2ad"', 'jarm="2ad2ad"'),
+            ("fofa", 'cert.sn="123456"', 'cert.serial_number="123456"'),
+            ("hunter", 'cert.serial_number="123456"', 'cert.sn="123456"'),
+            ("fofa", 'cert.domain="example.test"', 'cert.subject.suffix="example.test"'),
+            ("hunter", 'cert.subject.suffix="example.test"', 'cert.domain="example.test"'),
             ("hunter", 'cert.issuer="Demo CA"', 'cert.issuer="Demo CA"'),
             ("fofa", 'ip="192.0.2.9/24"', 'ip="192.0.2.0/24"'),
             ("hunter", 'ip=="2001:0db8::1"', 'ip="2001:db8::1"'),
@@ -687,6 +699,7 @@ class QueryConversionTest(unittest.TestCase):
             ("hunter", 'as_org="Example Corp"', 'org="Example Corp"'),
             ("fofa", 'icp="京ICP备030173号"', 'icp.number="京ICP备030173号"'),
             ("hunter", 'icp="京ICP备030173号"', 'icp="京ICP备030173号"'),
+            ("hunter", 'icp_number="京ICP备030173号"', 'icp="京ICP备030173号"'),
             ("hunter", 'icp.number="京ICP备030173号"', 'icp="京ICP备030173号"'),
             ("fofa", 'cert="example.test"', 'cert="example.test"'),
             ("hunter", 'cert="example.test"', 'cert="example.test"'),
@@ -733,10 +746,16 @@ class QueryConversionTest(unittest.TestCase):
         cases = (
             ("fofa", 'host=="example.test"', "域名包含查询"),
             ("hunter", 'domain=="example.test"', "域名包含查询"),
-            ("hunter", 'domain!="example.test"', "域名包含查询"),
+            ("hunter", 'domain!=="example.test"', "域名包含查询"),
+            ("hunter", 'domain!="http"', "带点的域名片段"),
             ("hunter", 'domain="http"', "带点的域名片段"),
             ("hunter", 'domain="192.0.2.1"', "带点的域名片段"),
+            ("hunter", 'domain!=""', 'is_domain="true"'),
             ("fofa", 'host="https://example.test:443"', "带点的域名片段"),
+            ("fofa", 'type="service"', "is_web"),
+            ("hunter", 'cert.is_trust=true', "cert.is_valid"),
+            ("hunter", 'ip.port_count>"2"', r"运算符 >"),
+            ("fofa", 'cname_domain="siteforce.com"', "cname_target"),
             ("hunter", 'web.body="Example"', "渲染"),
             ("fofa", 'title*="Preview?"', r"运算符 \*="),
             ("hunter", 'web.title!=="Preview"', "精确排除"),
@@ -812,6 +831,7 @@ class QueryConversionTest(unittest.TestCase):
             ('web.title==""', True),
             ('icon_hash=""', True),
             ('is_ipv6=""', True),
+            ('is_domain=""', True),
         ):
             with self.subTest(query=query, allow=allow):
                 source = "hunter" if query.startswith("web.") else "fofa"
@@ -2280,6 +2300,7 @@ class WebHtmlRenderTest(unittest.TestCase):
             "__FOFA_PREVIEW_OPTIONS__",
             "__HUNTER_PREVIEW_OPTIONS__",
             "__AGGREGATE_PREVIEW_OPTIONS__",
+            "__HUNTER_TIME_RANGE_OPTIONS__",
             "__WEB_RULES_JSON__",
             "__WEB_QUERY_FIELDS_JSON__",
             "__COUNTRY_ZH_TO_CODE_JSON__",
@@ -2309,8 +2330,22 @@ class WebHtmlRenderTest(unittest.TestCase):
             s_end = html.index("</select>", s_at)
             snippet = html[s_at:s_end]
             self.assertIn('<option value="10" selected>', snippet)
-            for opt in ("10", "20", "50", "100", "200", "500", "1000"):
+            for opt in ("10", "20", "50", "100", "200", "500", "1000", "2000"):
                 self.assertIn(f'value="{opt}"', snippet)
+            self.assertNotIn('value="5000"', snippet)
+            self.assertNotIn('value="10000"', snippet)
+        self.assertIn(".query-loading[hidden]{display:none}", html)
+        self.assertIn('id="queryLoadingText"', html)
+        self.assertIn('id="cancelPreviewBtn"', html)
+        self.assertIn("function cancelInstantSearch()", html)
+        popup_snippet = html[popup_start:popup_end]
+        self.assertIn('id="instantHunterTimeRange"', popup_snippet)
+        self.assertIn("data-hunter-preview", popup_snippet)
+        self.assertIn('<option value="1m" selected>一个月</option>', popup_snippet)
+        self.assertIn('<option value="6m">半年</option>', popup_snippet)
+        self.assertIn('<option value="1y">一年</option>', popup_snippet)
+        self.assertNotIn("可能消耗权益积分", popup_snippet)
+        self.assertNotIn("settings-hint", html)
         for marker in (
             "QUERY_FIELDS[searchFormProvider][field]?.[queryEditorSyntax]",
             "function bindFieldDragSource(",
@@ -2338,27 +2373,38 @@ class WebHtmlRenderTest(unittest.TestCase):
     def test_query_column_mapping_uses_canonical_syntax_and_preserves_native_exceptions(self):
         html = fofatoto.render_web_html()
         fields, _ = json.JSONDecoder().raw_decode(html.split("var QUERY_FIELDS=", 1)[1])
-        self.assertEqual(set(fields["hunter"]), fofatoto.HUNTER_FIELD_NAMES - {"updated_at"})
+        self.assertEqual(set(fields["hunter"]), fofatoto.HUNTER_FIELD_NAMES - {"updated_at", "is_risk_protocol"})
         self.assertEqual(set(fields["aggregate"]), set(fofatoto.AGGREGATE_FIELD_MAP) - {
             "component", "company", "updated_at",
         })
-        self.assertEqual(set(fields["fofa"]), (set(fields["aggregate"]) - {"status_code"}) | {"host", "asn"})
+        self.assertEqual(
+            set(fields["fofa"]),
+            (set(fields["aggregate"]) - {"status_code"}) | {"host", "asn", "jarm", "cname", "link", "product", "product_category"},
+        )
         for provider in ("fofa", "hunter", "aggregate"):
             for column, names in fields[provider].items():
                 with self.subTest(provider=provider, column=column):
-                    if "fofa" in names:
+                    if "fofa" in names and "hunter" in names:
                         rule = fofatoto._QUERY_FIELDS_BY_SYNTAX["fofa"][names["fofa"]]
                         self.assertEqual(names["hunter"], rule.hunter)
-                    else:
+                    elif "hunter" in names:
                         self.assertEqual(provider, "hunter")
-        self.assertEqual(fields["fofa"]["domain"]["hunter"], "domain.suffix")
+                    else:
+                        self.assertEqual(provider, "fofa")
+        for provider in ("fofa", "hunter", "aggregate"):
+            self.assertEqual(fields[provider]["domain"], {"fofa": "domain", "hunter": "domain.suffix"})
         for provider in ("hunter", "aggregate"):
-            self.assertEqual(fields[provider]["domain"], {"fofa": "host", "hunter": "domain"})
+            self.assertEqual(fields["pick"][provider]["domain"], {"fofa": "host", "hunter": "domain"})
             self.assertEqual(fields[provider]["status_code"]["hunter"], "header.status_code")
         self.assertEqual(fields["hunter"]["component"], {"hunter": "app.name"})
+        self.assertEqual(fields["hunter"]["asset_tag"], {"hunter": "web.tag"})
         self.assertEqual(fields["hunter"]["company"], {"hunter": "icp.name"})
+        self.assertEqual(fields["hunter"]["icp_exception"], {"hunter": "icp.is_exception"})
+        self.assertEqual(fields["fofa"]["jarm"], {"fofa": "jarm", "hunter": "tls-jarm.hash"})
+        self.assertEqual(fields["fofa"]["cname"], {"fofa": "cname", "hunter": "cname_target"})
+        self.assertEqual(fields["fofa"]["product_category"], {"fofa": "category"})
         self.assertEqual(set(fields["booleans"]), {
-            "is_web", "is_risk_protocol", "icp.exception", "cert.is_expired", "is_ipv6",
+            "is_web", "icp.is_exception", "cert.is_expired", "is_ipv6", "is_domain",
         })
 
     def test_sort_filter_and_export_share_view_and_keep_original_stats(self):
@@ -2434,9 +2480,22 @@ class WebHtmlRenderTest(unittest.TestCase):
                 self.assertEqual(fofatoto._preview_size("99999", provider), maximum)
             rules, _ = json.JSONDecoder().raw_decode(html.split("var WEB_RULES=", 1)[1])
             self.assertEqual(rules["hunterPageSize"], 75)
+            self.assertEqual(rules["hunterTimeRangeDefault"], fofatoto.HUNTER_TIME_RANGE_DEFAULT)
             self.assertIn("params.size>WEB_RULES.hunterPageSize", html)
             self.assertEqual(rules["httpsPorts"], ["443", "8443", "4443"])
             self.assertEqual(rules["defaultPorts"], {"http": "80", "https": "443"})
+        custom_ranges = (("1m", "一个月", None), ("6m", "半年", 179), ("1y", "一年", 364))
+        with (
+            mock.patch.object(fofatoto, "HUNTER_TIME_RANGE_DEFAULT", "6m"),
+            mock.patch.object(fofatoto, "HUNTER_TIME_RANGES", custom_ranges),
+        ):
+            html = fofatoto.render_web_html()
+            select = html.split('<select id="instantHunterTimeRange"', 1)[1].split("</select>", 1)[0]
+            self.assertIn('<option value="6m" selected>半年</option>', select)
+            rules, _ = json.JSONDecoder().raw_decode(html.split("var WEB_RULES=", 1)[1])
+            self.assertEqual(rules["hunterTimeRangeDefault"], "6m")
+            self.assertEqual(fofatoto._normalize_hunter_time_range(None), "6m")
+            self.assertEqual(fofatoto._normalize_hunter_time_range(""), "6m")
 
     def test_icon_pair_limit_and_patterns_come_from_backend(self):
         with mock.patch.object(fofatoto, "_ICON_PAIR_LIMIT", 1):
@@ -3855,7 +3914,7 @@ class PreviewCacheContractTest(unittest.TestCase):
             barrier.wait(timeout=3)
             self.assertEqual(client.key, "test-official-key")
             self.assertEqual(query, 'host="example.test" && port="443"')
-            self.assertEqual(params["size"], 1000)
+            self.assertEqual(params["size"], 2000)
             self.assertIn("host", params["fields"].split(","))
             self.assertIn("title", params["fields"].split(","))
             return fofatoto.SearchStats(total=142, results=[make_result(host="example.test", **endpoint)])
@@ -3864,7 +3923,7 @@ class PreviewCacheContractTest(unittest.TestCase):
             barrier.wait(timeout=3)
             self.assertEqual(client.key, "hunter-test-key")
             self.assertEqual(query, 'domain="example.test" && ip.port=443')
-            self.assertEqual(params["size"], 1000)
+            self.assertEqual(params["size"], 2000)
             self.assertIn("web_title", params["fields"])
             return fofatoto.SearchStats(
                 total=102, results=[dict(endpoint, url="https://example.test", web_title="演示站点")],
@@ -4279,6 +4338,291 @@ class PreviewCacheContractTest(unittest.TestCase):
             self.assertEqual(usage["rest_equity_point"], 88)
             self.assertEqual(upstream.call_count, 2)
             sleep.assert_called_once()
+
+    def test_hunter_time_range_validation_and_date_window(self):
+        for raw, expected in ((None, "1m"), ("", "1m"), ("1m", "1m"), (" 6M ", "6m"), ("1Y", "1y")):
+            with self.subTest(raw=raw):
+                self.assertEqual(fofatoto._normalize_hunter_time_range(raw), expected)
+        for bad in (True, False, 30, "   ", "2y", "all", {}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(fofatoto.FofaAPIError, "时间范围"):
+                fofatoto._normalize_hunter_time_range(bad)
+
+        self.assertIsNone(fofatoto._hunter_time_window("1m"))
+        self.assertEqual(
+            fofatoto._hunter_time_window("6m", today=fofatoto.date(2026, 12, 23)),
+            ("2026-06-27", "2026-12-23"),
+        )
+        self.assertEqual(
+            fofatoto._hunter_time_window("1y", today=fofatoto.date(2026, 12, 23)),
+            ("2025-12-24", "2026-12-23"),
+        )
+        self.assertEqual(
+            fofatoto._hunter_time_window("6m", today=fofatoto.date(2024, 2, 29)),
+            ("2023-09-03", "2024-02-29"),
+        )
+        self.assertEqual(
+            fofatoto._hunter_time_window("1y", today=fofatoto.date(2024, 2, 29)),
+            ("2023-03-02", "2024-02-29"),
+        )
+        seen_tz = []
+        utc_now = fofatoto.datetime(2026, 12, 23, 18, 0, tzinfo=fofatoto.timezone.utc)
+
+        def fake_now(tz=None):
+            seen_tz.append(tz)
+            return utc_now.astimezone(tz)
+
+        with mock.patch.object(fofatoto, "datetime") as clock:
+            clock.now.side_effect = fake_now
+            self.assertEqual(fofatoto._hunter_time_window("1y"), ("2025-12-25", "2026-12-24"))
+        self.assertEqual(seen_tz, [fofatoto._HUNTER_TZ])
+
+    def test_hunter_search_and_preview_apply_time_range(self):
+        client = fofatoto.HunterClient(fofatoto.HUNTER_BASE_URL, "hunter-test-key")
+        ok_resp = FakeResponse({"code": 200, "data": {"total": 1, "arr": [{"ip": "192.0.2.9"}]}})
+        with mock.patch.object(urllib.request, "urlopen", return_value=ok_resp) as upstream:
+            client.search('ip="192.0.2.9"', size=10, fields=["ip"])
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0])).query)
+            self.assertNotIn("start_time", qs)
+            self.assertNotIn("end_time", qs)
+
+        fixed_now = fofatoto.datetime(2026, 12, 23, 15, 0, tzinfo=fofatoto._HUNTER_TZ)
+        for range_key, expected in (
+            ("6m", ("2026-06-27", "2026-12-23")),
+            ("1y", ("2025-12-24", "2026-12-23")),
+        ):
+            with (
+                self.subTest(range_key=range_key),
+                mock.patch.object(fofatoto, "datetime") as clock,
+                mock.patch.object(urllib.request, "urlopen", return_value=FakeResponse({"code": 200, "data": {"total": 1, "arr": [{"ip": "192.0.2.9"}]}})) as upstream,
+            ):
+                clock.now.return_value = fixed_now
+                client.search('ip="192.0.2.9"', size=10, fields=["ip"], time_range=range_key)
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(_outbound_url(upstream.call_args.args[0])).query)
+                self.assertEqual((qs["start_time"][0], qs["end_time"][0]), expected)
+
+        # 多页分页期间即使跨越零点，各页也保持同一时间窗口
+        p1 = FakeResponse({"code": 200, "data": {"total": 200, "arr": [{"ip": "192.0.2.1"}] * 100}})
+        p2 = FakeResponse({"code": 200, "data": {"total": 200, "arr": [{"ip": "192.0.2.2"}] * 100}})
+        midnight_times = iter([
+            fofatoto.datetime(2026, 12, 23, 23, 59, 59, tzinfo=fofatoto._HUNTER_TZ),
+            fofatoto.datetime(2026, 12, 24, 0, 0, 5, tzinfo=fofatoto._HUNTER_TZ),
+        ])
+        with (
+            mock.patch.object(fofatoto, "datetime") as clock,
+            mock.patch.object(urllib.request, "urlopen", side_effect=[p1, p2]) as upstream,
+            mock.patch.object(fofatoto.time, "sleep"),
+        ):
+            clock.now.side_effect = lambda tz=None: next(midnight_times)
+            stats = client.search('ip="192.0.2.9"', size=200, fields=["ip"], time_range="6m")
+        self.assertEqual(len(stats.results), 200)
+        self.assertEqual(upstream.call_count, 2)
+        for call in upstream.call_args_list:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(_outbound_url(call.args[0])).query)
+            self.assertEqual((qs["start_time"][0], qs["end_time"][0]), ("2026-06-27", "2026-12-23"))
+
+        with mock.patch.object(urllib.request, "urlopen") as upstream:
+            with self.assertRaisesRegex(fofatoto.FofaAPIError, "时间范围"):
+                client.search('ip="192.0.2.9"', size=10, fields=["ip"], time_range="bad")
+            upstream.assert_not_called()
+
+        self.path.write_text(
+            self.WORK + '[[accounts]]\nname = "Hunter"\nprovider = "hunter"\nkey = "hunter-test-key"\n',
+            encoding="utf-8",
+        )
+        handler = self._handler()
+        handler.path = "/api/search?account=" + urllib.parse.quote("Hunter")
+        handler._read_body = mock.Mock(return_value={
+            "query": 'ip="192.0.2.9"', "syntax": "hunter", "fields": "ip", "hunter_time_range": "6m",
+        })
+        with mock.patch.object(fofatoto.HunterClient, "search", return_value=fofatoto.SearchStats(total=0, results=[])) as hunter:
+            handler.do_POST()
+        self.assertTrue(handler._send_json.call_args.args[0]["success"])
+        self.assertEqual(hunter.call_args.kwargs["time_range"], "6m")
+
+        handler._read_body = mock.Mock(return_value={
+            "query": 'ip="192.0.2.9"', "syntax": "hunter", "fields": "ip", "hunter_time_range": "invalid",
+        })
+        with mock.patch.object(urllib.request, "urlopen") as upstream:
+            handler.do_POST()
+            upstream.assert_not_called()
+        self.assertFalse(handler._send_json.call_args.args[0]["success"])
+        self.assertIn("时间范围", handler._send_json.call_args.args[0]["error"])
+
+        # FOFA 单源查询不受 hunter_time_range 影响
+        handler.path = "/api/search?account=" + urllib.parse.quote("工作号")
+        handler._read_body = mock.Mock(return_value={
+            "query": 'ip="192.0.2.9"', "syntax": "fofa", "fields": "ip", "hunter_time_range": "6m",
+        })
+        with mock.patch.object(fofatoto.FofaClient, "search", return_value=fofatoto.SearchStats(total=0, results=[])) as fofa:
+            handler.do_POST()
+        self.assertTrue(handler._send_json.call_args.args[0]["success"])
+        fofa.assert_called_once()
+
+        # 聚合模式透传 hunter_time_range 到 Hunter，且非法值在并发请求前拦截
+        handler.path = "/api/search/aggregate"
+        handler._read_body = mock.Mock(return_value={
+            "query": 'ip="192.0.2.9"', "syntax": "fofa", "hunter_time_range": "1y",
+            "accounts": {"fofa": "name:工作号", "hunter": "name:Hunter"},
+        })
+        with (
+            mock.patch.object(fofatoto.FofaClient, "search", return_value=fofatoto.SearchStats(total=0, results=[])) as fofa,
+            mock.patch.object(fofatoto.HunterClient, "search", return_value=fofatoto.SearchStats(total=0, results=[])) as hunter,
+        ):
+            handler.do_POST()
+        self.assertTrue(handler._send_json.call_args.args[0]["success"])
+        fofa.assert_called_once()
+        self.assertNotIn("time_range", fofa.call_args.kwargs)
+        self.assertEqual(hunter.call_args.kwargs["time_range"], "1y")
+
+        handler._read_body = mock.Mock(return_value={
+            "query": 'ip="192.0.2.9"', "syntax": "fofa", "hunter_time_range": "bad",
+            "accounts": {"fofa": "name:工作号", "hunter": "name:Hunter"},
+        })
+        with (
+            mock.patch.object(fofatoto.FofaClient, "search") as fofa,
+            mock.patch.object(fofatoto.HunterClient, "search") as hunter,
+        ):
+            handler.do_POST()
+            fofa.assert_not_called()
+            hunter.assert_not_called()
+        self.assertFalse(handler._send_json.call_args.args[0]["success"])
+        self.assertIn("时间范围", handler._send_json.call_args.args[0]["error"])
+
+    def test_hunter_preview_limit_supports_up_to_2000(self):
+        self.assertEqual(fofatoto.HUNTER_PREVIEW_MAX_SIZE, 2000)
+        self.assertEqual(fofatoto._preview_limits("hunter"), (10, 2000))
+        self.assertEqual(fofatoto._preview_limits("aggregate"), (10, 2000))
+        self.assertEqual(fofatoto._preview_size(1500, "hunter"), 1500)
+        self.assertEqual(fofatoto._preview_size(5000, "hunter"), 2000)
+        self.assertEqual(fofatoto._preview_size(5000, "aggregate"), 2000)
+
+    def test_hunter_search_and_handlers_stop_on_cancel_or_client_disconnect(self):
+        self.assertFalse(fofatoto._client_disconnected(None))
+        self.assertFalse(fofatoto._client_disconnected(object()))
+        c_sock, s_sock = socket.socketpair()
+        self.addCleanup(c_sock.close)
+        self.addCleanup(s_sock.close)
+        self.assertFalse(fofatoto._client_disconnected(s_sock))
+        c_sock.close()
+        self.assertTrue(fofatoto.select.select([s_sock], [], [], 1.0)[0])
+        self.assertTrue(fofatoto._client_disconnected(s_sock))
+
+        fofa_client = fofatoto.FofaClient("https://fofa.info", "fofa+cancel/key")
+        with mock.patch.object(urllib.request, "urlopen") as fofa_upstream:
+            with self.assertRaises(KeyboardInterrupt):
+                fofa_client.search('ip="192.0.2.9"', size=10, cancel_check=lambda: True)
+        fofa_upstream.assert_not_called()
+        self.assertEqual(fofa_client._budget().pending, 0)
+
+        key = "hunter+cancel/key"
+        client = fofatoto.HunterClient(fofatoto.HUNTER_BASE_URL, key)
+        page1_rows = [{"ip": f"192.0.2.{i % 250 + 1}", "port": 80 + i} for i in range(100)]
+
+        # 1. 多页拉取在第 1 页完成后检测到取消标志，直接中断并不再请求第 2 页
+        cancelled = False
+
+        def fetch_page1_then_cancel(*_args, **_kwargs):
+            nonlocal cancelled
+            cancelled = True
+            return FakeResponse({"code": 200, "data": {"total": 500, "arr": page1_rows}})
+
+        with (
+            mock.patch.object(urllib.request, "urlopen", side_effect=fetch_page1_then_cancel) as upstream,
+            mock.patch.object(fofatoto.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                client.search('ip.port="80"', size=500, fields=["ip", "port"], cancel_check=lambda: cancelled)
+        upstream.assert_called_once()
+        sleep.assert_not_called()
+
+        # 2. 限流重试退避期间检测到取消标志，立即唤醒并停止后续重试
+        retry_cancelled = False
+
+        def cancel_during_sleep(_seconds):
+            nonlocal retry_cancelled
+            retry_cancelled = True
+
+        with (
+            mock.patch.object(
+                urllib.request, "urlopen",
+                return_value=FakeResponse({"code": 429, "message": "请求太多"}),
+            ) as upstream,
+            mock.patch.object(fofatoto.time, "sleep", side_effect=cancel_during_sleep) as sleep,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                client.search('ip.port="80"', size=10, fields=["ip"], cancel_check=lambda: retry_cancelled)
+        upstream.assert_called_once()
+        sleep.assert_called_once()
+
+        # 3. Web 单源与聚合预览接口：浏览器中止请求断开连接时停止后续 Hunter 分页
+        self.path.write_text(
+            self.WORK + f'[[accounts]]\nname = "Hunter"\nprovider = "hunter"\nkey = "{key}"\n',
+            encoding="utf-8",
+        )
+        c_single, s_single = socket.socketpair()
+        self.addCleanup(c_single.close)
+        self.addCleanup(s_single.close)
+        handler = self._handler()
+        handler.connection = s_single
+        handler.path = "/api/search?account=Hunter"
+        handler._read_body = mock.Mock(return_value={
+            "query": 'ip.port="80"', "syntax": "hunter", "size": 500, "fields": "ip,port",
+        })
+        hunter_calls = 0
+
+        def fake_hunter_http(_req, timeout=None):
+            nonlocal hunter_calls
+            hunter_calls += 1
+            if hunter_calls == 1:
+                c_single.close()
+                fofatoto.select.select([s_single], [], [], 1.0)
+                return FakeResponse({"code": 200, "data": {"total": 500, "arr": page1_rows}})
+            raise AssertionError("断开连接后不应继续请求后续分页")
+
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_hunter_http):
+            with self.assertRaises(ConnectionAbortedError):
+                handler.do_POST()
+        self.assertEqual(hunter_calls, 1)
+        handler._send_json.assert_not_called()
+
+        c_agg, s_agg = socket.socketpair()
+        self.addCleanup(c_agg.close)
+        self.addCleanup(s_agg.close)
+        agg_handler = self._handler()
+        agg_handler.connection = s_agg
+        agg_handler.path = "/api/search/aggregate"
+        agg_handler._read_body = mock.Mock(return_value={
+            "query": 'port="80"', "syntax": "fofa", "size": 500, "fields": "ip,port",
+            "accounts": {"fofa": "name:工作号", "hunter": "name:Hunter"},
+        })
+        agg_hunter_calls = 0
+        agg_fofa_calls = 0
+        fofa_started = threading.Event()
+
+        def fake_agg_http(req, timeout=None):
+            nonlocal agg_hunter_calls, agg_fofa_calls
+            url = _outbound_url(req)
+            if "hunter.qianxin.com" in url:
+                agg_hunter_calls += 1
+                if agg_hunter_calls == 1:
+                    self.assertTrue(fofa_started.wait(timeout=3))
+                    c_agg.close()
+                    fofatoto.select.select([s_agg], [], [], 1.0)
+                    return FakeResponse({
+                        "code": 200,
+                        "data": {"total": 500, "arr": [{"ip": "198.51.100.9", "port": 80, "url": "https://h.example", "protocol": "http", "base_protocol": "tcp"}] * 100},
+                    })
+                raise AssertionError("聚合断开连接后不应继续请求 Hunter 后续分页")
+            agg_fofa_calls += 1
+            fofa_started.set()
+            return FakeResponse({"error": False, "size": 1, "results": [["https://f.example", "192.0.2.9", "80", "http", "tcp"]]})
+
+        with mock.patch.object(urllib.request, "urlopen", side_effect=fake_agg_http):
+            with self.assertRaises(ConnectionAbortedError):
+                agg_handler.do_POST()
+        self.assertEqual(agg_hunter_calls, 1)
+        self.assertEqual(agg_fofa_calls, 1)
+        agg_handler._send_json.assert_not_called()
 
     def test_aggregate_accepts_null_fields_using_defaults(self):
         self.path.write_text(
@@ -8772,10 +9116,10 @@ const sample={
            {ip:"192.0.2.1",port:80,component:[]}],
   columns:["ip","port","component"]
 };
-let searches=0,forced=0,failed=false,stopAfter=false,errors=[],delayInfo=null;
+let searches=0,forced=0,failed=false,stopAfter=false,errors=[],delayInfo=null,lastSearchBody=null,holdSearch=null;
 window.addEventListener("error",event=>errors.push(event.message));
 window.addEventListener("unhandledrejection",event=>errors.push(String(event.reason)));
-window.fetch=async function(url){
+window.fetch=async function(url,options){
   let data={};
   if(url.startsWith("/api/config")){
     if(url.includes("reload=1"))forced++;
@@ -8788,6 +9132,8 @@ window.fetch=async function(url){
     if(delayInfo&&id==="fofa")await delayInfo;
   }else if(url.startsWith("/api/search")){
     searches++;
+    lastSearchBody=options&&options.body?JSON.parse(options.body):null;
+    if(holdSearch)await holdSearch(options&&options.signal);
     data=sample;
     if(stopAfter)failed=true;
   }else if(url!=="/api/update")throw Error("unexpected request "+url);
@@ -8839,14 +9185,18 @@ window.addEventListener("load",async()=>{
     ok(createIconPairs(WEB_RULES.iconPairs).active(digest)["-123"]===digest.toLowerCase(),"reload icon pair");
     change("previewCacheEnabled",true);
     await previewCache.clear();
+    const hunterPreviewEls=Array.from(document.querySelectorAll("[data-hunter-preview]"));
+    ok(hunterPreviewEls.length>0&&hunterPreviewEls.every(el=>el.hidden),"hunter range hidden on fofa");
     setInstantProvider("hunter");
-    ok(mapQueryField("component")==="app.name","hunter native");
+    ok(hunterPreviewEls.every(el=>!el.hidden),"hunter range visible on hunter");
+    ok(getHunterTimeRange()==="1m","hunter range default");
+    ok(mapQueryField("component")==="app.name"&&mapQueryField("domain")==="domain.suffix"&&mapQueryField("domain",true)==="domain"&&mapQueryField("asset_tag")==="web.tag"&&mapQueryField("icp_exception")==="icp.is_exception"&&!mapQueryField("is_risk_protocol"),"hunter native");
     setInstantSyntax("fofa");
-    ok(mapQueryField("component")===""&&mapQueryField("domain")==="host","hunter cross");
+    ok(mapQueryField("component")===""&&mapQueryField("domain")==="domain"&&mapQueryField("domain",true)==="host","hunter cross");
     setInstantSyntax("hunter");
     stopAfter=true;
     await doInstantSearch("offline",false,"hunter");
-    ok(searches===1&&!preview.data&&previewRequest.pending,"hold on config failure");
+    ok(searches===1&&lastSearchBody?.hunter_time_range==="1m"&&!preview.data&&previewRequest.pending,"hold on config failure");
     stopAfter=false;
     await doInstantSearch("offline",false,"hunter");
     ok(searches===1&&preview.data&&!previewRequest.pending,"resume pending");
@@ -8884,10 +9234,47 @@ window.addEventListener("load",async()=>{
     ok(!await previewCache.read("entry0")&&await previewCache.read("entry50"),"LRU");
     await previewCache.clear();
 
+    await doInstantSearch("range-test",false,"hunter");
+    ok(searches===2&&lastSearchBody?.hunter_time_range==="1m","1m search sent");
+    change("instantHunterTimeRange","6m");
+    await doInstantSearch("range-test",false,"hunter");
+    ok(searches===3&&lastSearchBody?.hunter_time_range==="6m"&&!preview.cached,"6m skips 1m cache");
+    await doInstantSearch("range-test",false,"hunter");
+    ok(searches===3&&preview.cached,"6m hits cache");
+    change("instantHunterTimeRange","1m");
+    await doInstantSearch("range-test",false,"hunter");
+    ok(searches===3&&preview.cached,"1m still hits cache");
+    ok(previewCacheKey("s",{query:"q",fields:"ip",size:10,full:false,hunter_time_range:"1m"})===JSON.stringify([1,"s","q","ip",10,false]),"1m single cache key compat");
+    ok(previewCacheKey("s",{query:"q",fields:"ip",size:10,full:false,hunter_time_range:"6m"})!==previewCacheKey("s",{query:"q",fields:"ip",size:10,full:false,hunter_time_range:"1y"}),"6m vs 1y single cache key");
+    ok(previewCacheKey("a",{canonicalQueries:["f","h"],fields:"ip",size:10,full:false,hunter_time_range:"1m"})===JSON.stringify([4,"a",["f","h"],"ip",10,false]),"1m agg cache key compat");
+    ok(previewCacheKey("a",{canonicalQueries:["f","h"],fields:"ip",size:10,full:false,hunter_time_range:"6m"})!==previewCacheKey("a",{canonicalQueries:["f","h"],fields:"ip",size:10,full:false,hunter_time_range:"1y"}),"6m vs 1y agg cache key");
+    await previewCache.clear();
+
+    ok(Array.from(document.getElementById("instantHunterSize").options).some(o=>o.value==="2000")&&!Array.from(document.getElementById("instantHunterSize").options).some(o=>o.value==="5000"),"hunter 2000 limit");
+    ok(Array.from(document.getElementById("instantAggregateSize").options).some(o=>o.value==="2000")&&!Array.from(document.getElementById("instantAggregateSize").options).some(o=>o.value==="5000"),"aggregate 2000 limit");
+    change("instantHunterSize","500");
+    let searchStarted;
+    const onSearchStarted=new Promise(resolve=>{searchStarted=resolve});
+    holdSearch=signal=>new Promise((_,reject)=>{
+      searchStarted(signal);
+      if(signal)signal.addEventListener("abort",()=>reject(new DOMException("Aborted","AbortError")),{once:true});
+    });
+    const cancelling=doInstantSearch("cancel-test",false,"hunter");
+    const abortSignal=await onSearchStarted;
+    ok(document.getElementById("queryLoadingText").textContent.includes("最多分页拉取 5 页")&&!document.getElementById("cancelPreviewBtn").hidden,"cancel btn shown");
+    cancelInstantSearch();
+    await cancelling;
+    holdSearch=null;
+    ok(abortSignal&&abortSignal.aborted&&document.getElementById("queryLoading").hidden&&document.getElementById("queryFeedback").textContent.includes("已取消"),"cancel aborts hunter fetch");
+    change("instantHunterSize","10");
+
     setInstantProvider("aggregate");
+    ok(hunterPreviewEls.every(el=>!el.hidden),"hunter range visible on aggregate");
     ok(!preview.data&&preview.sortColumn===null,"clear");
+    setInstantSyntax("hunter");
+    ok(mapQueryField("domain")==="domain.suffix"&&mapQueryField("domain",true)==="domain"&&mapQueryField("url")==="domain","aggregate hunter mapping");
     setInstantSyntax("fofa");
-    ok(mapQueryField("domain")==="host"&&mapQueryField("status_code")==="status_code","aggregate mapping");
+    ok(mapQueryField("domain")==="domain"&&mapQueryField("domain",true)==="host"&&mapQueryField("url")==="host"&&mapQueryField("status_code")==="status_code","aggregate fofa mapping");
     const agg={provider:"aggregate",columns:["source","ip","port"],
       sources:{fofa:{total:111,returned:2},hunter:{total:222,returned:2}},
       results:["Hunter","FOFA","FOFA / Hunter"].map((source,i)=>({source,ip:"192.0.2."+(i+1),port:i+10}))};
@@ -8905,8 +9292,11 @@ window.addEventListener("load",async()=>{
     switchMode("batch");switchMode("instant");
     ok(preview.view.length===3&&document.getElementById("resultsArea").style.display==="block","mode");
 
-    setInstantProvider("fofa");setInstantSyntax("hunter");
-    ok(mapQueryField("domain")==="domain.suffix"&&mapQueryField("url")==="domain"&&!mapQueryField("product"),"fofa cross");
+    setInstantProvider("fofa");setInstantSyntax("fofa");
+    ok(hunterPreviewEls.every(el=>el.hidden),"hunter range hidden back on fofa");
+    ok(mapQueryField("domain")==="domain"&&mapQueryField("product_category")==="category"&&mapQueryField("link")==="host"&&!mapQueryField("lastupdatetime"),"fofa native");
+    setInstantSyntax("hunter");
+    ok(mapQueryField("domain")==="domain.suffix"&&mapQueryField("url")==="domain"&&mapQueryField("jarm")==="tls-jarm.hash"&&mapQueryField("cname")==="cname_target"&&!mapQueryField("product"),"fofa cross");
     ok(!preview.sourceFilter&&!preview.excluded.length&&!preview.data,"state reset");
     ok(buildUrl("example.test","","8443")==="https://example.test:8443","https fallback");
     ok(buildUrl("example.test","https",443)==="https://example.test","default port");

@@ -196,7 +196,7 @@ Web 服务还共享以下对象，各自独立加锁。
 
 ### DEC-002 Hunter 的命中总量与可见记录可以不同
 
-`HunterClient.search` 保留平台默认时间范围和原生字典。`SearchStats` 携带总量、当前记录、部分完成状态和可选积分信息。多页响应累计已报告的消耗积分，保留最近一次有效的剩余积分文本。
+`HunterClient.search` 保留原生字典，默认时间范围（`HUNTER_TIME_RANGE_DEFAULT = "1m"`，即一个月）不传 `start_time`/`end_time`（据 [Hunter API 文档](https://hunter.qianxin.com/home/helpCenter?r=5-1-2)，不传时默认查询最近一个月至当天）；选择半年（`6m`）或一年（`1y`）时，在分页循环前按北京时间（`UTC+8`）一次性计算 `YYYY-MM-DD` 起止日期（含首尾共 180 / 365 天，即回推 179 / 364 天），确保多页查询使用同一窗口。按 [Hunter 积分规则](https://hunter.qianxin.com/home/helpCenter?r=7-1)，免费积分不支持 API 调用，`/openApi/search` 一律扣除权益积分，不受查询时间范围影响（“超出近 30 天仅扣权益积分、未超出优先扣免费积分”仅适用于网页端页面查阅）。`HunterClient.search`、`HunterClient._get` 与 `_preview_search` 支持 `cancel_check`（Web 端经 `_client_disconnected` 监听客户端断开状态），可在多页拉取或限流退避期间经 `_sleep_interruptible` 及时停止后续页请求。`SearchStats` 携带总量、当前记录、部分完成状态和可选积分信息。多页响应累计已报告的消耗积分，保留最近一次有效的剩余积分文本。
 
 | 输入 | 保留的语义 |
 | --- | --- |
@@ -206,7 +206,7 @@ Web 服务还共享以下对象，各自独立加锁。
 | 后续页报错 | 保留已有记录和错误原因，标记部分完成 |
 | 非空短页已经达到报告总量 | 正常结束。总量仍较大时见 DEC-023 |
 
-不要仅根据空表推断账户权限、剩余积分或平台实际命中数。测试见 `test_hunter_preview_handles_null_arr_with_positive_total_and_reports_quota`、`test_aggregate_forwards_hunter_quota_and_accepts_null_arr_with_positive_total` 和 `test_hunter_multipage_pagination_and_partial_recovery`。
+不要仅根据空表推断账户权限、剩余积分或平台实际命中数。测试见 `test_hunter_preview_handles_null_arr_with_positive_total_and_reports_quota`、`test_aggregate_forwards_hunter_quota_and_accepts_null_arr_with_positive_total`、`test_hunter_multipage_pagination_and_partial_recovery`、`test_hunter_time_range_validation_and_date_window`、`test_hunter_search_and_preview_apply_time_range` 和 `test_hunter_search_and_handlers_stop_on_cancel_or_client_disconnect`。
 
 ### DEC-033 API 请求携带客户端标识
 
@@ -270,7 +270,7 @@ FOFA 前置的 Cloudflare 会以 HTTP 403 拒绝 `Python-urllib` 默认 `User-Ag
 | 返回列 | `FofaResult`、`HUNTER_FIELD_CATEGORIES`、`AGGREGATE_FIELD_MAP` | 按平台读取实际字段，再生成用于展示的列 |
 | 界面操作 | `_web_query_fields`、`mapQueryField`、`applyQueryPick` | 依据当前输入语法处理拖拽和点选，聚合表的地名显示值可能需要反向转换 |
 
-`_web_query_fields()` 为每个来源指定可用的列，按语义从 `_QUERY_FIELDS` 取两端的规范查询名，通过 `render_web_html()` 注入。输入别名只用于解析。FOFA 主域名列和聚合的完整主机名列分别对应不同查询字段。聚合状态码取解析后的值，不能直接使用返回列映射里的原始响应头。Hunter 独有列仅保留原生操作。新增转换规则不会自动开放新的跨语法拖拽列。见 `test_query_column_mapping_uses_canonical_syntax_and_preserves_native_exceptions`。
+`_web_query_fields()` 为每个来源指定可用的列，按语义从 `_QUERY_FIELDS` 取两端的规范查询名，通过 `render_web_html()` 注入。输入别名只用于解析。拖拽字段拼条件时，`domain` 在三端均对应主域名（`domain` ↔ `domain.suffix`），`url`（及 FOFA `host`/`link`）对应主机名（`host` ↔ `domain`）；点选表格单元格加入查询（`mapQueryField(field, true)` 读取 `QUERY_FIELDS.pick`）时，Hunter 与聚合表中的 `domain` 列因展示完整站点域名而映射为主机名，避免把子域名填入主域名条件。聚合状态码取解析后的值，不能直接使用返回列映射里的原始响应头。Hunter 独有列（如 `web.tag`、`icp.is_exception`）与 FOFA 独有列（如 `product`、`category`）仅保留原生操作，仅返回字段（如 `is_risk_protocol`、`lastupdatetime`）不参与拖拽拼条件。新增转换规则（如 `is_domain`、`jarm` ↔ `tls-jarm.hash`、`cname` ↔ `cname_target`、`cert.sn` ↔ `cert.serial_number`、`cert.domain` ↔ `cert.subject.suffix`）不会自动开放未在 `_web_query_fields()` 中登记的跨语法拖拽列。见 `test_query_column_mapping_uses_canonical_syntax_and_preserves_native_exceptions`。
 
 来源决定使用哪个平台，语法决定如何理解输入。手动切换语法保留原文，点击转换按钮才替换文本。聚合模式要求明确语法。编辑器允许的空占位符只用于编辑场景。
 
@@ -291,9 +291,9 @@ FOFA 图标值和 Hunter 图标值来自不同算法，跨平台转换依赖已�
 
 ### DEC-035 预览数量、端口和图标配对规则由 Python 提供
 
-`_preview_limits` 同时用于生成下拉选项和校验请求数量。FOFA 默认 100 条，上限 10000 条。Hunter 默认 10 条，上限 1000 条。聚合沿用 Hunter 默认值，取两端较小的上限。Hunter 的单页大小只决定分页和界面提示，不能用作预览总上限。
+`_preview_limits` 同时用于生成下拉选项和校验请求数量。FOFA 默认 100 条，上限 10000 条。Hunter 默认 10 条，上限 2000 条。聚合沿用 Hunter 默认值，取两端较小的上限。Hunter 的单页大小只决定分页和界面提示，不能用作预览总上限。见 `test_hunter_preview_limit_supports_up_to_2000`。
 
-`render_web_html` 将单页大小、缺省协议时采用 HTTPS 的端口和 HTTP(S) 默认端口注入 `WEB_RULES`。`build_url` 与 `buildUrl` 共用这些值，分别处理各自输入的类型。见 `test_preview_options_and_url_rules_follow_backend_constants`。
+`render_web_html` 将单页大小、Hunter 默认时间范围（`HUNTER_TIME_RANGE_DEFAULT`）、缺省协议时采用 HTTPS 的端口和 HTTP(S) 默认端口注入 `WEB_RULES`，同时由 `HUNTER_TIME_RANGES` 和 `_normalize_hunter_time_range` 统一生成设置下拉选项并校验请求参数。`build_url` 与 `buildUrl` 共用端口值，分别处理各自输入的类型。见 `test_preview_options_and_url_rules_follow_backend_constants`。
 
 `iconPairs` 从 `WEB_RULES.iconPairs` 读取配对数量上限和校验模式。本地恢复与新配对使用同一校验，MD5 统一转为小写。`_normalize_icon_pairs` 在服务端独立校验输入。修改模式时保持 Python 和 JavaScript 正则兼容。见 `test_icon_pair_limit_and_patterns_come_from_backend`。
 
@@ -301,7 +301,7 @@ FOFA 图标值和 Hunter 图标值来自不同算法，跨平台转换依赖已�
 
 `doInstantSearch` 先读取本地 `/api/config`。它受登录保护，但无需请求平台账号信息。跨语法或聚合预览可经本地 `/api/query/convert` 计算目标语句。命中 IndexedDB 时跳过平台搜索接口，仍会核对本地配置。
 
-`normalizeCacheQuery` 只在可以识别时归一化引号和空白，保留字面量。`resolvePreviewCacheKey` 和 `previewCacheKey` 将执行语句、凭据范围、字段顺序、数量和适用的数据范围纳入缓存键。聚合还绑定两个账号及各自的执行语句。无法得到规范化的转换结果时使用原始参数键，以免将未确认等价的条件混用。
+`normalizeCacheQuery` 只在可以识别时归一化引号和空白，保留字面量。`resolvePreviewCacheKey` 和 `previewCacheKey` 将执行语句、凭据范围、字段顺序、数量、适用的数据范围及 Hunter 时间范围纳入缓存键（默认 `1m` 沿用既有版本格式，非默认 `6m`/`1y` 使用独立版本前缀避免碰撞）。聚合还绑定两个账号及各自的执行语句。无法得到规范化的转换结果时使用原始参数键，以免将未确认等价的条件混用。
 
 入口检查见 `test_config_route_does_not_fetch_account_or_create_client`、`test_config_route_remains_behind_auth_gate` 和 `test_preview_does_not_use_rotated_credentials_for_an_inflight_selection`。缓存命中及跳过搜索请求需要在浏览器检查。
 
@@ -337,7 +337,7 @@ FOFA 图标值和 Hunter 图标值来自不同算法，跨平台转换依赖已�
 
 ### DEC-020 区分查询反馈、统计和表格操作
 
-蓝色 `queryLoading` 保留在结果区下方，仅在即时查询期间出现。查询错误在输入框旁的 `queryFeedback` 显示纯文本。清缓存只更新相关状态，复制和预览导出反馈显示在表格工具栏。
+蓝色 `queryLoading` 保留在结果区下方，仅在即时查询期间出现，Hunter 超过单页上限时提示最多预计拉取页数，并提供「停止查询」按钮通过 `AbortController` 中止连接（服务端 `_preview_cancel_check` / `_client_disconnected` 检测到断开后即停止后续分页，前端同步触发 Hunter 余额刷新）。查询错误与取消提示在输入框旁的 `queryFeedback` 显示纯文本。清缓存只更新相关状态，复制和预览导出反馈显示在表格工具栏。
 
 `createPreviewState` 统一初始化和重置表格。`preview.data` 保存原始响应，`preview.rows` 只复制行引用供排序，`preview.view` 是表格、复制和导出共用的可见行。清表不会丢弃等待复核的响应。切换来源、语法或离开即时模式时由 `invalidatePreviewRequest` 作废旧请求（DEC-013）。
 

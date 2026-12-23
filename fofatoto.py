@@ -25,6 +25,7 @@ import math
 import os
 import re
 import secrets
+import select
 import socket
 import ssl
 import stat
@@ -42,7 +43,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 from html.parser import HTMLParser
 from pathlib import Path
@@ -52,7 +53,7 @@ from urllib.parse import parse_qs, quote, unquote_to_bytes, urlencode, urljoin, 
 
 # ============ Banner ============
 
-APP_VERSION = "1.12.4"
+APP_VERSION = "1.12.5"
 GITHUB_URL = "https://github.com/keyblues/fofatoto"
 _API_KEY_PLACEHOLDER = "your-fofa-key-here"
 HUNTER_BASE_URL = "https://hunter.qianxin.com"
@@ -239,8 +240,39 @@ HUNTER_DEFAULT_FIELD_LIST = [
 ]
 HUNTER_PREVIEW_DEFAULT_SIZE = 10
 HUNTER_PAGE_MAX_SIZE = 100
-HUNTER_PREVIEW_MAX_SIZE = 1000
+HUNTER_PREVIEW_MAX_SIZE = 2000
 HUNTER_PAGE_INTERVAL = 1.1
+HUNTER_TIME_RANGE_DEFAULT = "1m"
+HUNTER_TIME_RANGES: tuple[tuple[str, str, Optional[int]], ...] = (
+    ("1m", "一个月", None),
+    ("6m", "半年", 179),
+    ("1y", "一年", 364),
+)
+_HUNTER_TZ = timezone(timedelta(hours=8))
+
+
+def _normalize_hunter_time_range(value: object) -> str:
+    if value is None or value == "":
+        return HUNTER_TIME_RANGE_DEFAULT
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if any(key == normalized for key, _, _ in HUNTER_TIME_RANGES):
+            return normalized
+    raise FofaAPIError("Hunter 时间范围无效，仅支持一个月、半年或一年")
+
+
+def _hunter_time_window(
+    time_range: str = HUNTER_TIME_RANGE_DEFAULT,
+    *,
+    today: Optional[date] = None,
+) -> Optional[tuple[str, str]]:
+    normalized = _normalize_hunter_time_range(time_range)
+    offset_days = next(days for key, _, days in HUNTER_TIME_RANGES if key == normalized)
+    if offset_days is None:
+        return None
+    end_date = today if today is not None else datetime.now(_HUNTER_TZ).date()
+    start_date = end_date - timedelta(days=offset_days)
+    return start_date.isoformat(), end_date.isoformat()
 
 AGGREGATE_PROVIDERS = ("fofa", "hunter")
 # 两列分别对应 FOFA 和 Hunter 的返回字段（空字符串表示该平台不提供），独立于查询语法的字段映射。
@@ -594,6 +626,16 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 .settings-popup{display:none;position:absolute;top:100%;left:0;margin-top:4px;background:var(--card-bg);border:1px solid var(--border);border-radius:2px;padding:10px 12px;z-index:100;box-shadow:0 4px 12px rgba(0,0,0,0.08);min-width:180px;max-width:calc(100vw - 48px)}
 .settings-popup.show{display:block}
 .settings-popup label{display:flex;align-items:center;gap:6px;padding:4px 0;font-size:12px;cursor:pointer;white-space:nowrap}
+.settings-popup .settings-select-row{justify-content:space-between;gap:8px;cursor:default}
+.settings-popup .settings-select-row .select-field{width:80px;flex-shrink:0}
+.settings-popup .settings-select-row .select-field select{height:24px;padding:0 22px 0 8px;line-height:16px;text-align:left}
+.settings-popup .settings-select-row .select-field::after{right:8px;transform:translateY(calc(-50% - 2px)) rotate(45deg)}
+@supports (appearance:base-select){
+.settings-popup .settings-select-row .select-field select{display:flex;align-items:center}
+.settings-popup .settings-select-row .select-field:has(select:open)::after{transform:translateY(calc(-50% + 2px)) rotate(225deg)}
+.settings-popup .settings-select-row .select-field select::picker(select){padding:2px 0}
+.settings-popup .settings-select-row .select-field option:not([hidden]){align-items:center;gap:4px;min-height:24px;padding:3px 8px;white-space:nowrap;overflow-wrap:normal}
+}
 .cache-settings{border-top:1px solid var(--border);margin-top:6px;padding-top:6px;min-width:200px}
 .cache-summary,.cache-hint,.cache-note{font-size:11px;color:var(--text-secondary);line-height:1.6}
 .cache-hint{margin:4px 0 6px;white-space:normal}
@@ -655,7 +697,9 @@ td.src-cell{padding:7px 8px;text-overflow:clip}
 .export-panel-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .query-feedback{font-size:12px;line-height:1.6;margin:0 0 12px;color:var(--text-secondary);overflow-wrap:anywhere}
 .query-feedback.error{color:var(--danger)}
-.query-loading{padding:10px 14px;border-radius:2px;font-size:12px;margin-bottom:12px;background:#eff6ff;border:1px solid #bfdbfe;color:var(--primary-light)}
+.query-loading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-radius:2px;font-size:12px;margin-bottom:12px;background:#eff6ff;border:1px solid #bfdbfe;color:var(--primary-light)}
+.query-loading[hidden]{display:none}
+.query-loading .mini-btn{flex:0 0 auto}
 .config-alert{display:none;background:#fff7ed;border:1px solid #fed7aa;border-left:3px solid var(--warning);border-radius:2px;padding:12px 14px;margin-bottom:16px;font-size:12px;color:#7c2d12}
 .config-alert.show{display:block}
 .config-alert strong{display:block;color:#9a3412;font-size:13px;margin-bottom:6px}
@@ -823,7 +867,7 @@ __AGGREGATE_PREVIEW_OPTIONS__
 </div>
 <div class="instant-actions">
 <button class="mini-btn" data-icon-extract onclick="openIconModal()">Icon 提取</button>
-<div class="settings-wrap"><button class="mini-btn" onclick="toggleSettings(event)">设置</button><div class="settings-popup" id="settingsPopup"><label><input type="checkbox" id="fitToWindow" checked onchange="previewTable.setFit(this.checked)"> 适应窗口宽度</label><label data-fofa-preview><input type="checkbox" id="instantFull"> 全部数据</label><label data-pick-query><input type="checkbox" id="instantAutoQuery"> 选取查询后自动搜索</label><label><input type="checkbox" id="showHistory" checked onchange="toggleShowHistory(this)"> 显示历史记录</label><div class="cache-settings"><label><input type="checkbox" id="previewCacheEnabled" checked onchange="previewCache.toggle(this.checked)"> 缓存预览结果</label><div class="cache-summary" id="previewCacheSummary">正在读取缓存...</div><div class="cache-summary" id="previewCacheStats">缓存命中 0 次，命中率 0%</div><div class="cache-hint">24 小时过期；单条最多 5 MiB，总计最多 50 MiB。深度、批量导出不缓存。</div><button type="button" class="mini-btn" onclick="previewCache.clear()">清空查询缓存</button></div>
+<div class="settings-wrap"><button class="mini-btn" onclick="toggleSettings(event)">设置</button><div class="settings-popup" id="settingsPopup"><label><input type="checkbox" id="fitToWindow" checked onchange="previewTable.setFit(this.checked)"> 适应窗口宽度</label><label data-fofa-preview><input type="checkbox" id="instantFull"> 全部数据</label><label class="settings-select-row" data-hunter-preview hidden><span>Hunter 时间范围</span><span class="select-field"><select id="instantHunterTimeRange" aria-label="Hunter 时间范围"><button type="button"><selectedcontent></selectedcontent></button>__HUNTER_TIME_RANGE_OPTIONS__</select></span></label><label data-pick-query><input type="checkbox" id="instantAutoQuery"> 选取查询后自动搜索</label><label><input type="checkbox" id="showHistory" checked onchange="toggleShowHistory(this)"> 显示历史记录</label><div class="cache-settings"><label><input type="checkbox" id="previewCacheEnabled" checked onchange="previewCache.toggle(this.checked)"> 缓存预览结果</label><div class="cache-summary" id="previewCacheSummary">正在读取缓存...</div><div class="cache-summary" id="previewCacheStats">缓存命中 0 次，命中率 0%</div><div class="cache-hint">24 小时过期；单条最多 5 MiB，总计最多 50 MiB。深度、批量导出不缓存。</div><button type="button" class="mini-btn" onclick="previewCache.clear()">清空查询缓存</button></div>
 <button type="button" class="mini-btn" id="logoutBtn" style="display:none;margin-top:6px" onclick="logoutWebAuth()">退出登录</button></div></div>
 </div>
 <span class="cache-status" hidden><span class="cache-note" id="previewCacheSource"></span><button class="mini-btn" id="refreshPreviewBtn" style="display:none" onclick="executeSearch(true)" title="跳过缓存，重新查询会使用当前账号的额度">重新查询</button></span>
@@ -860,7 +904,7 @@ __AGGREGATE_PREVIEW_OPTIONS__
 <div class="table-container" style="border:none"><div class="empty-state" id="emptyState" style="display:none"></div><table id="resultsTable"><thead></thead><tbody></tbody></table></div>
 </div>
 </div>
-<div class="query-loading" id="queryLoading" role="status" aria-live="polite" hidden></div>
+<div class="query-loading" id="queryLoading" role="status" aria-live="polite" hidden><span id="queryLoadingText"></span><button type="button" class="mini-btn" id="cancelPreviewBtn" onclick="cancelInstantSearch()" hidden>停止查询</button></div>
 </div>
 <div class="overlay" id="cancelOverlay">
 <div class="overlay-content" style="text-align:center">
@@ -942,10 +986,21 @@ var instantProvider="fofa",searchFormProvider="fofa",queryEditorSyntax="fofa";
 var currentMode="instant",historyActiveIndex=-1,historyVisibleItems=[];
 var activeExport=null,downloadTaskId=null;
 // 配置复核可能晚于清表，待确认响应与已展示的表格分开管理。
-var previewRequest={id:0,pending:null};
+var previewRequest={id:0,pending:null,controller:null,usesHunter:false,multiPageHunter:false,dispatched:false};
 function invalidatePreviewRequest(keepPending=false){
   previewRequest.id++;
+  if(previewRequest.controller){previewRequest.controller.abort();previewRequest.controller=null}
+  previewRequest.usesHunter=false;
+  previewRequest.multiPageHunter=false;
+  previewRequest.dispatched=false;
   if(!keepPending)previewRequest.pending=null;
+}
+function cancelInstantSearch(){
+  var hadHunter=previewRequest.usesHunter&&previewRequest.dispatched;
+  var hadMultiPage=hadHunter&&previewRequest.multiPageHunter;
+  invalidatePreviewRequest();
+  showMessage("feedback",hadMultiPage?"已取消查询，已停止后续分页拉取":"已取消查询");
+  if(hadHunter&&accountSession.hunter.scope)accountSession.loadInfo(accountSession.hunter);
 }
 function createPreviewState(data=null,cached=false){
   // 排序只修改行引用的副本，原始响应仍可用于缓存和重绘统计。
@@ -961,8 +1016,8 @@ function normalizeCacheQuery(query,syntax){
   var text=String(query||"").trim();
   if(!text)return "";
   var parts=[],i=0,n=text.length,needsCond=true,depth=0;
-  var fofaBools=syntax==="fofa"?new Set(["is_ipv6","cert.is_expired"]):null;
-  var hunterBools=syntax==="hunter"?new Set(["is_ipv6","cert.is_expired","is_web","is_risk_protocol","icp.exception"]):null;
+  var fofaBools=syntax==="fofa"?new Set(["is_ipv6","is_domain","cert.is_expired","cert.is_valid","cert.is_equal","cert.is_match","is_cloud","is_fraud","is_honeypot"]):null;
+  var hunterBools=syntax==="hunter"?new Set(["is_ipv6","is_domain","cert.is_expired","cert.is_trust","is_web","icp.is_exception","has_cname","has_mx","web.is_vul"]):null;
   while(i<n){
     while(i<n&&/\s/.test(text[i]))i++;
     if(i>=n)break;
@@ -1035,7 +1090,8 @@ async function resolvePreviewCacheKey(provider,scope,params,requestId){
     }
     return previewCacheKey(scope,{
       query:normalizeCacheQuery(targetQuery,provider),
-      fields:params.fields,size:params.size,full:params.full
+      fields:params.fields,size:params.size,full:params.full,
+      hunter_time_range:params.hunter_time_range
     });
   }
   var other=syntax==="fofa"?"hunter":"fofa";
@@ -1046,15 +1102,19 @@ async function resolvePreviewCacheKey(provider,scope,params,requestId){
   var hunterQuery=syntax==="hunter"?params.query:convertedOther;
   return previewCacheKey(scope,{
     canonicalQueries:[normalizeCacheQuery(fofaQuery,"fofa"),normalizeCacheQuery(hunterQuery,"hunter")],
-    fields:params.fields,size:params.size,full:params.full
+    fields:params.fields,size:params.size,full:params.full,
+    hunter_time_range:params.hunter_time_range
   });
 }
 function previewCacheKey(scope,params){
   if(!scope)return "";
+  var hunterRange=params.hunter_time_range&&params.hunter_time_range!==WEB_RULES.hunterTimeRangeDefault?params.hunter_time_range:"";
   if(Array.isArray(params.canonicalQueries)){
+    if(hunterRange)return JSON.stringify([5,scope,params.canonicalQueries,params.fields,params.size,params.full,hunterRange]);
     return JSON.stringify([4,scope,params.canonicalQueries,params.fields,params.size,params.full]);
   }
   var pairList=params.icon_pairs?Object.entries(params.icon_pairs).sort():null;
+  if(hunterRange)return JSON.stringify([6,scope,params.query,params.fields,params.size,params.full,hunterRange,params.syntax||"",pairList]);
   var ver=pairList?3:(params.syntax?2:1);
   var key=[ver,scope,params.query,params.fields,params.size,params.full];
   if(params.syntax)key.push(params.syntax);
@@ -1222,18 +1282,22 @@ function initFieldSelector(){renderChips();renderFieldPanel();var ctrl=document.
 var dragField=null,dragFromPanel=false;
 function clearChipDropClasses(){document.querySelectorAll("#fieldControl .chip").forEach(function(el){el.classList.remove("drop-before","drop-after")})}
 function unsupportedDragFieldMessage(field){
+  if(field==="updated_at"||field==="lastupdatetime"||field==="country_name"||field==="latitude"||field==="longitude"||field==="version"||field==="is_risk_protocol"){
+    return "字段 "+field+" 不支持直接作为查询条件";
+  }
   if(searchFormProvider==="aggregate"){
     if(field==="company")return "字段 company 仅 Hunter 支持（icp.name），聚合查询不支持跨平台拖入";
     if(field==="component")return "字段 component 两平台指纹命名不同，聚合查询不支持直接拖入";
-    if(field==="updated_at")return "字段 updated_at 不支持直接作为查询条件";
     return "字段 "+field+" 暂不支持跨平台拖入查询";
   }
-  if(field==="updated_at"||field==="lastupdatetime")return "字段 "+field+" 不支持直接作为查询条件";
   return "字段 "+field+" 在当前"+(queryEditorSyntax==="hunter"?" Hunter ":" FOFA ")+"语法下暂不支持拖入查询";
+}
+function boolFieldLiteral(fieldName){
+  return (queryEditorSyntax==="fofa"||fieldName==="is_web"||fieldName==="icp.is_exception")?"=true":'="true"';
 }
 function fieldDragTooltip(field,fromPanel){
   var qf=mapQueryField(field),prefix=fromPanel?"点击切换显示，":"可拖动排序，";
-  if(qf)return prefix+"拖入输入框拼接 "+qf+(QUERY_BOOL_FIELDS.has(qf)?'="true"':'=""');
+  if(qf)return prefix+"拖入输入框拼接 "+qf+(QUERY_BOOL_FIELDS.has(qf)?boolFieldLiteral(qf):'=""');
   return fromPanel?"点击切换显示（"+unsupportedDragFieldMessage(field)+"）":"可拖动排序（"+unsupportedDragFieldMessage(field)+"）";
 }
 function updateFieldDragTooltips(){
@@ -1285,9 +1349,9 @@ function inputQuerySyntax(){
 }
 function canInsertNativeIcon(){return searchFormProvider==="aggregate"||searchFormProvider===queryEditorSyntax}
 function canPickQuery(){return searchFormProvider==="aggregate"||searchFormProvider===queryEditorSyntax}
-function mapQueryField(field){
-  if(searchFormProvider==="fofa"&&queryEditorSyntax==="fofa"){
-    return field==="url"?"host":(field==="lastupdatetime"?"":field);
+function mapQueryField(field,forPick=false){
+  if(forPick&&QUERY_FIELDS.pick?.[searchFormProvider]?.[field]){
+    return QUERY_FIELDS.pick[searchFormProvider][field][queryEditorSyntax]||"";
   }
   return QUERY_FIELDS[searchFormProvider][field]?.[queryEditorSyntax]||"";
 }
@@ -1309,11 +1373,12 @@ function syncSearchForm(keepInput=false){
     convertBtn.title="将输入转换为当前来源的原生语法";
   }
   if(providerChanged){
-    var form=searchForms[provider],usingFofa=provider==="fofa";
+    var form=searchForms[provider],usingFofa=provider==="fofa",usesHunter=provider==="hunter"||aggregate;
     searchFormProvider=provider;
     fieldCategories=form.categories;
     selectedFields=form.fields;
     document.querySelectorAll("[data-fofa-preview]").forEach(function(el){el.hidden=!usingFofa});
+    document.querySelectorAll("[data-hunter-preview]").forEach(function(el){el.hidden=!usesHunter});
     document.getElementById("hunterPreviewSize").hidden=provider!=="hunter";
     document.getElementById("aggregatePreviewSize").hidden=!aggregate;
     document.getElementById("fieldPanel").classList.remove("open");
@@ -1420,7 +1485,7 @@ function hasTopLevelOr(query){
 function dropFieldToQuery(fieldName){
   var input=document.getElementById("queryInput"),base=input.value.replace(/\s+$/,"");
   var isBool=QUERY_BOOL_FIELDS.has(fieldName);
-  var frag=isBool?(fieldName+'="true"'):(fieldName+'=""');
+  var frag=fieldName+(isBool?boolFieldLiteral(fieldName):'=""');
   var sep="";
   if(base){
     if(/\($/.test(base))sep="";
@@ -1434,7 +1499,8 @@ function dropFieldToQuery(fieldName){
   }
   if(sep===" && "&&hasTopLevelOr(base))base="("+base+")";
   input.value=base+sep+frag;
-  var endPos=input.value.length-1,startPos=isBool?(endPos-4):endPos;
+  var endPos=frag.endsWith('"')?input.value.length-1:input.value.length;
+  var startPos=isBool?(endPos-4):endPos;
   clearMessage();
   input.focus();
   closeHistorySuggestions();
@@ -1931,8 +1997,12 @@ function formatHunterQuotaNote(data){
   if(data.provider==="hunter")return formatHunterQuota(data,"");
   return "";
 }
+function getHunterTimeRange(){
+  var el=document.getElementById("instantHunterTimeRange");
+  return (el&&el.value)||WEB_RULES.hunterTimeRangeDefault;
+}
 function pendingPreviewRequestKey(provider,accounts,params){
-  return JSON.stringify([provider,accounts.map(function(account){return [account.id,account.scope]}),params.query,params.size,params.fields,params.full,params.syntax||"",params.icon_pairs||null]);
+  return JSON.stringify([provider,accounts.map(function(account){return [account.id,account.scope]}),params.query,params.size,params.fields,params.full,params.hunter_time_range||"",params.syntax||"",params.icon_pairs||null]);
 }
 function finishPendingPreview(pending){
   previewRequest.pending=null;
@@ -1967,7 +2037,8 @@ function finishPendingPreview(pending){
         normalizeCacheQuery(data.data.sources.fofa.query,"fofa"),
         normalizeCacheQuery(data.data.sources.hunter.query,"hunter")
       ],
-      fields:pending.params.fields,size:pending.params.size,full:pending.params.full
+      fields:pending.params.fields,size:pending.params.size,full:pending.params.full,
+      hunter_time_range:pending.params.hunter_time_range
     });
   }else if(!writeKey||responseScope!==pending.scope){
     writeKey=resolvePreviewCacheKey(provider,responseScope,pending.params,requestId);
@@ -1999,10 +2070,12 @@ function refreshPreviewAccounts(data,accounts){
 }
 async function doInstantSearch(query,forceRefresh,provider){
   var requestId=++previewRequest.id,generation=previewCache.generation;
-  var aggregate=provider==="aggregate",usingFofa=provider==="fofa";
+  if(previewRequest.controller){previewRequest.controller.abort();previewRequest.controller=null}
+  var aggregate=provider==="aggregate",usingFofa=provider==="fofa",usesHunter=provider==="hunter"||aggregate;
   var accounts=aggregate?[accountSession.fofa,accountSession.hunter]:[accountSession.selections[provider]];
   var sizeInput=document.getElementById(searchForms[provider].sizeInputId);
   var params={query:query,size:parseInt(sizeInput.value,10),fields:getSelectedFields(),full:usingFofa&&document.getElementById("instantFull").checked};
+  if(usesHunter)params.hunter_time_range=getHunterTimeRange();
   if(queryEditorSyntax!==provider)params.syntax=queryEditorSyntax;
   var matchedPairs=iconPairs.active(query);
   if(matchedPairs&&(aggregate||queryEditorSyntax!==provider))params.icon_pairs=matchedPairs;
@@ -2012,7 +2085,16 @@ async function doInstantSearch(query,forceRefresh,provider){
   if(pending&&(forceRefresh||pending.requestKey!==requestKey||pending.scope!==currentScope)){
     pending=previewRequest.pending=null;
   }
-  clearResults();showMessage("info",(provider!=="fofa"&&params.size>WEB_RULES.hunterPageSize)?"查询中...（Hunter 分页拉取中，请稍候）":"查询中...");
+  var multiPageHunter=provider!=="fofa"&&params.size>WEB_RULES.hunterPageSize;
+  var controller=typeof AbortController==="function"?new AbortController():null;
+  previewRequest.controller=controller;
+  previewRequest.usesHunter=usesHunter;
+  previewRequest.multiPageHunter=multiPageHunter;
+  previewRequest.dispatched=false;
+  var loadingText=multiPageHunter
+    ?"查询中...（Hunter 最多分页拉取 "+Math.ceil(params.size/WEB_RULES.hunterPageSize)+" 页，请稍候）"
+    :"查询中...";
+  clearResults();showMessage("info",loadingText,true);
   try{
     await accountSession.read();
     if(requestId!==previewRequest.id||pending)return;
@@ -2044,7 +2126,11 @@ async function doInstantSearch(query,forceRefresh,provider){
     }
     if(requestId!==previewRequest.id)return;
     var instance=accountSession.instance();
-    var data=await(await fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params)})).json();
+    previewRequest.dispatched=true;
+    var data=await(await fetch(endpoint,{
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(params),
+      signal:controller?controller.signal:undefined
+    })).json();
     if(!data.success)accountSession.sync(data.data,instance);
     if(requestId!==previewRequest.id){
       if(data.success)refreshPreviewAccounts(data.data,accounts);
@@ -2069,6 +2155,13 @@ async function doInstantSearch(query,forceRefresh,provider){
     if(!pending)showMessage("error","请求失败: "+e.message);
     else if(pending===previewRequest.pending){
       showMessage("error","已收到查询结果，等待重新核对账号配置："+e.message);
+    }
+  }finally{
+    if(previewRequest.controller===controller){
+      previewRequest.controller=null;
+      previewRequest.usesHunter=false;
+      previewRequest.multiPageHunter=false;
+      previewRequest.dispatched=false;
     }
   }
 }
@@ -2712,11 +2805,11 @@ function exitPickMode(){if(!pickModeActive)return;pickModeActive=false;var t=doc
 function pickTableClick(e){if(!pickModeActive)return;var td=e.target.closest?e.target.closest("td"):null;if(!td)return;e.preventDefault();e.stopPropagation();var idx=td.cellIndex;if(idx<0||idx>=preview.columns.length)return;var field=preview.columns[idx],value=(field==="source"&&td.classList.contains("src-cell")?(td.getAttribute("title")||""):(td.textContent||"")).trim();exitPickMode();if(pickModeAction==="filter")addExclusion(field,value);else applyQueryPick(field,value)}
 function pickKeyHandler(e){if(e.key==="Escape"){e.preventDefault();exitPickMode()}}
 function applyQueryPick(field,value){
-  var frag="",qf=mapQueryField(field);
+  var frag="",qf=mapQueryField(field,true);
   if(!qf){showPreviewStatus("该列不支持直接加入查询");return}
   if(searchFormProvider==="hunter"&&queryEditorSyntax==="hunter"&&QUERY_BOOL_FIELDS.has(qf)&&(value==="是"||value==="否"||value==="true"||value==="false")){
     var boolVal=(value==="是"||value==="true")?"true":"false";
-    frag=qf==="is_web"?(qf+"="+boolVal):(qf+'="'+boolVal+'"');
+    frag=(qf==="is_web"||qf==="icp.is_exception")?(qf+"="+boolVal):(qf+'="'+boolVal+'"');
   }else{
     if(searchFormProvider==="aggregate"&&!value){
       showPreviewStatus("该单元格为空，无法加入跨平台查询");return;
@@ -2728,7 +2821,7 @@ function applyQueryPick(field,value){
     if(searchFormProvider==="aggregate"&&!value){
       showPreviewStatus("该单元格为空，无法加入跨平台查询");return;
     }
-    if(field==="url"&&value){
+    if((field==="url"||field==="link")&&value){
       try{
         var parsedHost=new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value)?value:("https://"+value)).hostname.replace(/^\[|\]$/g,"");
         if(parsedHost){
@@ -2737,7 +2830,7 @@ function applyQueryPick(field,value){
         }
       }catch(_){}
     }
-    if(searchFormProvider==="hunter"&&queryEditorSyntax==="hunter"&&field==="component"&&value.indexOf(",")>-1){
+    if(searchFormProvider==="hunter"&&queryEditorSyntax==="hunter"&&(field==="component"||field==="ip_tag"||field==="asset_tag")&&value.indexOf(",")>-1){
       value=value.split(",")[0].trim();
     }
     if(searchFormProvider==="aggregate"&&(field==="domain"||(field==="url"&&qf!=="ip"))&&!/\.[A-Za-z]|[A-Za-z]\./.test(value)){
@@ -2825,8 +2918,8 @@ function positionAccountPopup(){
 function updateLayout(){syncModeContent();updateShellHeight();positionAccountPopup();fitHistoryDropdown();fitResultsHeight()}
 function shellBottom(){var shell=document.querySelector(".container");return shell?shell.getBoundingClientRect().bottom:window.innerHeight}
 function fitResultsHeight(){var area=document.getElementById("resultsArea"),box=document.querySelector("#resultsArea .table-container");if(!area||!box||area.style.display==="none")return;var rect=box.getBoundingClientRect(),pad=window.innerWidth<=760?12:24,minH=window.innerHeight<560?120:180,loading=document.getElementById("queryLoading"),loadingH=loading&&!loading.hidden?loading.offsetHeight+12:0,available=shellBottom()-rect.top-pad-2-loadingH;box.style.maxHeight=Math.max(minH,available)+"px"}
-function showMessage(type,text){var el=document.getElementById(type==="info"?"queryLoading":"queryFeedback"),other=document.getElementById(type==="info"?"queryFeedback":"queryLoading");other.textContent="";other.hidden=true;el.textContent=text;el.classList.toggle("error",type==="error");el.hidden=false;updateLayout()}
-function clearMessage(){["queryLoading","queryFeedback"].forEach(function(id){var el=document.getElementById(id);el.textContent="";el.hidden=true});updateLayout()}
+function showMessage(type,text,showCancel){var info=type==="info",loading=document.getElementById("queryLoading"),feedback=document.getElementById("queryFeedback"),loadingText=document.getElementById("queryLoadingText"),cancelBtn=document.getElementById("cancelPreviewBtn");if(info){feedback.textContent="";feedback.hidden=true;loadingText.textContent=text;if(cancelBtn)cancelBtn.hidden=!showCancel;loading.hidden=false}else{loadingText.textContent="";if(cancelBtn)cancelBtn.hidden=true;loading.hidden=true;feedback.textContent=text;feedback.classList.toggle("error",type==="error");feedback.hidden=false}updateLayout()}
+function clearMessage(){var loading=document.getElementById("queryLoading"),feedback=document.getElementById("queryFeedback"),loadingText=document.getElementById("queryLoadingText"),cancelBtn=document.getElementById("cancelPreviewBtn");loadingText.textContent="";if(cancelBtn)cancelBtn.hidden=true;loading.hidden=true;feedback.textContent="";feedback.hidden=true;updateLayout()}
 function getHistory(){try{return JSON.parse(localStorage.getItem("fofa_query_history")||"[]")}catch(e){return[]}}
 function saveHistory(history){localStorage.setItem("fofa_query_history",JSON.stringify(history))}
 function getShowHistory(){try{return localStorage.getItem("fofa_show_history")!=="0"}catch(e){return true}}
@@ -2905,6 +2998,15 @@ def _preview_size_options(provider: str) -> str:
     )
 
 
+def _hunter_time_range_options() -> str:
+    return "".join(
+        f'<option value="{html.escape(key, quote=True)}"'
+        f'{" selected" if key == HUNTER_TIME_RANGE_DEFAULT else ""}>'
+        f"{html.escape(label)}</option>"
+        for key, label, _ in HUNTER_TIME_RANGES
+    )
+
+
 def render_web_html() -> str:
     return (
         WEB_HTML_TEMPLATE.replace("__APP_VERSION__", APP_VERSION)
@@ -2930,8 +3032,10 @@ def render_web_html() -> str:
         .replace("__FOFA_PREVIEW_OPTIONS__", _preview_size_options("fofa"))
         .replace("__HUNTER_PREVIEW_OPTIONS__", _preview_size_options("hunter"))
         .replace("__AGGREGATE_PREVIEW_OPTIONS__", _preview_size_options("aggregate"))
+        .replace("__HUNTER_TIME_RANGE_OPTIONS__", _hunter_time_range_options())
         .replace("__WEB_RULES_JSON__", json.dumps({
             "hunterPageSize": HUNTER_PAGE_MAX_SIZE,
+            "hunterTimeRangeDefault": HUNTER_TIME_RANGE_DEFAULT,
             "httpsPorts": _URL_HTTPS_PORTS,
             "defaultPorts": _URL_DEFAULT_PORTS,
             "iconPairs": {
@@ -4073,6 +4177,7 @@ _QUERY_FIELDS = (
     _QueryField("port", "ip.port", ("port",), "port"),
     _QueryField("domain", "domain.suffix", ("domain_suffix",)),
     _QueryField("host", "domain", value_type="hostname_fragment"),
+    _QueryField("is_domain", "is_domain", value_type="boolean"),
     _QueryField("title", "web.title", ("title",)),
     _QueryField("header", "header"),
     _QueryField("server", "header.server", ("server",)),
@@ -4086,8 +4191,12 @@ _QUERY_FIELDS = (
     _QueryField("country", "ip.country", ("country",), "country"),
     _QueryField("region", "ip.province", ("province",), "region"),
     _QueryField("city", "ip.city", ("city",), "city"),
-    _QueryField("icp", "icp.number", ("icp",)),
+    _QueryField("icp", "icp.number", ("icp", "icp_number")),
+    _QueryField("cname", "cname_target"),
+    _QueryField("jarm", "tls-jarm.hash"),
     _QueryField("cert", "cert"),
+    _QueryField("cert.sn", "cert.serial_number"),
+    _QueryField("cert.domain", "cert.subject.suffix"),
     _QueryField("cert.subject", "cert.subject"),
     _QueryField("cert.subject.org", "cert.subject_org", ("cert.subject.org",)),
     _QueryField("cert.issuer", "cert.issuer"),
@@ -4108,17 +4217,42 @@ _QUERY_FIELD_NOTES = {
     ("hunter", "web.body_raw"): "Hunter 的 web.body_raw 匹配原始响应，请使用 Hunter 原生语法",
     ("fofa", "app"): "两个平台的组件指纹命名体系不同，请使用平台原生语法或拆分为 header/title 条件",
     ("fofa", "product"): "两个平台的组件指纹命名体系不同，请使用平台原生语法或拆分为 header/title 条件",
+    ("fofa", "product.version"): "两个平台的组件版本命名体系不同，请使用平台原生语法",
+    ("fofa", "category"): "FOFA 的 category 分类体系与 Hunter 不同，请使用平台原生查询",
+    ("fofa", "fid"): "FOFA 站点指纹 fid 与 Hunter 指纹体系不同，请使用平台原生查询",
+    ("fofa", "fidv2"): "FOFA 站点指纹 fidv2 与 Hunter 指纹体系不同，请使用平台原生查询",
+    ("fofa", "cname_domain"): "Hunter 仅支持 cname_target（完整别名目标），不支持按 CNAME 根域名 cname_domain 查询",
+    ("fofa", "type"): "Hunter 请改用 is_web=true 或 is_web=false 过滤资产类型",
+    ("fofa", "cert.is_valid"): "FOFA 的 cert.is_valid（证书有效性）与 Hunter 的 cert.is_trust（证书可信）并不完全等价，请使用平台原生查询",
+    ("fofa", "port_size"): "FOFA 独立 IP 端口数量语法 port_size 与 Hunter 的 ip.port_count 语义不同，请使用平台原生查询",
+    ("fofa", "port_size_gt"): "FOFA 独立 IP 端口数量语法 port_size_gt 与 Hunter 的 ip.port_count 语义不同，请使用平台原生查询",
+    ("fofa", "port_size_lt"): "FOFA 独立 IP 端口数量语法 port_size_lt 与 Hunter 的 ip.port_count 语义不同，请使用平台原生查询",
+    ("fofa", "tls.ja3s"): "Hunter 暂无等价的 tls.ja3s 查询语法，请使用 FOFA 原生查询",
+    ("fofa", "tls.version"): "Hunter 暂无等价的 tls.version 查询语法，请使用 FOFA 原生查询",
+    ("hunter", "app"): "两个平台的组件指纹命名体系不同，请使用平台原生语法或拆分为 header/title 条件",
     ("hunter", "app.name"): "两个平台的组件指纹命名体系不同，请使用平台原生语法或拆分为 header/title 条件",
+    ("hunter", "app.type"): "Hunter 组件分类 app.type 与 FOFA 的 category 分类体系不同，请使用平台原生查询",
+    ("hunter", "app.vendor"): "FOFA 暂无等价的组件厂商 app.vendor 语法，请使用 Hunter 原生查询",
+    ("hunter", "app.version"): "两个平台的组件版本命名体系不同，请使用平台原生语法",
     ("hunter", "icp.name"): "FOFA 不支持按备案企业名称查询，可改用 icp 备案号或仅查 Hunter",
-    ("fofa", "after"): "Hunter 接口默认使用平台时间窗口，时间过滤请使用平台原生查询",
-    ("fofa", "before"): "Hunter 接口默认使用平台时间窗口，时间过滤请使用平台原生查询",
-    ("hunter", "after"): "Hunter 接口默认使用平台时间窗口，时间过滤请使用平台原生查询",
-    ("hunter", "before"): "Hunter 接口默认使用平台时间窗口，时间过滤请使用平台原生查询",
-    ("fofa", "jarm"): "Hunter 暂无等价的 jarm 查询语法，请使用 FOFA 原生查询",
+    ("hunter", "ip.tag"): "FOFA 暂无完全等价的 ip.tag 标签体系，请使用 Hunter 原生查询",
+    ("hunter", "web.tag"): "FOFA 暂无完全等价的 web.tag 标签体系，请使用 Hunter 原生查询",
+    ("hunter", "ip.isp"): "FOFA 暂无独立的运营商字段（可尝试 org），请使用 Hunter 原生查询",
+    ("hunter", "ip.port_count"): "Hunter 的 ip.port_count 与 FOFA 独立 IP 端口数语法语义不同，请使用平台原生查询",
+    ("hunter", "port_count"): "Hunter 的 port_count 与 FOFA 独立 IP 端口数语法语义不同，请使用平台原生查询",
+    ("hunter", "has_cname"): "FOFA 暂无等价的 has_cname 布尔条件，可用 cname!=\"\" 近似或仅查 Hunter",
+    ("hunter", "has_mx"): "FOFA 暂无等价的 has_mx 条件，请使用 Hunter 原生查询",
+    ("hunter", "mx_target"): "FOFA 暂无等价的 mx_target 条件，请使用 Hunter 原生查询",
+    ("fofa", "after"): "Hunter 接口时间过滤使用 start_time/end_time 时间窗口（可在设置中切换），具体日期条件请使用平台原生查询",
+    ("fofa", "before"): "Hunter 接口时间过滤使用 start_time/end_time 时间窗口（可在设置中切换），具体日期条件请使用平台原生查询",
+    ("hunter", "after"): "Hunter 接口时间过滤使用 start_time/end_time 时间窗口（可在设置中切换），具体日期条件请使用平台原生查询",
+    ("hunter", "before"): "Hunter 接口时间过滤使用 start_time/end_time 时间窗口（可在设置中切换），具体日期条件请使用平台原生查询",
+    ("hunter", "cert.is_trust"): "Hunter 的 cert.is_trust（证书可信）与 FOFA 的 cert.is_valid 并不完全等价，请使用平台原生查询",
+    ("hunter", "cert.sha-1"): "FOFA 暂无等价的 cert.sha-1 查询语法，请使用 Hunter 原生查询",
     ("hunter", "cert.sha-256"): "FOFA 暂无等价的 cert.sha-256 查询语法，请使用 Hunter 原生查询",
     ("hunter", "cert.sha256"): "FOFA 暂无等价的 cert.sha-256 查询语法，请使用 Hunter 原生查询",
+    ("hunter", "cert.sha-md5"): "FOFA 暂无等价的 cert.sha-md5 查询语法，请使用 Hunter 原生查询",
     ("hunter", "is_web"): "FOFA 暂无完全等价的 is_web 条件，可改用 protocol 过滤或仅查 Hunter",
-    ("fofa", "is_domain"): "Hunter 暂无完全等价的 is_domain 条件，请使用 FOFA 原生查询",
 }
 _ICON_PAIR_LIMIT = 32
 # 浏览器用相同的 ASCII 模式构造整串匹配，保持 Python 和 JS 正则兼容。
@@ -4132,18 +4266,21 @@ def _web_query_fields() -> dict:
         rule = _QUERY_FIELDS_BY_SYNTAX["fofa"][name]
         return {"fofa": rule.fofa, "hunter": rule.hunter}
 
-    # FOFA 主域名与聚合/鹰图的完整主机名不同。聚合状态码来自解析后的列。
+    # 拖入 domain 字段统一按主域名（FOFA domain / Hunter domain.suffix）拼接；
+    # Hunter 与聚合结果的 domain 列保存完整站点域名，点选单元格加入查询时单独通过 pick 覆盖为主机名。
     common = (
         "ip", "port", "protocol", "base_protocol", "title", "server", "os",
         "header", "banner", "cert", "org", "icp", "country", "region", "city",
     )
-    fofa = {name: pair(name) for name in (*common, "host", "domain", "asn")}
-    fofa["url"] = pair("host")
-    aggregate = {name: pair(name) for name in (*common, "status_code")}
-    aggregate["domain"] = aggregate["url"] = pair("host")
+    fofa = {name: pair(name) for name in (*common, "host", "domain", "asn", "jarm", "cname")}
+    fofa["url"] = fofa["link"] = pair("host")
+    fofa.update({"product": {"fofa": "product"}, "product_category": {"fofa": "category"}})
+
+    aggregate = {name: pair(name) for name in (*common, "domain", "status_code")}
+    aggregate["url"] = pair("host")
 
     hunter_columns = {
-        "ip": "ip", "port": "port", "domain": "host", "url": "host",
+        "ip": "ip", "port": "port", "domain": "domain", "url": "host",
         "protocol": "protocol", "base_protocol": "base_protocol", "web_title": "title",
         "status_code": "status_code", "header_server": "server", "header": "header",
         "banner": "banner", "os": "os", "as_org": "org", "country": "country",
@@ -4152,15 +4289,19 @@ def _web_query_fields() -> dict:
     hunter = {column: pair(name) for column, name in hunter_columns.items()}
     native = {
         "is_web": "is_web", "component": "app.name", "ip_tag": "ip.tag",
-        "asset_tag": "asset.tag", "is_risk_protocol": "is_risk_protocol", "isp": "ip.isp",
-        "company": "icp.name", "icp_exception": "icp.exception", "cert_sha256": "cert.sha-256",
+        "asset_tag": "web.tag", "isp": "ip.isp",
+        "company": "icp.name", "icp_exception": "icp.is_exception", "cert_sha256": "cert.sha-256",
     }
     hunter.update({column: {"hunter": name} for column, name in native.items()})
-    booleans = {native[column] for column in ("is_web", "is_risk_protocol", "icp_exception")}
+    pick = {
+        "hunter": {"domain": pair("host")},
+        "aggregate": {"domain": pair("host")},
+    }
+    booleans = {"is_web", "icp.is_exception"}
     for rule in _QUERY_FIELDS:
         if rule.value_type == "boolean":
             booleans.update((rule.fofa, rule.hunter))
-    return {"fofa": fofa, "hunter": hunter, "aggregate": aggregate, "booleans": sorted(booleans)}
+    return {"fofa": fofa, "hunter": hunter, "aggregate": aggregate, "pick": pick, "booleans": sorted(booleans)}
 
 
 def _normalize_icon_pairs(raw: object) -> tuple[dict[str, str], dict[str, str]]:
@@ -4347,9 +4488,9 @@ class _QueryConverter:
                 f"字段 {field_name} 在 {_QUERY_SYNTAX_NAMES[self.target]} 中没有已确认的等价写法",
             )
             raise self._error(reason, start)
-        if rule.value_type == "hostname_fragment" and operator != "=":
+        if rule.value_type == "hostname_fragment" and operator not in {"=", "!="}:
             raise self._error(
-                f"{field_name} 的 {operator} 运算符没有等价写法，域名包含查询可用 = 转换",
+                f"{field_name} 的 {operator} 运算符没有等价写法，域名包含查询可用 = 或 != 转换",
                 operator_pos,
             )
         self._skip_spaces()
@@ -4360,6 +4501,8 @@ class _QueryConverter:
                 target_field = rule.hunter if self.target == "hunter" else rule.fofa
                 return f'{target_field}=""'
             if operator != "!=" or rule.value_type != "text":
+                if self.source == "hunter" and field_name == "domain" and operator == "!=":
+                    raise self._error('空值排除请直接使用 is_domain="true" 或使用平台原生语法', value_start)
                 raise self._error("该空值条件没有已确认的等价写法，请填写条件值或使用平台原生语法", value_start)
         if operator == "!==" and rule.value_type == "text":
             raise self._error("FOFA 没有等价的文本精确排除运算符，请使用 Hunter 原生语法", operator_pos)
@@ -5484,24 +5627,27 @@ class HunterClient:
         *,
         timeout: int = 10,
         max_retries: int = 1,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> dict:
         query_string = urlencode({"api-key": self.key, **params})
         url = f"{self.base_url}/openApi/{endpoint}?{query_string}"
         attempts = max(1, int(max_retries))
         for attempt in range(1, attempts + 1):
+            if cancel_check and cancel_check():
+                raise KeyboardInterrupt()
             try:
                 with urllib.request.urlopen(_api_request(url), timeout=timeout) as resp:
                     response = json.loads(resp.read().decode())
             except urllib.error.HTTPError as e:
                 detail, retryable = _http_error_detail(e, self.key)
                 if attempt < attempts and retryable:
-                    time.sleep(min(1.5 * attempt, 4.0))
+                    _sleep_interruptible(min(1.5 * attempt, 4.0), cancel_check)
                     continue
                 raise FofaAPIError(f"{error_prefix}: {detail}") from None
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
                 detail = _redact_sensitive(e, self.key)
                 if attempt < attempts:
-                    time.sleep(min(1.5 * attempt, 4.0))
+                    _sleep_interruptible(min(1.5 * attempt, 4.0), cancel_check)
                     continue
                 raise FofaAPIError(f"{error_prefix}: {detail}") from None
             except Exception as e:
@@ -5519,7 +5665,7 @@ class HunterClient:
                     and str(code).strip() in {"429", "500", "502", "503", "504"}
                 )
                 if attempt < attempts and (retryable_code or _is_retryable_api_error(detail)):
-                    time.sleep(min(1.5 * attempt, 4.0))
+                    _sleep_interruptible(min(1.5 * attempt, 4.0), cancel_check)
                     continue
                 raise FofaAPIError(f"{error_prefix}: {redacted}")
             data = response.get("data")
@@ -5580,12 +5726,15 @@ class HunterClient:
         fields: list[str],
         max_retries: int = 3,
         page_interval: float = HUNTER_PAGE_INTERVAL,
+        time_range: str = HUNTER_TIME_RANGE_DEFAULT,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> SearchStats[dict]:
         """按所选数量分页拉取 Hunter 结果，保留原生结果字典。"""
         fields = list(dict.fromkeys(fields))
         unknown_fields = set(fields) - HUNTER_FIELD_NAMES
         if unknown_fields:
             raise FofaAPIError(f"Hunter 不支持返回字段 {', '.join(sorted(unknown_fields))}")
+        time_window = _hunter_time_window(time_range)
         target = max(1, min(int(size), HUNTER_PREVIEW_MAX_SIZE))
         encoded_query = base64.urlsafe_b64encode(query.encode("utf-8")).decode("ascii")
         fields_param = ",".join(fields)
@@ -5602,21 +5751,27 @@ class HunterClient:
         page_size = min(target, HUNTER_PAGE_MAX_SIZE)
 
         while len(results) < target:
+            if cancel_check and cancel_check():
+                raise KeyboardInterrupt()
             if page > 1 and page_interval > 0:
-                time.sleep(page_interval)
+                _sleep_interruptible(page_interval, cancel_check)
             try:
+                params = {
+                    "search": encoded_query,
+                    "page": page,
+                    "page_size": page_size,
+                    "is_web": 3,
+                    "fields": fields_param,
+                }
+                if time_window is not None:
+                    params["start_time"], params["end_time"] = time_window
                 data = self._get(
                     "search",
-                    {
-                        "search": encoded_query,
-                        "page": page,
-                        "page_size": page_size,
-                        "is_web": 3,
-                        "fields": fields_param,
-                    },
+                    params,
                     "Hunter 查询失败",
                     timeout=45,
                     max_retries=max_retries,
+                    cancel_check=cancel_check,
                 )
                 page_total, rows = self._parse_search_page(data)
             except FofaAPIError as e:
@@ -5853,6 +6008,8 @@ class FofaClient:
 
         budget = self._budget()
         for attempt in range(1, max_retries + 1):
+            if cancel_check and cancel_check():
+                raise KeyboardInterrupt()
             budget.check_available(size, reserve=True)
             returned = None
             try:
@@ -6270,7 +6427,8 @@ class PreviewResult:
 
 def _preview_search(
     client: FofaClient | HunterClient, query: str, fields: str, size: int, *, full: bool = False,
-    web_secret: str = "", aggregate: bool = False,
+    hunter_time_range: str = HUNTER_TIME_RANGE_DEFAULT, web_secret: str = "", aggregate: bool = False,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> PreviewResult:
     provider = "hunter" if isinstance(client, HunterClient) else "fofa"
     scope = _preview_cache_scope(client.base_url, client.key, provider)
@@ -6278,12 +6436,15 @@ def _preview_search(
     try:
         if isinstance(client, HunterClient):
             columns = _field_names(fields) or HUNTER_DEFAULT_FIELD_LIST
-            stats = client.search(query, size=size, fields=columns)
+            stats = client.search(
+                query, size=size, fields=columns, time_range=hunter_time_range,
+                cancel_check=cancel_check,
+            )
             rows = stats.results
         else:
             fields = fields or DEFAULT_FIELDS
             columns = _field_names(fields)
-            stats = client.search(query, size=size, fields=fields, full=full)
+            stats = client.search(query, size=size, fields=fields, full=full, cancel_check=cancel_check)
             rows = []
             has_url = "url" in columns
             for result in stats.results:
@@ -8170,6 +8331,25 @@ class _LoginThrottle:
 _login_throttle = _LoginThrottle()
 
 
+def _client_disconnected(conn: object) -> bool:
+    """检测客户端 TCP 连接是否已断开，避免预览取消后继续分页消耗积分。"""
+    if type(conn) is not socket.socket:
+        return False
+    try:
+        if conn.fileno() < 0:
+            return True
+        readable, _, _ = select.select([conn], [], [], 0)
+        if not readable:
+            return False
+        return conn.recv(1, socket.MSG_PEEK) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+    except ValueError:
+        return False
+
+
 WEB_LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -8545,6 +8725,22 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
             return
         self._send_json({"success": True, "data": {"query": query}})
 
+    def _preview_cancel_check(self) -> Optional[Callable[[], bool]]:
+        conn = getattr(self, "connection", None)
+        if type(conn) is not socket.socket:
+            return None
+        lock = threading.Lock()
+        disconnected = False
+
+        def cancelled() -> bool:
+            nonlocal disconnected
+            with lock:
+                if not disconnected and _client_disconnected(conn):
+                    disconnected = True
+                return disconnected
+
+        return cancelled
+
     def _handle_search(self, parsed=None):
         client = None
         try:
@@ -8571,14 +8767,23 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                 self._send_error("查询字段需要用逗号分隔")
                 return
             size = _preview_size(body.get("size"), provider)
+            hunter_time_range = (
+                _normalize_hunter_time_range(body.get("hunter_time_range"))
+                if provider == "hunter"
+                else HUNTER_TIME_RANGE_DEFAULT
+            )
+            cancel_check = self._preview_cancel_check()
             result = _preview_search(
                 client, query, fields.strip(), size, full=bool(body.get("full", False)),
-                web_secret=self._request_web_secret(),
+                hunter_time_range=hunter_time_range, web_secret=self._request_web_secret(),
+                cancel_check=cancel_check,
             )
             if result.error:
                 self._send_error(result.error)
                 return
             self._send_json({"success": True, "data": result.single_payload(provider, client.account_name)})
+        except KeyboardInterrupt:
+            raise ConnectionAbortedError("客户端已取消预览查询") from None
         except Exception as e:
             self._send_error(e, client=client)
 
@@ -8607,6 +8812,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                 raise FofaAPIError("聚合查询包含未知返回字段，请重新选择")
             columns = ["source", *(column for column in columns if column != "source")]
             size = _preview_size(body.get("size"), "aggregate")
+            hunter_time_range = _normalize_hunter_time_range(body.get("hunter_time_range"))
         except (ValueError, FofaAPIError) as e:
             self._send_error(e)
             return
@@ -8614,6 +8820,7 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
         # 两个账号都从请求鉴权时的快照读取，避免查询过程中热更新而混用凭据。
         config = self._request_config or self.config_manager.snapshot()
         web_secret = self._request_web_secret()
+        cancel_check = self._preview_cancel_check()
 
         def preview_source(provider: str) -> PreviewResult:
             account_id = selected.get(provider, "")
@@ -8629,14 +8836,18 @@ class FofaWebHandler(http.server.BaseHTTPRequestHandler):
                 client = account.make_client(account_id)
                 return _preview_search(
                     client, provider_query, _aggregate_provider_fields(provider, columns), size,
-                    web_secret=web_secret, aggregate=True,
+                    hunter_time_range=hunter_time_range, web_secret=web_secret, aggregate=True,
+                    cancel_check=cancel_check,
                 )
             except Exception as exc:
                 error = QueryError.capture(exc, account.key, web_secret)
                 return PreviewResult(account_id, account.cache_scope, error=error)
 
-        with ThreadPoolExecutor(max_workers=len(AGGREGATE_PROVIDERS)) as pool:
-            sources = dict(zip(AGGREGATE_PROVIDERS, pool.map(preview_source, AGGREGATE_PROVIDERS)))
+        try:
+            with ThreadPoolExecutor(max_workers=len(AGGREGATE_PROVIDERS)) as pool:
+                sources = dict(zip(AGGREGATE_PROVIDERS, pool.map(preview_source, AGGREGATE_PROVIDERS)))
+        except KeyboardInterrupt:
+            raise ConnectionAbortedError("客户端已取消聚合预览查询") from None
         data = _aggregate_preview_payload(sources, columns)
         if all(source.error for source in sources.values()):
             self._send_error("两个来源均未能完成查询", data=data)
