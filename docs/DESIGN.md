@@ -210,7 +210,7 @@ Web 服务还共享以下对象，各自独立加锁。
 
 ### DEC-033 API 请求携带客户端标识
 
-FOFA 前置的 Cloudflare 会以 HTTP 403 拒绝 `Python-urllib` 默认 `User-Agent`，即使密钥和网络正常。`_read_api_json`、`FofaClient.search` 与 `HunterClient._get` 统一通过 `_api_request` 构造 `urllib.request.Request`，发送 `Accept: application/json` 和 `User-Agent: fofatoto/<APP_VERSION>`。测试中的 `urlopen` mock 通过 `_outbound_url` 兼容 `Request` 对象，回归见 `ApiRequestHeadersTest`。
+FOFA 前置的 Cloudflare 会以 HTTP 403 拒绝 `Python-urllib` 默认 `User-Agent`，即使密钥和网络正常。`_read_api_json`、`FofaClient.search` 与 `HunterClient._get` 统一通过 `_api_request` 构造 `urllib.request.Request`，发送 `Accept: application/json` 和 `User-Agent: fofatoto/<APP_VERSION>`。`FofaClient.search` 每次重试均重新构造 `_api_request`，非 200 HTTP 响应通过 `_http_error_detail` 复用 JSON 错误提取与重试判断，避免对不可重试的 4xx 错误重复请求。测试中的 `urlopen` mock 通过 `_outbound_url` 兼容 `Request` 对象，回归见 `ApiRequestHeadersTest` 与 `SearchRetryTest`。
 
 ## FOFA 权限与费用
 
@@ -249,7 +249,7 @@ FOFA 前置的 Cloudflare 会以 HTTP 403 拒绝 `Python-urllib` 默认 `User-Ag
 | 专用中转的 `today_remaining`、`remain_api_query` | 分别按今日次数、剩余行数检查，不套用标准接口的同名字段含义 |
 | 并发、超时与重试 | 锁内预留次数和行数，成功按实际返回行数结算。失败无法确认是否计费，保守保留本次用量，等账号信息刷新。查询期间返回的旧余额不能补回已用限额 |
 | 明确的额度错误或 HTTP 402 | 停止当前任务和重试，阻止同凭据继续查询，直到读取到新的有效次数 |
-| 明确的权限错误或 HTTP 401、403 | 停止本任务，不把某个条件或字段受限推断成整个账号永久不可用 |
+| 明确的权限错误或 HTTP 401、403 | 停止本任务，不把某个条件或字段受限推断成整个账号永久不可用；HTTP 401/403 会保留状态码及脱敏后的服务端提示 |
 | 响应的 `consumed_fpoint`、`required_fpoints` 或对应单复数变体为正 | 按费用风险处理，在本进程内阻断同凭据后续查询。正常余额刷新不会解除阻断。保留可用结果，提示核对账单，部分预览不缓存 |
 
 阻断通过 `FofaQueryBlocked` 或带 `partial_error` 的部分结果传递。批量停止后续目标，聚合保留另一来源的可用结果。Hunter 积分规则不变。普通失败仍按原有规则处理。

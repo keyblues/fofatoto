@@ -930,6 +930,55 @@ class SearchRetryTest(unittest.TestCase):
         for value in spellings:
             self.assertNotIn(value, stdout.getvalue() + stderr.getvalue())
 
+    def test_fofa_search_does_not_retry_non_retryable_http_4xx_and_extracts_json_error(self):
+        key = "relay-key-secret"
+        body = io.BytesIO(
+            json.dumps({"error": True, "errmsg": f"API Key格式错误 {key}"}).encode("utf-8")
+        )
+        err = urllib.error.HTTPError("https://fafaapi.info/api/v1/search/all", 400, "Bad Request", {}, body)
+        with _isolated_account_cache():
+            client = fofatoto.FofaClient("https://fafaapi.info", key)
+            client._budget().requests_left = 5
+            with (
+                mock.patch.object(urllib.request, "urlopen", side_effect=[err]) as upstream,
+                mock.patch.object(fofatoto, "_sleep_interruptible") as sleep,
+                self.assertRaises(fofatoto.FofaAPIError) as ctx,
+            ):
+                client.search("q", fields="ip")
+            self.assertEqual(upstream.call_count, 1)
+            sleep.assert_not_called()
+            self.assertTrue(body.closed)
+            self.assertNotIsInstance(ctx.exception, fofatoto.FofaQueryBlocked)
+            self.assertIn("API Key格式错误", str(ctx.exception))
+            self.assertNotIn(key, str(ctx.exception))
+            self.assertEqual(client._budget().requests_left, 4)
+
+    def test_fofa_search_retries_http_429_with_extracted_json_detail_and_rate_limit_backoff(self):
+        key = "retry-secret-key"
+        body = io.BytesIO(
+            json.dumps({"error": True, "errmsg": f"请求过于频繁 {key}"}).encode("utf-8")
+        )
+        err = urllib.error.HTTPError("https://fafaapi.info/api/v1/search/all", 429, "Too Many", {}, body)
+        retry = mock.Mock()
+        with _isolated_account_cache():
+            client = fofatoto.FofaClient("https://fafaapi.info", key)
+            with (
+                mock.patch.object(
+                    urllib.request,
+                    "urlopen",
+                    side_effect=[err, FakeResponse({"error": False, "size": 0, "results": []})],
+                ),
+                mock.patch.object(fofatoto, "_sleep_interruptible") as sleep,
+            ):
+                stats = client.search("q", fields="ip", retry_callback=retry)
+        self.assertEqual(stats.total, 0)
+        self.assertTrue(body.closed)
+        retry.assert_called_once()
+        retry_msg = str(retry.call_args.args[2])
+        self.assertIn("请求过于频繁", retry_msg)
+        self.assertNotIn(key, retry_msg)
+        sleep.assert_called_once_with(10, None)
+
 
 class ApiRequestHeadersTest(unittest.TestCase):
     """真实接口前置 WAF 会拒绝 Python-urllib 默认标识，所有 API 请求应自带客户端 UA。"""
@@ -942,21 +991,44 @@ class ApiRequestHeadersTest(unittest.TestCase):
                 self.fail("API 请求需要传入 urllib.request.Request")
             calls.append(request)
             if "/openApi/" in request.full_url:
-                return FakeResponse({"code": 200, "data": {}})
-            if "/info/my" in request.full_url:
-                return FakeResponse({"isvip": True})
+                return FakeResponse({"code": 200, "data": {"total": 0, "arr": []}})
+            if "/info/my" in request.full_url or "/validate-key" in request.full_url:
+                return FakeResponse({"isvip": True, "valid": True})
+            if len(calls) == 4:
+                raise OSError("temporary network glitch")
             return FakeResponse({"error": False, "size": 0, "results": []})
 
         expected_ua = f"fofatoto/{fofatoto.APP_VERSION}"
-        with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+        with (
+            _isolated_account_cache(),
+            mock.patch.object(urllib.request, "urlopen", fake_urlopen),
+            mock.patch.object(fofatoto, "_sleep_interruptible"),
+        ):
             fofatoto.FofaClient("https://fofa.info", "test-key").get_usage()
-            fofatoto.FofaClient("https://fofa.info", "test-key").search("host=example.test")
+            fofatoto.FofaClient(
+                "https://fafaapi.info",
+                "test-key",
+                "https://fafaapi.info/fofaapi/v1/validate-key?key=test-key",
+            ).get_usage()
             fofatoto.HunterClient("https://hunter.qianxin.com", "test-key")._get(
                 "userInfo", {}, "获取用量失败"
             )
+            fofatoto.FofaClient("https://fofa.info", "test-key").search("host=example.test")
+            fofatoto.HunterClient("https://hunter.qianxin.com", "test-key").search(
+                'domain="example.test"', size=10, fields=["ip", "port"]
+            )
 
-        self.assertEqual(len(calls), 3)
-        for request, host in zip(calls, ("fofa.info", "fofa.info", "hunter.qianxin.com")):
+        self.assertEqual(len(calls), 6)
+        self.assertIsNot(calls[3], calls[4])
+        expected_hosts = (
+            "fofa.info",
+            "fafaapi.info",
+            "hunter.qianxin.com",
+            "fofa.info",
+            "fofa.info",
+            "hunter.qianxin.com",
+        )
+        for request, host in zip(calls, expected_hosts):
             self.assertEqual(urllib.parse.urlparse(request.full_url).hostname, host)
             self.assertEqual(request.get_header("User-agent"), expected_ua)
             self.assertEqual(request.get_header("Accept"), "application/json")
@@ -1074,6 +1146,42 @@ class FofaBudgetTest(unittest.TestCase):
             self.client.search("mock")
         self.assertTrue(body.closed)
         self.sleep.assert_not_called()
+
+    def test_http_401_and_403_block_preserves_status_and_redacts_json_detail(self):
+        with _isolated_account_cache():
+            client = fofatoto.FofaClient("https://example.invalid", "auth-block-secret")
+            body_403 = io.BytesIO(b"error code: 1010\n")
+            self.urlopen.side_effect = urllib.error.HTTPError(
+                "https://example.invalid/api/v1/search/all", 403, "Forbidden", {}, body_403
+            )
+            with self.assertRaises(fofatoto.FofaQueryBlocked) as raised_403:
+                client.search("mock")
+            self.assertIn("HTTP 403", str(raised_403.exception))
+            self.assertTrue(body_403.closed)
+            self.assertEqual(self.urlopen.call_count, 1)
+            self.sleep.assert_not_called()
+
+            self.urlopen.reset_mock()
+            body_401 = io.BytesIO(
+                json.dumps({"error": True, "errmsg": f"未授权或平台密钥无效 {client.key}"}).encode("utf-8")
+            )
+            self.urlopen.side_effect = urllib.error.HTTPError(
+                "https://example.invalid/api/v1/search/all", 401, "Unauthorized", {}, body_401
+            )
+            with self.assertRaises(fofatoto.FofaQueryBlocked) as raised_401:
+                client.search("mock")
+            self.assertIn("HTTP 401", str(raised_401.exception))
+            self.assertIn("未授权或平台密钥无效", str(raised_401.exception))
+            self.assertNotIn(client.key, str(raised_401.exception))
+            self.assertTrue(body_401.closed)
+            self.assertEqual(self.urlopen.call_count, 1)
+            self.sleep.assert_not_called()
+
+            # HTTP 401/403 只停止当前任务，不永久锁死该凭据
+            self.urlopen.side_effect = None
+            self.urlopen.return_value = FakeResponse({"size": 0, "results": []})
+            stats = client.search("mock")
+            self.assertEqual(stats.total, 0)
 
     def test_retry_cannot_spend_an_exhausted_budget(self):
         self._usage(remain_api_query=1, remain_api_data=100)

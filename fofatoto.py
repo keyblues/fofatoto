@@ -52,7 +52,7 @@ from urllib.parse import parse_qs, quote, unquote_to_bytes, urlencode, urljoin, 
 
 # ============ Banner ============
 
-APP_VERSION = "1.12.3"
+APP_VERSION = "1.12.4"
 GITHUB_URL = "https://github.com/keyblues/fofatoto"
 _API_KEY_PLACEHOLDER = "your-fofa-key-here"
 HUNTER_BASE_URL = "https://hunter.qianxin.com"
@@ -5406,11 +5406,14 @@ def _http_error_payload(error: urllib.error.HTTPError) -> dict:
     return {}
 
 
-def _http_error_detail(error: urllib.error.HTTPError, key: str) -> tuple[str, bool]:
+def _http_error_detail(
+    error: urllib.error.HTTPError, key: str, *, parsed: Optional[dict] = None
+) -> tuple[str, bool]:
     """提取 HTTPError 中的服务端提示并判断状态码是否值得重试。"""
     status = getattr(error, "code", None)
     retryable = status in (429, 500, 502, 503, 504)
-    parsed = _http_error_payload(error)
+    if parsed is None:
+        parsed = _http_error_payload(error)
     detail = str(parsed.get("message") or parsed.get("msg") or parsed.get("errmsg") or "").strip()
     if detail:
         return _redact_sensitive(detail, key), retryable or _is_retryable_api_error(detail)
@@ -5735,7 +5738,7 @@ class _FofaBudget:
             if self.rows_left is not None:
                 self.rows_left = max(0, self.rows_left - used)
 
-    def check_response(self, data: dict, http_status: int | None = None) -> str:
+    def check_response(self, data: dict, http_status: int | None = None, *, key: str = "") -> str:
         """正数费用信号锁住该凭据。成功响应可保留本页，拒绝响应禁止重试。"""
         for name in ("consumed_fpoint", "required_fpoints", "consumed_fpoints", "required_fpoint"):
             try:
@@ -5762,6 +5765,15 @@ class _FofaBudget:
         if http_status in (401, 403) or re.search(
             r"无权限|权限不足|没有权限|无权访问|没有.{1,10}权限|permission denied", message, re.I,
         ):
+            if http_status in (401, 403):
+                detail = _redact_sensitive(message.strip(), key) if message.strip() else ""
+                if detail:
+                    raise FofaQueryBlocked(
+                        f"FOFA 拒绝访问（HTTP {http_status}: {detail}），已停止本次任务，请核对账号权限或接口配置"
+                    ) from None
+                raise FofaQueryBlocked(
+                    f"FOFA 拒绝访问（HTTP {http_status}），已停止本次任务，请核对账号权限、接口地址或网络环境"
+                ) from None
             raise FofaQueryBlocked("FOFA 拒绝访问，已停止本次任务，请核对账号权限") from None
         return ""
 
@@ -5840,23 +5852,27 @@ class FofaClient:
             url += "&full=true"
 
         budget = self._budget()
-        request = _api_request(url)
         for attempt in range(1, max_retries + 1):
             budget.check_available(size, reserve=True)
             returned = None
             try:
-                with urllib.request.urlopen(request, timeout=45) as resp:
+                with urllib.request.urlopen(_api_request(url), timeout=45) as resp:
                     data = json.loads(resp.read().decode())
+            except urllib.error.HTTPError as e:
+                parsed = _http_error_payload(e)
+                budget.check_response(parsed, e.code, key=self.key)
+                detail, retryable = _http_error_detail(e, self.key, parsed=parsed)
+                retry_error = FofaAPIError(detail)
+                if attempt >= max_retries or not retryable:
+                    raise FofaAPIError(f"请求失败: {retry_error}") from None
             except Exception as e:
-                if isinstance(e, urllib.error.HTTPError):
-                    budget.check_response(_http_error_payload(e), e.code)
                 retry_error = FofaAPIError(_redact_sensitive(e, self.key))
                 if attempt >= max_retries:
                     raise FofaAPIError(f"请求失败: {retry_error}") from None
             else:
                 if not isinstance(data, dict):
                     raise InvalidResponseError("FOFA 查询响应格式异常，预期为 JSON 对象")
-                reason = budget.check_response(data)
+                reason = budget.check_response(data, key=self.key)
                 if not data.get("error"):
                     try:
                         stats = self._parse_search_results(data, fields)
